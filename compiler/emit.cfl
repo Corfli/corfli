@@ -1,0 +1,2535 @@
+// Allocated LIR -> x86-64 (emit.rs).
+//
+// Calling convention for Corfli functions (the runtime uses the same one):
+// argument words in rdi rsi rdx rcx r8 r9, the rest on the stack; results
+// in rax rdx (rcx); rbx rbp r12-r15 survive a call. There's no frame
+// pointer. rax and r11 are never given to values, so instructions can use
+// them freely; so are xmm14 and xmm15. rcx and rdx hold values too, but
+// none that's alive where a shift by a variable uses cl or a divide uses
+// rdx (regalloc's takes_rcx / takes_rdx).
+include gen.cfl
+
+fn ret_regs() -> int[] {
+    return [R_RAX, R_RDX, R_RCX]
+}
+
+// Where a parallel move reads from or writes to (mem: offset from the
+// return address, see fm).
+const PK_REG := 0
+const PK_XMM := 1
+const PK_MEM := 2
+const PK_CONST := 3
+const PK_ADDR := 4
+const PK_NONE := 5
+
+struct Pl {
+    int k
+    int r
+    int.long c
+    // PK_ADDR: the address's parts (lir.cfl Addr; here, so a Pl is one block)
+    int ab
+    int ax
+    int ay
+    int ascale
+    int.long at
+    int adisp
+}
+
+fn pl_addr(Addr a) -> Pl {
+    return Pl(k = PK_ADDR, ab = a.base, ax = a.x, ay = a.y, ascale = a.scale, at = a.t, adisp = a.disp)
+}
+
+// The address a PK_ADDR place stands for.
+fn Pl.addr(self) -> Addr {
+    return Addr(base = self.ab, x = self.ax, y = self.ay, scale = self.ascale, t = self.at, disp = self.adisp)
+}
+
+fn pl_reg(int r) -> Pl {
+    return Pl(k = PK_REG, r = r)
+}
+
+fn pl_xmm(int x) -> Pl {
+    return Pl(k = PK_XMM, r = x)
+}
+
+fn pl_const(int.long c) -> Pl {
+    return Pl(k = PK_CONST, c = c)
+}
+
+fn addr_eq(Addr a, Addr b) -> bool {
+    return a.base == b.base and a.x == b.x and a.y == b.y and a.scale == b.scale and a.t == b.t and a.disp == b.disp
+}
+
+fn pl_eq(Pl a, Pl b) -> bool {
+    if a.k != b.k {
+        return false
+    }
+    if a.k == PK_CONST {
+        return a.c == b.c
+    }
+    if a.k == PK_ADDR {
+        return a.ab == b.ab and a.ax == b.ax and a.ay == b.ay and a.ascale == b.ascale and a.at == b.at and a.adisp == b.adisp
+    }
+    if a.k == PK_NONE {
+        return true
+    }
+    return a.r == b.r
+}
+
+// An operand: a register, a 32-bit immediate, or memory.
+const OK_R := 0
+const OK_I := 1
+const OK_M := 2
+
+struct Opr {
+    int k
+    int r
+    int i
+    Mem m
+}
+
+// A double operand: a register, or memory.
+struct XOp {
+    bool is_x
+    int x
+    Mem m
+}
+
+fn fits32(int.long c) -> bool {
+    return c >= I32_MIN and c <= I32_MAX
+}
+
+const FU_NONE := 0
+const FU_DOUBLES := 1
+const FU_MASK := 2
+
+// The function being emitted.
+struct EmSt {
+    Loc[] loc
+    int[] off
+    // how far below the return address rsp is, and what's pushed on top
+    int vb
+    int pushed
+    bool catch
+    int[] saved
+    int[] labels
+    int[] stubs
+    bool[] index
+    // each index trap's own stub: label, where the index and the length
+    // are, the message
+    int[] is_l
+    int[] is_r
+    Opr[] is_o
+    int[] is_msg
+    int[] fwd
+    int[] idom
+    int cur
+    // how many times each value is read
+    int[] reads
+    // a test left for the branch after it to do itself
+    int fused
+    int fu_cc
+    int fu_a
+    int fu_b
+    int.long fu_m
+    bool[] low32
+    // a load the next instruction reads straight from memory
+    bool folded
+    int fold_v
+    Addr fold_addr
+    bool[] free_div
+    // the long way of a division of big numbers, written after the function
+    int[] cd_wide
+    int[] cd_done
+    int[] cd_op
+    int[] cd_r
+    int[] cd_from
+    int[] cd_to
+    int[] cd_zero
+    // the division about to be emitted checks its divisor for 0 itself
+    int zero_check
+    // (32-bit x86) values nothing reads past their low 32 bits (but for
+    // ints, whose top halves moves and compares rebuild from the low ones)
+    bool[] m32low
+    // (32-bit x86) values that always hold an int (sign-extended)
+    bool[] m32sx
+    // (32-bit x86) the saved registers' halves the body never writes are
+    // left out of the pushes and pops (x86_32's m32_saves)
+    bool hs
+}
+
+priv fn is_div_op(int o) -> bool {
+    return o == OP_SDIV or o == OP_SREM or o == OP_UDIV or o == OP_UREM
+}
+
+// The divisions that aren't on a cycle of values.
+// (32-bit x86) A loop's head: the registers its first block reads most
+// before writing them
+// (the low half only of values whose top half nothing reads), for x86_32
+// to keep in real registers round the loop.
+fn Gen.em_k_pre(mut self, LFunc f, int b) {
+    int[] regs := []
+    int[] cnt := []
+    bool[] wide := []
+    int[] vals := []
+    // (a register the block wrote already isn't read from the way in)
+    int[] wrote := []
+    for i in f.blocks[b].insts {
+        for v in i.uses() {
+            p := self.em_p(v)
+            if p.k == PK_REG and !(p.r in wrote) {
+                vals.add(v)
+            }
+        }
+        for v in i.defs() {
+            p := self.em_p(v)
+            if p.k == PK_REG {
+                wrote.add(p.r)
+            }
+        }
+    }
+    for v in f.blocks[b].term.uses() {
+        p := self.em_p(v)
+        if p.k == PK_REG and !(p.r in wrote) {
+            vals.add(v)
+        }
+    }
+    for v in vals {
+        p := self.em_p(v)
+        if p.k != PK_REG or p.r == R_RSP {
+            continue
+        }
+        w := !(v < self.em.low32.len and self.em.low32[v]) and !(v < self.em.m32low.len and self.em.m32low[v])
+        at := regs.find(p.r)
+        if at < 0 {
+            regs.add(p.r)
+            cnt.add(1)
+            wide.add(w)
+        } else {
+            cnt[at] += 1
+            if w {
+                wide[at] = true
+            }
+        }
+    }
+    int[] parts := []
+    while parts.len < 4 and regs.len > 0 {
+        best := 0
+        for k in 0..regs.len {
+            if cnt[k] > cnt[best] {
+                best = k
+            }
+        }
+        parts.add(regs[best] * 2)
+        if wide[best] and parts.len < 4 {
+            parts.add(regs[best] * 2 + 1)
+        }
+        regs.remove(best)
+        cnt.remove(best)
+        wide.remove(best)
+    }
+    self.a.k_pre(parts)
+}
+
+fn quick_divides(LFunc f) -> bool[] {
+    int[] ub1 := []
+    int[] db1 := []
+    n := f.nv
+    bool[] free := [false].repeat(n)
+    int[] divs := []
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_BIN and is_div_op(i.sub) and i.b.is_v {
+                divs.add(i.d)
+            }
+        }
+    }
+    if divs.len == 0 {
+        return free
+    }
+    // where each value goes: into what's made from it
+    int[][] next := [[]].repeat(n)
+    int.long edges := 0
+    for b in f.blocks {
+        for ph in b.phis {
+            for a in ph.vals {
+                next[a].add(ph.d)
+                edges += 1
+            }
+        }
+        for i in b.insts {
+            if i.op == I_PARCOPY {
+                for k in 0..i.dsts.len {
+                    next[i.args[k]].add(i.dsts[k])
+                    edges += 1
+                }
+            } else {
+                i.defs_into(db1)
+                i.uses_into(ub1)
+                for u in ub1 {
+                    for d in db1 {
+                        next[u].add(d)
+                        edges += 1
+                    }
+                }
+            }
+        }
+    }
+    // (a function with very many divisions keeps them all as they were)
+    if int.long(divs.len) * (edges + int.long(n)) > 40000000 {
+        return free
+    }
+    int[] seen := [0].repeat(n)
+    for k, d in divs {
+        mark := k + 1
+        int[] stack := next[d]
+        cycle := false
+        while stack.len > 0 {
+            v := stack.pop()
+            if v == d {
+                cycle = true
+                break
+            }
+            if seen[v] == mark {
+                continue
+            }
+            seen[v] = mark
+            stack.extend(next[v])
+        }
+        free[d] = !cycle
+    }
+    return free
+}
+
+priv fn m32_want(mut int[] need, int v, int bits) -> bool {
+    if v >= 0 and v < need.len and need[v] < bits {
+        need[v] = bits
+        return true
+    }
+    return false
+}
+
+// (32-bit x86 only) Whether instruction i always makes an int (its 64
+// bits the sign extension of its low 32), as emit carries it out.
+priv fn m32_sext_inst(LFunc f, Inst i) -> bool {
+    op := i.op
+    if op != I_CALL and i.d >= 0 and i.d < f.sx_ok.len and f.sx_ok[i.d] {
+        return true
+    }
+    if op == I_CONST {
+        return i.imm >= I32_MIN and i.imm <= I32_MAX
+    }
+    if op == I_UN {
+        return i.sub == U_SX32 or i.sub == U_SX16 or i.sub == U_ZX16 or i.sub == U_ZX8
+    }
+    if op == I_CMP or op == I_FCMP {
+        return true
+    }
+    if op == I_LOADN {
+        return i.w == 1 or i.w == 2 or (i.w == 4 and i.flag)
+    }
+    if op == I_PARAM {
+        return i.msg >= 0 and i.msg < f.param_small.len and f.param_small[i.msg]
+    }
+    if op == I_BIN and (i.sub == OP_ADD or i.sub == OP_SUB) {
+        return i.d >= 0 and i.d < f.sx_ok.len and f.sx_ok[i.d]
+    }
+    if op == I_BIN and i.sub == OP_AND {
+        // (x & c, 0 <= c < 2^31, is in [0, c])
+        return !i.b.is_v and i.b.i >= 0 and i.b.i <= I32_MAX
+    }
+    return false
+}
+
+// (32-bit x86 only) Values that always hold an int: every place that
+// makes one makes an int or copies one (a value may be made in several
+// places once registers are given out).
+fn m32_sext_values(LFunc f) -> bool[] {
+    int[] db := []
+    n := f.nv
+    bool[] yes := [true].repeat(n)
+    bool[] made := [false].repeat(n)
+    // copies: cd[k] = cs[k]
+    int[] cd := []
+    int[] cs := []
+    for blk in f.blocks {
+        for ph in blk.phis {
+            made[ph.d] = true
+            for a in ph.vals {
+                cd.add(ph.d)
+                cs.add(a)
+            }
+        }
+        for i in blk.insts {
+            if i.op == I_COPY {
+                made[i.d] = true
+                cd.add(i.d)
+                cs.add(i.a)
+            } else if i.op == I_PARCOPY {
+                for k in 0..i.dsts.len {
+                    made[i.dsts[k]] = true
+                    cd.add(i.dsts[k])
+                    cs.add(i.args[k])
+                }
+            } else {
+                i.defs_into(db)
+                ok := m32_sext_inst(f, i)
+                for d in db {
+                    made[d] = true
+                    if !ok {
+                        yes[d] = false
+                    }
+                }
+            }
+        }
+    }
+    for v in 0..n {
+        if !made[v] {
+            yes[v] = false
+        }
+    }
+    // (narrow's: an int wherever it's made)
+    bool[] sure := [false].repeat(n)
+    for v in 0..min(n, f.sx_ok.len) {
+        if f.sx_ok[v] and made[v] {
+            sure[v] = true
+            yes[v] = true
+        }
+    }
+    ch := true
+    while ch {
+        ch = false
+        for k in 0..cd.len {
+            s := cs[k]
+            if yes[cd[k]] and !sure[cd[k]] and !(s >= 0 and s < n and yes[s]) {
+                yes[cd[k]] = false
+                ch = true
+            }
+        }
+    }
+    return yes
+}
+
+// (32-bit x86 only) a cmp of two ints: the same in 32 bits
+fn m32_cmp32(bool[] sx, int a, Opd b, int cc) -> bool {
+    if !(cc == CC_E or cc == CC_NE or cc == CC_L or cc == CC_GE or cc == CC_LE or cc == CC_G or cc == CC_B or cc == CC_AE or cc == CC_BE or cc == CC_A) {
+        return false
+    }
+    if a < 0 or a >= sx.len or !sx[a] {
+        return false
+    }
+    if b.is_v {
+        return b.v >= 0 and b.v < sx.len and sx[b.v]
+    }
+    return b.i >= I32_MIN and b.i <= I32_MAX
+}
+
+priv fn m32_sx_bits(bool[] sx, int v, int bits) -> int {
+    if v >= 0 and v < sx.len and sx[v] {
+        return min(bits, 32)
+    }
+    return bits
+}
+
+// (32-bit x86 only) How many low bits of each value something reads, on
+// the code as it's emitted (narrow's count, again after the passes that
+// follow it and the register allocator's copies): a value only ever read
+// in its low 32 bits is worked out in 32 bits there. An int (sx) given
+// to a call or returned counts as read in 32 bits (the move to the
+// argument's register rebuilds its top half: MV_SX), and so does one
+// compared with another int (a 32-bit cmp).
+fn m32_low_values(LFunc f, bool[] sx) -> bool[] {
+    int[] ub4 := []
+    int[] ub3 := []
+    int[] ub2 := []
+    n := f.nv
+    int[] need := [0].repeat(n)
+    ch := true
+    while ch {
+        ch = false
+        b := f.blocks.len - 1
+        while b >= 0 {
+            blk := f.blocks[b]
+            b -= 1
+            bits := 64
+            if blk.term.kind == TM_BR and (blk.term.w32 or m32_cmp32(sx, blk.term.a, blk.term.b, blk.term.cc)) {
+                bits = 32
+            }
+            blk.term.uses_into(ub2)
+            for v in ub2 {
+                tb := bits
+                if blk.term.kind == TM_RET {
+                    tb = m32_sx_bits(sx, v, bits)
+                }
+                if m32_want(need, v, tb) {
+                    ch = true
+                }
+            }
+            k := blk.insts.len - 1
+            while k >= 0 {
+                i := blk.insts[k]
+                k -= 1
+                op := i.op
+                s := i.sub
+                kd := 64
+                if i.op != I_CALL and i.op != I_PARCOPY and i.d >= 0 and i.d < n {
+                    kd = need[i.d]
+                }
+                if (op == I_CMP and (i.flag or m32_cmp32(sx, i.a, i.b, i.sub))) or (op == I_TRAP and (i.flag or m32_cmp32(sx, i.a, i.b, i.sub)) and !(i.msg >= 0 and i.msg < f.stubs.len and f.stubs[i.msg].index)) or (op == I_BIN and (s == OP_SDIV32 or s == OP_SREM32 or s == OP_UDIV32 or s == OP_UREM32 or s == OP_ROR32)) {
+                    i.uses_into(ub3)
+                    for v in ub3 {
+                        if m32_want(need, v, 32) {
+                            ch = true
+                        }
+                    }
+                } else if op == I_COPY or (op == I_UN and (s == U_NEG or s == U_NOT)) {
+                    if m32_want(need, i.a, kd) {
+                        ch = true
+                    }
+                } else if op == I_PARCOPY {
+                    for j in 0..i.dsts.len {
+                        if m32_want(need, i.args[j], need[i.dsts[j]]) {
+                            ch = true
+                        }
+                    }
+                } else if op == I_CALL {
+                    for v in i.args {
+                        if m32_want(need, v, m32_sx_bits(sx, v, 64)) {
+                            ch = true
+                        }
+                    }
+                } else if op == I_BIN and (s == OP_ADD or s == OP_SUB or s == OP_MUL or s == OP_AND or s == OP_OR or s == OP_XOR) {
+                    if m32_want(need, i.a, kd) {
+                        ch = true
+                    }
+                    if i.b.is_v and m32_want(need, i.b.v, kd) {
+                        ch = true
+                    }
+                } else if op == I_BIN and s == OP_SHL {
+                    if m32_want(need, i.a, kd) {
+                        ch = true
+                    }
+                    if i.b.is_v and m32_want(need, i.b.v, 64) {
+                        ch = true
+                    }
+                } else if op == I_UN and (s == U_SX32 or s == U_ZX32 or s == U_SX16 or s == U_ZX16 or s == U_ZX8) {
+                    w := 8
+                    if s == U_SX32 or s == U_ZX32 {
+                        w = 32
+                    } else if s == U_SX16 or s == U_ZX16 {
+                        w = 16
+                    }
+                    if m32_want(need, i.a, min(kd, w)) {
+                        ch = true
+                    }
+                } else if op == I_STOREN {
+                    if i.addr.base == A_VAL or i.addr.base == A_IDX {
+                        if m32_want(need, i.addr.x, 64) {
+                            ch = true
+                        }
+                    }
+                    if i.addr.base == A_IDX {
+                        if m32_want(need, i.addr.y, 64) {
+                            ch = true
+                        }
+                    }
+                    if m32_want(need, i.a, i.w * 8) {
+                        ch = true
+                    }
+                } else {
+                    i.uses_into(ub4)
+                    for v in ub4 {
+                        if m32_want(need, v, 64) {
+                            ch = true
+                        }
+                    }
+                }
+            }
+            for ph in blk.phis {
+                for a in ph.vals {
+                    if m32_want(need, a, need[ph.d]) {
+                        ch = true
+                    }
+                }
+            }
+        }
+    }
+    return [(k <= 32) for k in need]
+}
+
+// Emits f. Where its values live is the last of `als`, taken off it.
+fn Gen.emit_fn(mut self, int fid, LFunc f, mut Alloc[] als) {
+    al_in := als.pop()
+    // (a list of its own: al_in is taken apart below)
+    int[] order := []
+    order.extend(al_in.order)
+    int[] sb7 := []
+    int[] ub6 := []
+    int[] ub5 := []
+    // a try's function keeps every register its caller counts on, and has
+    // two more words at the bottom of its frame
+    saved := al_in.saved
+    if f.catch {
+        saved = callee_regs()
+    }
+    int[] labels := []
+    for b in f.blocks {
+        labels.add(self.a.label())
+    }
+    int[] stubs := []
+    for s in f.stubs {
+        stubs.add(self.a.label())
+    }
+    int[] off := []
+    base := 8 * saved.len
+    for w in f.slots {
+        base += 8 * w
+        off.add(-base)
+    }
+    if f.catch {
+        base += 16
+    }
+    frame := base - 8 * saved.len
+    bool[] index := [s.index for s in f.stubs]
+    // (made here and moved in: nothing is copied but the short lists)
+    em := EmSt(loc = al_in.loc, off = off, vb = base, saved = saved, labels = labels, stubs = stubs, index = index, idom = dominators(f, order), reads = [0].repeat(f.nv), low32 = f.low32, catch = f.catch, free_div = quick_divides(f), zero_check = -1)
+    self.em = em
+    if self.a.m32 {
+        // (32-bit x86: div r32 is one instruction; int -> double isn't)
+        bool[] none := []
+        self.em.free_div = none
+        // blocks only jumped to keep what the registers hold (not the
+        // targets of a jump table)
+        bool[] table := [false].repeat(f.blocks.len)
+        for blk in f.blocks {
+            if blk.term.kind == TM_TABLE {
+                for tb in blk.term.vals {
+                    table[tb] = true
+                }
+                table[blk.term.other] = true
+            }
+        }
+        for b in 0..f.blocks.len {
+            if table[b] {
+                self.a.k_nojoin(labels[b])
+            } else {
+                self.a.k_join(labels[b])
+            }
+        }
+    }
+    if self.a.m32 {
+        self.em.m32sx = m32_sext_values(f)
+        self.em.m32low = m32_low_values(f, self.em.m32sx)
+    }
+    for blk in f.blocks {
+        for ph in blk.phis {
+            for v in ph.vals {
+                self.em.reads[v] += 1
+            }
+        }
+        for i in blk.insts {
+            i.uses_into(ub5)
+            for v in ub5 {
+                self.em.reads[v] += 1
+            }
+        }
+        blk.term.uses_into(ub6)
+        for v in ub6 {
+            self.em.reads[v] += 1
+        }
+    }
+
+    l := self.fn_labels[fid]
+    if self.a.m32 {
+        self.a.m32_dse(1)
+    }
+    self.a.bind(l)
+    // (32-bit x86: not for a try's function, which gives back every
+    // register whole when an error comes back to it)
+    self.em.hs = self.a.m32 and !f.catch and saved.len > 0
+    if self.em.hs {
+        self.a.m32_saves(1)
+    }
+    for r in saved {
+        self.a.push(r)
+    }
+    if self.em.hs {
+        self.a.m32_saves(2)
+    }
+    if frame > 0 {
+        left := frame
+        if self.os == OS_WINDOWS {
+            // Windows grows the stack one guard page at a time
+            while left >= 4096 {
+                self.a.alui(ALU_SUB, R_RSP, 4096)
+                self.a.alui_m(ALU_OR, mm(R_RSP, 0), 0)
+                left -= 4096
+            }
+        }
+        if left > 0 {
+            self.a.alui(ALU_SUB, R_RSP, left)
+        }
+    }
+    gave_up := self.a.label()
+    if f.catch {
+        self.a.lea(R_RAX, rip_label(gave_up))
+        self.a.store(mm(R_RSP, 8), R_RAX)
+        st := self.try_state(R_R11)
+        self.a.load(R_RAX, st)
+        self.a.store(mm(R_RSP, 0), R_RAX)
+        self.a.store(st, R_RSP)
+    }
+    // the arguments move to where the allocator put them
+    args := arg_regs()
+    Pl[] ms := []
+    Pl[] md := []
+    int[] mv := []
+    for i in f.blocks[0].insts {
+        if i.op == I_PARAM {
+            src := Pl(k = PK_MEM, r = 8 + 8 * (i.msg - 6))
+            if i.msg < 6 {
+                src = pl_reg(args[i.msg])
+            }
+            dst := self.em_p(i.d)
+            if dst.k != PK_NONE {
+                ms.add(src)
+                md.add(dst)
+                mv.add(self.em_mv(-1, i.d))
+            }
+        }
+    }
+    self.em_par_move(ms, md, mv)
+
+    // blocks that would only jump on aren't emitted; jumps go straight to
+    // where they lead
+    int[] fwd := identity_alias(f.blocks.len)
+    for b in order {
+        if b == 0 or f.blocks[b].phis.len > 0 {
+            continue
+        }
+        empty := true
+        for i in f.blocks[b].insts {
+            if i.op != I_PARCOPY {
+                empty = false
+                break
+            }
+            for k in 0..i.dsts.len {
+                pd := self.em_p(i.dsts[k])
+                if !(pd.k == PK_NONE or (pl_eq(pd, self.em_src(i.args[k])) and self.em_mv(i.args[k], i.dsts[k]) != MV_SX)) {
+                    empty = false
+                }
+            }
+            if !empty {
+                break
+            }
+        }
+        if empty and f.blocks[b].term.kind == TM_JMP {
+            fwd[b] = f.blocks[b].term.t
+        }
+    }
+    for b in 0..fwd.len {
+        t := fwd[b]
+        n := 0
+        while fwd[t] != t and n < 64 {
+            t = fwd[t]
+            n += 1
+        }
+        fwd[b] = t
+    }
+    int[] shown := []
+    for b in order {
+        if fwd[b] == b {
+            shown.add(b)
+        }
+    }
+    for b in 0..f.blocks.len {
+        self.em.labels[b] = self.em.labels[fwd[b]]
+    }
+    self.em.fwd = fwd
+    // (which blocks are inside a loop: worked out once one divides)
+    bool[] loopy := []
+    for k, b in shown {
+        self.em.cur = b
+        next := -1
+        if k + 1 < shown.len {
+            next = shown[k + 1]
+        }
+        // NOPs before a loop (loop_pad): what they depend on but the place
+        divides := false
+        for i in f.blocks[b].insts {
+            if i.op == I_BIN and is_divide(i.sub) {
+                divides = true
+            }
+        }
+        lp := 0
+        if divides {
+            if loopy.len == 0 {
+                loopy = in_loops(f, self.em.idom)
+            }
+            if loopy[b] {
+                lp = LP_DIV
+            }
+        }
+        if starts_loop(f, self.em.idom, b) {
+            lp = lp | LP_LOOP
+            // a loop of one short block
+            f.blocks[b].term.succs_into(sb7)
+            for t in sb7 {
+                if self.em.fwd[t] == b {
+                    traps := 0
+                    for i in f.blocks[b].insts {
+                        if i.op == I_TRAP {
+                            traps += 1
+                        }
+                    }
+                    est := 5 * f.blocks[b].insts.len + 4 * traps + 12
+                    lp = lp | LP_BACK | (est << 3)
+                    break
+                }
+            }
+        }
+        if lp != 0 {
+            if self.a.par {
+                // (placed when the code is joined)
+                self.a.pad_at.add(self.a.pos())
+                self.a.pad_p.add(lp)
+            } else {
+                self.a.nops(loop_pad(self.a.pos(), self.os, lp))
+            }
+        }
+        lb := self.em.labels[b]
+        if self.a.m32 and starts_loop(f, self.em.idom, b) {
+            self.em_k_pre(f, b)
+        }
+        self.a.bind(lb)
+        self.em_body(f, b)
+        self.em_term(f, f.blocks[b].term, next)
+    }
+    if f.catch {
+        // an error inside: the stack is back at the record; false, and out
+        self.a.bind(gave_up)
+        self.a.movi(R_RAX, 0)
+        self.a.alui(ALU_ADD, R_RSP, frame)
+        for r in rev_ints(saved) {
+            self.a.pop(r)
+        }
+        self.a.ret()
+    }
+    for i, s in f.stubs {
+        if s.index {
+            continue
+        }
+        self.a.bind(self.em.stubs[i])
+        self.lea_lit(R_RDI, s.text)
+        self.a.movi(R_RSI, blen(s.text))
+        p := self.rt_label(rt(RT_PANIC))
+        self.a.jmp(p)
+    }
+    // divisions of numbers of 2^32 and up, and of negative ones
+    for c in 0..self.em.cd_wide.len {
+        op := self.em.cd_op[c]
+        r := self.em.cd_r[c]
+        from := self.em.cd_from[c]
+        dest := self.em.cd_to[c]
+        zero := self.em.cd_zero[c]
+        self.a.bind(self.em.cd_wide[c])
+        if zero >= 0 {
+            self.a.test(r, r)
+            self.a.jcc(CC_E, zero)
+        }
+        if from != R_RAX {
+            self.a.mov(R_RAX, from)
+        }
+        tail := self.a.label()
+        if op == OP_SDIV or op == OP_SREM {
+            // x / -1 is -x, x % -1 is 0: the CPU's divide would crash on the
+            // lowest / -1
+            plain := self.a.label()
+            self.a.alui(ALU_CMP, r, -1)
+            self.a.jcc(CC_NE, plain)
+            if op == OP_SDIV {
+                self.a.neg(R_RAX)
+            } else {
+                self.a.movi(R_RDX, 0)
+            }
+            self.a.jmp(tail)
+            self.a.bind(plain)
+            self.a.cqo()
+            self.a.idiv(r)
+        } else {
+            self.a.movi(R_RDX, 0)
+            self.a.div(r)
+        }
+        self.a.bind(tail)
+        res := R_RDX
+        if op == OP_SDIV or op == OP_UDIV {
+            res = R_RAX
+        }
+        if dest != res {
+            self.a.mov(dest, res)
+        }
+        self.a.jmp(self.em.cd_done[c])
+    }
+    // an index trap jumps here with the index and the length still where
+    // they were compared
+    for c in 0..self.em.is_l.len {
+        place := f.stubs[self.em.is_msg[c]].text
+        self.a.bind(self.em.is_l[c])
+        o := self.em.is_o[c]
+        if o.k == OK_R {
+            self.a.mov(R_R11, o.r)
+        } else if o.k == OK_I {
+            self.a.movi(R_R11, o.i)
+        } else {
+            self.a.load(R_R11, o.m)
+        }
+        self.a.mov(R_RDI, self.em.is_r[c])
+        self.a.mov(R_RSI, R_R11)
+        self.lea_lit(R_RDX, place)
+        self.a.movi(R_RCX, blen(place))
+        p := self.rt_label(rt(RT_INDEXERROR))
+        self.a.jmp(p)
+    }
+    if self.em.hs {
+        self.a.m32_saves(4)
+    }
+    if self.a.m32 {
+        self.a.m32_dse(2)
+    }
+}
+
+// What decides a loop's NOPs (loop_pad): a division in a loop, a loop's
+// start, a loop of one block (its estimated size << 3)
+const LP_DIV := 1
+const LP_LOOP := 2
+const LP_BACK := 4
+
+// How many bytes of NOPs go before a block that starts at `at` in the code
+// (lp: LP_*). A loop starts on a 16-byte line when that takes at most 10
+// bytes of NOPs, else on an 8-byte one (Linux code starts 16 bytes into a
+// 32-byte line, after the ELF headers); a division in a loop on a 32-byte
+// one when that takes at most 15.
+fn loop_pad(int at, int os, int lp) -> int {
+    phase := 0
+    if os == OS_LINUX {
+        phase = 16
+    }
+    pos := at + phase
+    to32 := (32 - pos % 32) % 32
+    to16 := (16 - pos % 16) % 16
+    to8 := (8 - pos % 8) % 8
+    if (lp & LP_DIV) != 0 and to32 <= 15 {
+        return to32
+    }
+    if (lp & LP_LOOP) == 0 {
+        return 0
+    }
+    pad := to8
+    if to16 <= 10 {
+        pad = to16
+    }
+    // a loop of one short block stays inside one 64-byte line when a few
+    // more NOPs do that
+    if (lp & LP_BACK) != 0 {
+        est := lp >> 3
+        lin := 0
+        if os == OS_LINUX {
+            lin = 48
+        }
+        here := (at + lin) % 64
+        if est <= 64 and (here + pad) % 64 + est > 64 {
+            for k2 in 0..5 {
+                p := to8 + 8 * k2
+                if (here + p) % 64 + est <= 64 {
+                    pad = p
+                    break
+                }
+            }
+        }
+    }
+    return pad
+}
+
+// The blocks inside a loop: those a loop's head dominates that dominate a
+// block jumping back to it (on the way up the dominator tree from that
+// block to the head).
+fn in_loops(LFunc f, int[] idom) -> bool[] {
+    bool[] inside := [false].repeat(f.blocks.len)
+    for h in 0..f.blocks.len {
+        for p in f.blocks[h].preds {
+            if !dominates(idom, h, p) {
+                continue
+            }
+            x := p
+            while true {
+                inside[x] = true
+                if x == h or idom[x] < 0 or idom[x] == x {
+                    break
+                }
+                x = idom[x]
+            }
+        }
+    }
+    return inside
+}
+
+// A block a loop goes round to: the loop's first block, or (when that is
+// small enough to be copied to the loop's end) the block it leads to.
+fn starts_loop(LFunc f, int[] idom, int b) -> bool {
+    if loop_head(f, idom, b) {
+        return true
+    }
+    for h in f.blocks[b].preds {
+        if loop_head(f, idom, h) and head_copied(f, idom, h) and dominates(idom, h, b) {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn loop_head(LFunc f, int[] idom, int h) -> bool {
+    for p in f.blocks[h].preds {
+        if dominates(idom, h, p) {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn small_block(LBlock blk) -> bool {
+    if blk.insts.len > 4 or blk.term.kind != TM_BR {
+        return false
+    }
+    for i in blk.insts {
+        if i.op == I_CALL {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn head_copied(LFunc f, int[] idom, int h) -> bool {
+    if !small_block(f.blocks[h]) {
+        return false
+    }
+    for p in f.blocks[h].preds {
+        if dominates(idom, h, p) and f.blocks[p].term.kind == TM_JMP and f.blocks[p].term.t == h {
+            for i in f.blocks[p].insts {
+                if i.op != I_PARCOPY {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+// ---------- operands ----------
+
+// The stack at offset o from the return address.
+fn Gen.em_fm(self, int o) -> Mem {
+    return mm(R_RSP, o + self.em.vb + self.em.pushed)
+}
+
+fn Gen.em_p(self, int v) -> Pl {
+    l := self.em.loc[v]
+    if l.kind == LOC_REG {
+        return pl_reg(l.r)
+    }
+    if l.kind == LOC_XMM {
+        return pl_xmm(l.r)
+    }
+    if l.kind == LOC_SPILL {
+        return Pl(k = PK_MEM, r = self.em.off[l.r])
+    }
+    if l.kind == LOC_CONST {
+        return pl_const(l.k)
+    }
+    if l.kind == LOC_ADDR {
+        return pl_addr(l.addr)
+    }
+    return Pl(k = PK_NONE)
+}
+
+fn Gen.em_src(self, int v) -> Pl {
+    p := self.em_p(v)
+    if p.k == PK_NONE {
+        return pl_const(0)
+    }
+    return p
+}
+
+fn Gen.em_addr_mem(mut self, Addr a, int scratch) -> Mem {
+    if a.base == A_SLOT {
+        return self.em_fm(self.em.off[a.x] + a.disp)
+    }
+    if a.base == A_RIP {
+        return ripd(a.x, a.t, a.disp)
+    }
+    if a.base == A_VAL {
+        r := self.em_reg_of(a.x, scratch)
+        return mm(r, a.disp)
+    }
+    // base + index: whichever isn't in a register goes in `scratch`; when
+    // neither is, scratch = index * scale + base
+    sb := self.em_src(a.x)
+    si := self.em_src(a.y)
+    if sb.k == PK_REG and si.k == PK_REG {
+        return mmi(sb.r, si.r, a.scale, a.disp)
+    }
+    if sb.k == PK_REG {
+        self.em_mov_p(si, pl_reg(scratch))
+        return mmi(sb.r, scratch, a.scale, a.disp)
+    }
+    if si.k == PK_REG {
+        self.em_mov_p(sb, pl_reg(scratch))
+        return mmi(scratch, si.r, a.scale, a.disp)
+    }
+    self.em_mov_p(si, pl_reg(scratch))
+    if a.scale == 2 {
+        self.a.shl_i(scratch, 1)
+    } else if a.scale == 4 {
+        self.a.shl_i(scratch, 2)
+    } else if a.scale == 8 {
+        self.a.shl_i(scratch, 3)
+    }
+    if sb.k == PK_MEM {
+        self.a.alu_m(ALU_ADD, scratch, self.em_fm(sb.r))
+    } else if sb.k == PK_CONST and fits32(sb.c) {
+        self.a.alui(ALU_ADD, scratch, int(sb.c))
+    } else {
+        // (an address or a big constant: rax lends a hand, kept on the
+        // stack meanwhile)
+        self.a.push(R_RAX)
+        self.em.pushed += 8
+        self.em_mov_p(sb, pl_reg(R_RAX))
+        self.a.alu(ALU_ADD, scratch, R_RAX)
+        self.a.pop(R_RAX)
+        self.em.pushed -= 8
+    }
+    return mm(scratch, a.disp)
+}
+
+// A register holding v (v's own, or `scratch` loaded with it).
+fn Gen.em_reg_of(mut self, int v, int scratch) -> int {
+    // (in a register, the usual case: no Pl is made)
+    if self.em.loc[v].kind == LOC_REG {
+        return self.em.loc[v].r
+    }
+    s := self.em_src(v)
+    if s.k == PK_REG {
+        return s.r
+    }
+    self.em_mov_p(s, pl_reg(scratch))
+    return scratch
+}
+
+// Puts v into register r.
+fn Gen.em_into(mut self, int r, int v) {
+    if self.em.loc[v].kind == LOC_REG {
+        from := self.em.loc[v].r
+        if from != r {
+            self.a.mov(r, from)
+        }
+        return
+    }
+    s := self.em_src(v)
+    self.em_mov_p(s, pl_reg(r))
+}
+
+fn Gen.em_dest(self, int v) -> int {
+    l := self.em.loc[v]
+    if l.kind == LOC_REG {
+        return l.r
+    }
+    return R_RAX
+}
+
+// v's result is in r: store it where v lives.
+fn Gen.em_finish(mut self, int v, int r) {
+    if self.em.loc[v].kind == LOC_REG {
+        dst := self.em.loc[v].r
+        if dst != r {
+            self.a.mov(dst, r)
+        }
+        return
+    }
+    d := self.em_p(v)
+    if d.k == PK_REG or d.k == PK_XMM or d.k == PK_MEM {
+        self.em_mov_p(pl_reg(r), d)
+    }
+}
+
+// The 8 bytes of a constant, in the program's data.
+fn Gen.em_flit(mut self, int.long c) -> Mem {
+    if self.a.par {
+        return self.req(RQ_CONST, "", c, 0)
+    }
+    byte[] b := []
+    for k in 0..8 {
+        b.add(byte(int((c >> (8 * k)) & 255)))
+    }
+    t := self.a.bytes(b)
+    return ripd(TG_DATA, int.long(t), 0)
+}
+
+priv fn opd_place(Gen g, Opd o) -> Pl {
+    if o.is_v {
+        return g.em_src(o.v)
+    }
+    return pl_const(o.i)
+}
+
+// An xmm register holding a double (its own, or `scratch` loaded).
+fn Gen.em_xreg_of(mut self, Opd o, int scratch) -> int {
+    s := pl_const(o.i)
+    if o.is_v {
+        s = self.em_src(o.v)
+    }
+    if s.k == PK_XMM {
+        return s.r
+    }
+    self.em_mov_p(s, pl_xmm(scratch))
+    return scratch
+}
+
+// A double operand as an instruction can take it.
+fn Gen.em_xopd(mut self, Opd o, int scratch) -> XOp {
+    s := pl_const(o.i)
+    if o.is_v {
+        s = self.em_src(o.v)
+    }
+    if s.k == PK_XMM {
+        return XOp(is_x = true, x = s.r)
+    }
+    if s.k == PK_MEM {
+        return XOp(m = self.em_fm(s.r))
+    }
+    if s.k == PK_CONST {
+        return XOp(m = self.em_flit(s.c))
+    }
+    self.em_mov_p(s, pl_xmm(scratch))
+    return XOp(is_x = true, x = scratch)
+}
+
+fn Gen.em_opd(mut self, Opd b, int scratch) -> Opr {
+    int.long c := b.i
+    if b.is_v {
+        if self.em.loc[b.v].kind == LOC_REG {
+            return Opr(k = OK_R, r = self.em.loc[b.v].r)
+        }
+        s := self.em_src(b.v)
+        if s.k == PK_CONST {
+            c = s.c
+        } else if s.k == PK_REG {
+            return Opr(k = OK_R, r = s.r)
+        } else if s.k == PK_XMM {
+            self.a.movq_rx(scratch, s.r)
+            return Opr(k = OK_R, r = scratch)
+        } else if s.k == PK_MEM {
+            return Opr(k = OK_M, m = self.em_fm(s.r))
+        } else {
+            m := self.em_addr_mem(s.addr(), scratch)
+            self.a.lea(scratch, m)
+            return Opr(k = OK_R, r = scratch)
+        }
+    }
+    if fits32(c) {
+        return Opr(k = OK_I, i = int(c))
+    }
+    self.a.movi(scratch, c)
+    return Opr(k = OK_R, r = scratch)
+}
+
+fn Gen.em_alu_o(mut self, int op, int dst, Opr o) {
+    if o.k == OK_R {
+        self.a.alu(op, dst, o.r)
+    } else if o.k == OK_I {
+        self.a.alui(op, dst, o.i)
+    } else {
+        self.a.alu_m(op, dst, o.m)
+    }
+}
+
+// (32-bit x86) a cmp of two ints, made in 32 bits
+fn Gen.em_cmp32(self, int a, Opd b, int cc) -> bool {
+    return self.a.m32 and m32_cmp32(self.em.m32sx, a, b, cc)
+}
+
+// cmp of a with b, of all 64 bits or (w32) of the low 32
+fn Gen.em_compare(mut self, int a, Opd b, bool w32) -> (int, Opr) {
+    ra := self.em_reg_of(a, R_RAX)
+    o := self.em_opd(b, R_R11)
+    if o.k == OK_I and o.i == 0 {
+        // against 0: test r, r says the same, a byte shorter
+        if w32 {
+            self.a.test32(ra, ra)
+        } else {
+            self.a.test(ra, ra)
+        }
+    } else if !w32 {
+        self.em_alu_o(ALU_CMP, ra, o)
+    } else if o.k == OK_R {
+        self.a.alu32(ALU_CMP, ra, o.r)
+    } else if o.k == OK_I {
+        self.a.alui32(ALU_CMP, ra, o.i)
+    } else {
+        self.a.alu_m32(ALU_CMP, ra, o.m)
+    }
+    return ra, o
+}
+
+// The operand in a register (for instructions that need one).
+fn Gen.em_opd_reg(mut self, Opd b, int scratch) -> int {
+    o := self.em_opd(b, scratch)
+    if o.k == OK_R {
+        return o.r
+    }
+    if o.k == OK_I {
+        self.a.movi(scratch, o.i)
+        return scratch
+    }
+    self.a.load(scratch, o.m)
+    return scratch
+}
+
+fn Gen.em_mov_p(mut self, Pl s, Pl d) {
+    if pl_eq(s, d) {
+        return
+    }
+    sk := s.k
+    dk := d.k
+    if sk == PK_REG and dk == PK_REG {
+        self.a.mov(d.r, s.r)
+    } else if sk == PK_MEM and dk == PK_REG {
+        self.a.load(d.r, self.em_fm(s.r))
+    } else if sk == PK_REG and dk == PK_MEM {
+        self.a.store(self.em_fm(d.r), s.r)
+    } else if sk == PK_MEM and dk == PK_MEM {
+        self.a.load(R_RAX, self.em_fm(s.r))
+        self.a.store(self.em_fm(d.r), R_RAX)
+    } else if sk == PK_CONST and dk == PK_REG {
+        self.a.movi(d.r, s.c)
+    } else if sk == PK_CONST and dk == PK_MEM {
+        if fits32(s.c) {
+            self.a.store_imm(self.em_fm(d.r), int(s.c))
+        } else {
+            self.a.movi(R_RAX, s.c)
+            self.a.store(self.em_fm(d.r), R_RAX)
+        }
+    } else if sk == PK_ADDR and dk == PK_REG {
+        m := self.em_addr_mem(s.addr(), R_R11)
+        self.a.lea(d.r, m)
+    } else if sk == PK_ADDR and dk == PK_MEM {
+        m := self.em_addr_mem(s.addr(), R_R11)
+        self.a.lea(R_RAX, m)
+        self.a.store(self.em_fm(d.r), R_RAX)
+    } else if sk == PK_XMM and dk == PK_XMM {
+        self.a.movaps(d.r, s.r)
+    } else if sk == PK_XMM and dk == PK_REG {
+        self.a.movq_rx(d.r, s.r)
+    } else if sk == PK_REG and dk == PK_XMM {
+        self.a.movq_xr(d.r, s.r)
+    } else if sk == PK_MEM and dk == PK_XMM {
+        self.a.movsd_load(d.r, self.em_fm(s.r))
+    } else if sk == PK_XMM and dk == PK_MEM {
+        self.a.movsd_store(self.em_fm(d.r), s.r)
+    } else if sk == PK_CONST and dk == PK_XMM and s.c == 0 {
+        self.a.xorps(d.r, d.r)
+    } else if sk == PK_CONST and dk == PK_XMM {
+        m := self.em_flit(s.c)
+        self.a.movsd_load(d.r, m)
+    } else if sk == PK_ADDR and dk == PK_XMM {
+        m := self.em_addr_mem(s.addr(), R_R11)
+        self.a.lea(R_R11, m)
+        self.a.movq_xr(d.r, R_R11)
+    }
+}
+
+// How a move is made: all 64 bits; (32-bit x86) only the low half, when
+// nothing reads the destination's top half; or the low half sign-extended,
+// when the source is an int whose top half may not be there.
+const MV_FULL := 0
+const MV_LO := 1
+const MV_SX := 2
+
+// (32-bit x86) v's top half may be stale: nothing reads it, or it's an int
+// whose readers rebuild it
+// (32-bit x86) value v is an int: its top half is its low half's sign
+fn Gen.em_sx(self, int v) -> bool {
+    return self.a.m32 and v >= 0 and v < self.em.m32sx.len and self.em.m32sx[v]
+}
+
+fn Gen.em_lazy(self, int v) -> bool {
+    return v >= 0 and v < self.em.m32low.len and self.em.m32low[v]
+}
+
+// A move of value s into value d (-1: a place that needs all 64 bits, or
+// a value whose top half is there).
+fn Gen.em_mv(self, int s, int d) -> int {
+    if !self.a.m32 {
+        return MV_FULL
+    }
+    if d >= 0 and self.em_lazy(d) {
+        return MV_LO
+    }
+    if self.em_lazy(s) and s < self.em.m32sx.len and self.em.m32sx[s] {
+        return MV_SX
+    }
+    return MV_FULL
+}
+
+fn Gen.em_mov_m(mut self, Pl s, Pl d, int mode) {
+    gpr := s.k != PK_XMM and d.k != PK_XMM and !(s.k == PK_REG and s.r == R_RSP) and !(d.k == PK_REG and d.r == R_RSP)
+    if mode == MV_FULL or !gpr {
+        self.em_mov_p(s, d)
+        return
+    }
+    if mode == MV_LO {
+        if pl_eq(s, d) {
+            return
+        }
+        if d.k == PK_REG and s.k == PK_REG {
+            self.a.m32_lo_mov(d.r, s.r)
+        } else if d.k == PK_REG and s.k == PK_CONST {
+            self.a.m32_lo_movi(d.r, s.c)
+        } else if d.k == PK_REG and s.k == PK_MEM {
+            self.a.m32_lo_load(d.r, self.em_fm(s.r))
+        } else {
+            self.em_mov_p(s, d)
+        }
+        return
+    }
+    // MV_SX (also in place)
+    if s.k == PK_REG and d.k == PK_REG {
+        self.a.movsxd(d.r, s.r)
+    } else if s.k == PK_MEM and d.k == PK_REG {
+        self.a.movsxd_m(d.r, self.em_fm(s.r))
+    } else {
+        self.em_mov_p(s, d)
+        if (s.k == PK_REG or s.k == PK_MEM) and d.k == PK_MEM {
+            self.a.m32_sx_m(self.em_fm(d.r))
+        }
+    }
+}
+
+// Moves that all happen at once (sources are read before any write).
+// modes: how each is made (empty: all MV_FULL).
+fn Gen.em_par_move(mut self, Pl[] src_in, Pl[] dst_in, int[] modes) {
+    // (most of the time nothing has to move)
+    moves := 0
+    for k in 0..src_in.len {
+        if !pl_eq(src_in[k], dst_in[k]) or (modes.len > 0 and modes[k] == MV_SX) {
+            moves += 1
+        }
+    }
+    if moves == 0 {
+        return
+    }
+    Pl[] ms := []
+    Pl[] md := []
+    int[] mk := []
+    // (an int's top half rebuilt where it is: after the others)
+    Pl[] fix := []
+    for k in 0..src_in.len {
+        mode := MV_FULL
+        if modes.len > 0 {
+            mode = modes[k]
+        }
+        if !pl_eq(src_in[k], dst_in[k]) {
+            ms.add(src_in[k])
+            md.add(dst_in[k])
+            mk.add(mode)
+        } else if mode == MV_SX {
+            fix.add(dst_in[k])
+        }
+    }
+    while ms.len > 0 {
+        ready := -1
+        for i in 0..ms.len {
+            blocked := false
+            for j in 0..ms.len {
+                if j != i and pl_eq(ms[j], md[i]) {
+                    blocked = true
+                    break
+                }
+            }
+            if !blocked {
+                ready = i
+                break
+            }
+        }
+        if ready >= 0 {
+            s := ms.remove(ready)
+            d := md.remove(ready)
+            mode := mk.remove(ready)
+            self.em_mov_m(s, d, mode)
+        } else {
+            // a cycle: park one destination's old value in r11 (or xmm15)
+            d := md[0]
+            park := pl_reg(R_R11)
+            if d.k == PK_XMM {
+                park = pl_xmm(15)
+            }
+            self.em_mov_p(d, park)
+            for k in 0..ms.len {
+                if pl_eq(ms[k], d) {
+                    ms[k] = park
+                }
+            }
+        }
+    }
+    for d in fix {
+        self.em_mov_m(d, d, MV_SX)
+    }
+}
+
+fn Gen.em_par1(mut self, Pl s, Pl d, int mode) {
+    // (one move: nothing can be in its way)
+    self.em_mov_m(s, d, mode)
+}
+
+// ---------- instructions ----------
+
+fn Gen.em_inst(mut self, Inst i) {
+    op := i.op
+    if op == I_PARAM {
+        return
+    }
+    if op == I_CONST {
+        // small constants are rebuilt where they're used; big ones are
+        // loaded once into their register
+        l := self.em.loc[i.d]
+        if l.kind == LOC_REG and self.em_lazy(i.d) {
+            self.a.m32_lo_movi(l.r, i.imm)
+        } else if l.kind == LOC_REG or l.kind == LOC_SPILL {
+            t := self.em_dest(i.d)
+            self.a.movi(t, i.imm)
+            self.em_finish(i.d, t)
+        }
+        return
+    }
+    if op == I_LEA {
+        if i.addr.base == A_SLOT or i.addr.base == A_RIP {
+            return
+        }
+        t := self.em_dest(i.d)
+        m := self.em_addr_mem(i.addr, R_R11)
+        self.a.lea(t, m)
+        self.em_finish(i.d, t)
+        return
+    }
+    if op == I_COPY {
+        s := self.em_src(i.a)
+        dd := self.em_p(i.d)
+        if dd.k != PK_NONE {
+            self.em_par1(s, dd, self.em_mv(i.a, i.d))
+        }
+        return
+    }
+    if op == I_BIN {
+        self.em_bin(i.d, i.sub, i.a, i.b)
+        return
+    }
+    if op == I_UN and i.sub == U_I2F {
+        dx := 15
+        if self.em.loc[i.d].kind == LOC_XMM {
+            dx = self.em.loc[i.d].r
+        }
+        s := self.em_reg_of(i.a, R_R11)
+        self.a.cvtsi2sd(dx, s)
+        dd := self.em_p(i.d)
+        if dd.k != PK_NONE {
+            self.em_mov_p(pl_xmm(dx), dd)
+        }
+        return
+    }
+    if op == I_UN and i.sub == U_FSQRT {
+        x := self.em_xreg_of(opd_v(i.a), 15)
+        dx := 14
+        if self.em.loc[i.d].kind == LOC_XMM {
+            dx = self.em.loc[i.d].r
+        }
+        // (sqrtsd keeps the register's upper half: cleared first)
+        if dx != x {
+            self.a.xorps(dx, dx)
+        }
+        self.a.sqrtsd(dx, x)
+        dd := self.em_p(i.d)
+        if dd.k != PK_NONE {
+            self.em_mov_p(pl_xmm(dx), dd)
+        }
+        return
+    }
+    if op == I_UN and i.sub == U_F2I {
+        x := self.em_xreg_of(opd_v(i.a), 15)
+        t := self.em_dest(i.d)
+        self.a.cvttsd2si(t, x)
+        self.em_finish(i.d, t)
+        return
+    }
+    if op == I_FCMP {
+        cc := i.sub
+        self.em_ucomisd_of(cc, i.a, i.b.v)
+        t := self.em_dest(i.d)
+        if cc == CC_G or cc == CC_L {
+            self.a.setcc(CC_A, t)
+        } else if cc == CC_GE or cc == CC_LE {
+            self.a.setcc(CC_AE, t)
+        } else if cc == CC_E {
+            self.a.setcc(CC_E, t)
+            self.a.setcc(CC_NP, R_R11)
+            self.a.alu32(ALU_AND, t, R_R11)
+        } else {
+            self.a.setcc(CC_NE, t)
+            self.a.setcc(CC_P, R_R11)
+            self.a.alu32(ALU_OR, t, R_R11)
+        }
+        self.a.movzx8(t, t)
+        self.em_finish(i.d, t)
+        return
+    }
+    if op == I_UN {
+        t := self.em_dest(i.d)
+        if i.sub == U_NEG or i.sub == U_NOT {
+            self.em_into(t, i.a)
+            if i.sub == U_NEG {
+                self.a.neg(t)
+            } else {
+                self.a.not_r(t)
+            }
+        } else {
+            s := self.em_reg_of(i.a, R_R11)
+            if i.sub == U_SX16 {
+                self.a.movsx16(t, s)
+            } else if i.sub == U_SX32 {
+                self.a.movsxd(t, s)
+            } else if i.sub == U_ZX8 {
+                self.a.movzx8(t, s)
+            } else if i.sub == U_ZX16 {
+                self.a.movzx16(t, s)
+            } else {
+                self.a.mov32(t, s)
+            }
+        }
+        self.em_finish(i.d, t)
+        return
+    }
+    if op == I_CMP {
+        self.em_compare(i.a, i.b, i.flag or self.em_cmp32(i.a, i.b, i.sub))
+        t := self.em_dest(i.d)
+        self.a.setcc(i.sub, t)
+        self.a.movzx8(t, t)
+        self.em_finish(i.d, t)
+        return
+    }
+    if op == I_LOAD {
+        m := self.em_addr_mem(i.addr, R_R11)
+        if self.em.loc[i.d].kind == LOC_XMM {
+            self.a.movsd_load(self.em.loc[i.d].r, m)
+            return
+        }
+        t := self.em_dest(i.d)
+        self.a.load(t, m)
+        self.em_finish(i.d, t)
+        return
+    }
+    if op == I_LOADN {
+        m := self.em_addr_mem(i.addr, R_R11)
+        t := self.em_dest(i.d)
+        if i.w == 1 {
+            self.a.load_u8(t, m)
+        } else if i.w == 2 and !i.flag {
+            self.a.load_u16(t, m)
+        } else if i.w == 2 {
+            self.a.load_u16(t, m)
+            self.a.movsx16(t, t)
+        } else if i.w == 4 and !i.flag {
+            self.a.load32(t, m)
+        } else if i.w == 4 {
+            self.a.movsxd_m(t, m)
+        } else {
+            self.a.load(t, m)
+        }
+        self.em_finish(i.d, t)
+        return
+    }
+    if op == I_STOREN {
+        m := self.em_addr_mem(i.addr, R_R11)
+        r := self.em_reg_of(i.a, R_RAX)
+        if i.w == 1 {
+            self.a.store8(m, r)
+        } else if i.w == 2 {
+            self.a.store16(m, r)
+        } else if i.w == 4 {
+            self.a.store32(m, r)
+        } else {
+            self.a.store(m, r)
+        }
+        return
+    }
+    if op == I_STORE {
+        m := self.em_addr_mem(i.addr, R_R11)
+        has_c := !i.b.is_v
+        int.long c := i.b.i
+        if i.b.is_v {
+            s := self.em_src(i.b.v)
+            if s.k == PK_CONST {
+                has_c = true
+                c = s.c
+            }
+            if s.k == PK_XMM {
+                self.a.movsd_store(m, s.r)
+                return
+            }
+        }
+        if has_c and fits32(c) {
+            self.a.store_imm(m, int(c))
+        } else if has_c {
+            self.a.movi(R_RAX, c)
+            self.a.store(m, R_RAX)
+        } else {
+            r := self.em_reg_of(i.b.v, R_RAX)
+            self.a.store(m, r)
+        }
+        return
+    }
+    if op == I_CALL {
+        extra := max(i.args.len - 6, 0)
+        k := i.args.len - 1
+        while k >= 6 {
+            v := i.args[k]
+            k -= 1
+            s := self.em_src(v)
+            if s.k == PK_REG {
+                self.a.push(s.r)
+            } else if s.k == PK_CONST and fits32(s.c) {
+                self.a.push_i(int(s.c))
+            } else {
+                self.em_mov_p(s, pl_reg(R_RAX))
+                self.a.push(R_RAX)
+            }
+            if (s.k == PK_REG or s.k == PK_MEM) and self.em_mv(v, -1) == MV_SX {
+                self.a.m32_sx_m(mm(R_RSP, 0))
+            }
+            self.em.pushed += 8
+        }
+        args := arg_regs()
+        Pl[] ms := []
+        Pl[] md := []
+        int[] mv := []
+        for j in 0..min(i.args.len, 6) {
+            ms.add(self.em_src(i.args[j]))
+            md.add(pl_reg(args[j]))
+            mv.add(self.em_mv(i.args[j], -1))
+        }
+        self.em_par_move(ms, md, mv)
+        if i.ck == CK_FN {
+            l := self.fn_labels[int(i.cf)]
+            self.a.call(l)
+        } else if i.ck == CK_RT {
+            self.call_rt(i.cf)
+        } else {
+            self.spawn_call(int(i.cf), extra, i.ck == CK_THREAD)
+        }
+        if extra > 0 {
+            self.a.alui(ALU_ADD, R_RSP, 8 * extra)
+            self.em.pushed -= 8 * extra
+        }
+        rets := ret_regs()
+        Pl[] rs := []
+        Pl[] rd := []
+        int[] rv := []
+        for j, v in i.rets {
+            d := self.em_p(v)
+            if d.k != PK_NONE {
+                rs.add(pl_reg(rets[j]))
+                rd.add(d)
+                rv.add(self.em_mv(-1, v))
+            }
+        }
+        self.em_par_move(rs, rd, rv)
+        return
+    }
+    if op == I_TRAP {
+        ra, o := self.em_compare(i.a, i.b, i.flag or (!self.em.index[i.msg] and self.em_cmp32(i.a, i.b, i.sub)))
+        if self.em.index[i.msg] {
+            l := self.a.label()
+            self.a.jcc(i.sub, l)
+            self.em.is_l.add(l)
+            self.em.is_r.add(ra)
+            self.em.is_o.add(o)
+            self.em.is_msg.add(i.msg)
+        } else {
+            self.a.jcc(i.sub, self.em.stubs[i.msg])
+        }
+        return
+    }
+    if op == I_PARCOPY {
+        Pl[] ms := []
+        Pl[] md := []
+        int[] mv := []
+        for k in 0..i.dsts.len {
+            dd := self.em_p(i.dsts[k])
+            if dd.k != PK_NONE {
+                ms.add(self.em_src(i.args[k]))
+                md.add(dd)
+                mv.add(self.em_mv(i.args[k], i.dsts[k]))
+            }
+        }
+        self.em_par_move(ms, md, mv)
+        return
+    }
+    if op == I_VZERO {
+        x := self.em_vreg(i.d)
+        self.a.pxor(x, x)
+        return
+    }
+    if op == I_VLOAD2 {
+        m := self.em_addr_mem(i.addr, R_R11)
+        x := self.em_vreg(i.d)
+        if i.w == 8 {
+            self.a.movdqu_load(x, m)
+        } else {
+            self.a.pmov_x(x, m, i.w, i.flag)
+        }
+        return
+    }
+    if op == I_VADD {
+        x := self.em_vreg(i.d)
+        xa := self.em_vreg(i.a)
+        xb := self.em_vreg(i.b.v)
+        if x == xb {
+            self.a.paddq(x, xa)
+        } else {
+            if x != xa {
+                self.a.movaps(x, xa)
+            }
+            self.a.paddq(x, xb)
+        }
+        return
+    }
+    if op == I_VLOADF {
+        m := self.em_addr_mem(i.addr, R_R11)
+        x := self.em_vreg(i.d)
+        self.a.movupd_load(x, m)
+        return
+    }
+    if op == I_VSTOREF {
+        m := self.em_addr_mem(i.addr, R_R11)
+        x := self.em_vreg(i.a)
+        self.a.movupd_store(m, x)
+        return
+    }
+    if op == I_VBINF {
+        code := 0x5E
+        if i.sub == OP_FADD {
+            code = 0x58
+        } else if i.sub == OP_FMUL {
+            code = 0x59
+        } else if i.sub == OP_FSUB {
+            code = 0x5C
+        }
+        x := self.em_vreg(i.d)
+        xa := self.em_vreg(i.a)
+        xb := self.em_vreg(i.b.v)
+        if x == xb and x != xa {
+            if op2_commutes(i.sub) {
+                self.a.pd(code, x, xa)
+            } else {
+                // a - b into b's own register: by way of xmm15
+                self.a.movaps(15, xa)
+                self.a.pd(code, 15, xb)
+                self.a.movaps(x, 15)
+            }
+        } else {
+            if x != xa {
+                self.a.movaps(x, xa)
+            }
+            self.a.pd(code, x, xb)
+        }
+        return
+    }
+    if op == I_VSPLATF {
+        x := self.em_vreg(i.d)
+        o := self.em_xopd(opd_v(i.a), 15)
+        if o.is_x {
+            self.a.movddup(x, o.x)
+        } else {
+            self.a.movddup_m(x, o.m)
+        }
+        return
+    }
+    if op == I_VPACKF {
+        // both in registers (a spilled double is 8 bytes; unpcklpd would
+        // read 16)
+        x := self.em_vreg(i.d)
+        xh := self.em_xreg_of(opd_v(i.b.v), 14)
+        xl := self.em_xreg_of(opd_v(i.a), 15)
+        if x == xh and x != xl {
+            self.a.movaps(14, xh)
+            self.a.movaps(x, xl)
+            self.a.pd(0x14, x, 14)
+        } else {
+            if x != xl {
+                self.a.movaps(x, xl)
+            }
+            self.a.pd(0x14, x, xh)
+        }
+        return
+    }
+    if op == I_VLO {
+        xa := self.em_vreg(i.a)
+        dd := self.em_p(i.d)
+        if dd.k != PK_NONE {
+            self.em_mov_p(pl_xmm(xa), dd)
+        }
+        return
+    }
+    if op == I_VHI {
+        // the high lane down, into d's register (or xmm15 first)
+        xa := self.em_vreg(i.a)
+        dx := 15
+        if self.em.loc[i.d].kind == LOC_XMM {
+            dx = self.em.loc[i.d].r
+        }
+        self.a.pshufd(dx, xa, 0xEE)
+        dd := self.em_p(i.d)
+        if dd.k != PK_NONE {
+            self.em_mov_p(pl_xmm(dx), dd)
+        }
+        return
+    }
+    if op == I_VSUM {
+        // high lane down next to the low one, add, out to a register
+        xa := self.em_vreg(i.a)
+        self.a.pshufd(15, xa, 0xEE)
+        self.a.paddq(15, xa)
+        t := self.em_dest(i.d)
+        self.a.movq_rx(t, 15)
+        self.em_finish(i.d, t)
+    }
+}
+
+// A vector's xmm register (regalloc never spills vectors).
+fn Gen.em_vreg(self, int v) -> int {
+    return self.em.loc[v].r
+}
+
+priv fn is_fop2(int op) -> bool {
+    return op == OP_FADD or op == OP_FSUB or op == OP_FMUL or op == OP_FDIV
+}
+
+fn Gen.em_is_folded(self, Opd o) -> bool {
+    return self.em.folded and o.is_v and o.v == self.em.fold_v
+}
+
+fn Gen.em_bin(mut self, int d, int op, int a_v, Opd b_in) {
+    if is_fop2(op) {
+        // into d's own xmm register (or xmm15): a first, then b with it
+        dx := 15
+        if self.em.loc[d].kind == LOC_XMM {
+            dx = self.em.loc[d].r
+        }
+        a := opd_v(a_v)
+        b := b_in
+        if self.em.folded and a.v == self.em.fold_v {
+            t := a
+            a = b
+            b = t
+        }
+        in_b := !self.em_is_folded(b) and b.is_v and pl_eq(self.em_src(b.v), pl_xmm(dx))
+        in_a := !self.em_is_folded(a) and a.is_v and pl_eq(self.em_src(a.v), pl_xmm(dx))
+        if in_b and !in_a {
+            // writing a there would lose b
+            if op2_commutes(op) {
+                t := a
+                a = b
+                b = t
+            } else {
+                dx = 15
+            }
+        }
+        sa := pl_const(a.i)
+        if a.is_v {
+            sa = self.em_src(a.v)
+        }
+        self.em_mov_p(sa, pl_xmm(dx))
+        bo := XOp()
+        if self.em_is_folded(b) {
+            fa := self.em.fold_addr
+            bo = XOp(m = self.em_addr_mem(fa, R_R11))
+        } else {
+            bo = self.em_xopd(b, 14)
+        }
+        if bo.is_x {
+            if op == OP_FADD {
+                self.a.addsd(dx, bo.x)
+            } else if op == OP_FSUB {
+                self.a.subsd(dx, bo.x)
+            } else if op == OP_FMUL {
+                self.a.mulsd(dx, bo.x)
+            } else {
+                self.a.divsd(dx, bo.x)
+            }
+        } else {
+            if op == OP_FADD {
+                self.a.addsd_m(dx, bo.m)
+            } else if op == OP_FSUB {
+                self.a.subsd_m(dx, bo.m)
+            } else if op == OP_FMUL {
+                self.a.mulsd_m(dx, bo.m)
+            } else {
+                self.a.divsd_m(dx, bo.m)
+            }
+        }
+        dd := self.em_p(d)
+        if dd.k != PK_NONE {
+            self.em_mov_p(pl_xmm(dx), dd)
+        }
+        return
+    }
+    a := a_v
+    b := b_in
+    if self.a.m32 and d < self.em.m32low.len and self.em.m32low[d] and self.em_bin_lo(d, op, a, b) {
+        return
+    }
+    if op == OP_ADD or op == OP_SUB or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_MUL {
+        t := self.em_dest(d)
+        // a + c / a - c / a + b into a third register: one lea
+        sa := self.em_src(a)
+        if (op == OP_ADD or op == OP_SUB) and sa.k == PK_REG and sa.r != t {
+            ra := sa.r
+            has_c := !b.is_v
+            int.long c := b.i
+            if b.is_v {
+                sb := self.em_src(b.v)
+                if sb.k == PK_CONST {
+                    has_c = true
+                    c = sb.c
+                }
+            }
+            if has_c and op == OP_SUB {
+                c = wrap_sub(0, c)
+            }
+            if has_c and fits32(c) {
+                self.a.lea(t, mm(ra, int(c)))
+                self.em_finish(d, t)
+                return
+            }
+            if op == OP_ADD and b.is_v {
+                sb := self.em_src(b.v)
+                if sb.k == PK_REG {
+                    self.a.lea(t, mmi(ra, sb.r, 1, 0))
+                    self.em_finish(d, t)
+                    return
+                }
+            }
+        }
+        o := self.em_opd(b, R_R11)
+        if o.k == OK_R and o.r == t and !pl_eq(self.em_src(a), pl_reg(t)) {
+            // b already sits where the result goes
+            if op2_commutes(op) and op != OP_MUL {
+                alu := ALU_XOR
+                if op == OP_ADD {
+                    alu = ALU_ADD
+                } else if op == OP_AND {
+                    alu = ALU_AND
+                } else if op == OP_OR {
+                    alu = ALU_OR
+                }
+                oa := self.em_opd(opd_v(a), R_R11)
+                self.em_alu_o(alu, t, oa)
+                self.em_finish(d, t)
+                return
+            }
+            if op == OP_SUB {
+                // a - b by way of r11
+                self.em_into(R_R11, a)
+                self.em_alu_o(ALU_SUB, R_R11, Opr(k = OK_R, r = t))
+                self.a.mov(t, R_R11)
+                self.em_finish(d, t)
+                return
+            }
+            self.a.mov(R_R11, o.r)
+            o = Opr(k = OK_R, r = R_R11)
+        }
+        if op == OP_MUL and self.em_sx(a) and (o.k == OK_I or (b.is_v and self.em_sx(b.v))) {
+            // (32-bit x86) int * int: one 32-bit multiply makes all 64 bits
+            sa := self.em_src(a)
+            ra := t
+            if sa.k == PK_REG {
+                ra = sa.r
+            } else {
+                self.em_into(t, a)
+            }
+            if o.k == OK_I {
+                self.a.m32_imul_sx_i(t, ra, o.i)
+            } else if o.k == OK_R {
+                self.a.m32_imul_sx(t, ra, o.r)
+            } else {
+                self.a.m32_imul_sx_m(t, ra, o.m)
+            }
+            self.em_finish(d, t)
+            return
+        }
+        self.em_into(t, a)
+        if op == OP_MUL {
+            if o.k == OK_R {
+                self.a.imul(t, o.r)
+            } else if o.k == OK_I {
+                self.a.imul_i(t, t, o.i)
+            } else {
+                self.a.load(R_R11, o.m)
+                self.a.imul(t, R_R11)
+            }
+        } else {
+            alu := ALU_XOR
+            if op == OP_ADD {
+                alu = ALU_ADD
+            } else if op == OP_SUB {
+                alu = ALU_SUB
+            } else if op == OP_AND {
+                alu = ALU_AND
+            } else if op == OP_OR {
+                alu = ALU_OR
+            }
+            self.em_alu_o(alu, t, o)
+        }
+        self.em_finish(d, t)
+        return
+    }
+    if op == OP_SHL or op == OP_SHR or op == OP_SAR {
+        t := self.em_dest(d)
+        has_c := !b.is_v
+        int.long c := b.i
+        if b.is_v {
+            sb := self.em_src(b.v)
+            if sb.k == PK_CONST {
+                has_c = true
+                c = sb.c
+            }
+        }
+        if has_c {
+            self.em_into(t, a)
+            n := int(c & 63)
+            if op == OP_SHL {
+                self.a.shl_i(t, n)
+            } else if op == OP_SHR {
+                self.a.shr_i(t, n)
+            } else {
+                self.a.sar_i(t, n)
+            }
+        } else {
+            self.em_into(R_RCX, b.v)
+            self.em_into(t, a)
+            if op == OP_SHL {
+                self.a.shl_cl(t)
+            } else if op == OP_SHR {
+                self.a.shr_cl(t)
+            } else {
+                self.a.sar_cl(t)
+            }
+        }
+        self.em_finish(d, t)
+        return
+    }
+    if op == OP_ROR or op == OP_ROR32 {
+        t := self.em_dest(d)
+        int.long c := b.i
+        if b.is_v {
+            c = self.em_src(b.v).c
+        }
+        self.em_into(t, a)
+        if op == OP_ROR {
+            self.a.ror_i(t, int(c & 63))
+        } else {
+            self.a.ror32_i(t, int(c & 31))
+        }
+        self.em_finish(d, t)
+        return
+    }
+    if op == OP_SDIV32 or op == OP_SREM32 or op == OP_UDIV32 or op == OP_UREM32 {
+        r := self.em_opd_reg(b, R_R11)
+        self.em_into(R_RAX, a)
+        signed := op == OP_SDIV32 or op == OP_SREM32
+        if signed {
+            self.a.cdq()
+            self.a.idiv32(r)
+        } else {
+            self.a.movi(R_RDX, 0)
+            self.a.div32(r)
+        }
+        out := R_RDX
+        if op == OP_SDIV32 or op == OP_UDIV32 {
+            out = R_RAX
+        }
+        t := self.em_dest(d)
+        // back to the normal 64-bit form of the value, unless only its low
+        // 32 bits are ever read
+        low := d < self.em.low32.len and self.em.low32[d]
+        if low {
+            self.a.mov32(t, out)
+        } else if signed {
+            self.a.movsxd(t, out)
+        } else {
+            self.a.mov32(t, out)
+        }
+        self.em_finish(d, t)
+        return
+    }
+    // SDiv SRem UDiv URem MulHiS MulHiU
+    r := self.em_opd_reg(b, R_R11)
+    divides := is_div_op(op)
+    quick := divides and d < self.em.free_div.len and self.em.free_div[d]
+    // (the quick way reads the dividend where it is)
+    ar := R_RAX
+    sa := self.em_src(a)
+    if sa.k == PK_REG and quick and sa.r != R_RDX {
+        ar = sa.r
+    } else {
+        self.em_into(R_RAX, a)
+    }
+    wide := self.a.label()
+    done := self.a.label()
+    if divides {
+        // the quick way's quotient goes straight where it's kept
+        dest := R_RDX
+        if quick and (op == OP_SDIV or op == OP_UDIV) {
+            dest = self.em_dest(d)
+        } else if op == OP_SDIV or op == OP_UDIV {
+            dest = R_RAX
+        }
+        zero := self.em.zero_check
+        self.em.zero_check = -1
+        self.em.cd_wide.add(wide)
+        self.em.cd_done.add(done)
+        self.em.cd_op.add(op)
+        self.em.cd_r.add(r)
+        self.em.cd_from.add(ar)
+        self.em.cd_to.add(dest)
+        self.em.cd_zero.add(zero)
+        if zero >= 0 {
+            // b - 1 instead of b: 0 becomes all ones, so the one test sends
+            // it the long way, where it's caught
+            self.a.lea(R_RDX, mm(r, -1))
+            self.a.alu(ALU_OR, R_RDX, ar)
+        } else {
+            self.a.mov(R_RDX, ar)
+            self.a.alu(ALU_OR, R_RDX, r)
+        }
+        self.a.shr_i(R_RDX, 32)
+        self.a.jcc(CC_NE, wide)
+        if quick {
+            self.a.cvtsi2sd(14, ar)
+            self.a.cvtsi2sd(15, r)
+            self.a.divsd(14, 15)
+            if op == OP_SDIV or op == OP_UDIV {
+                dest2 := self.em_dest(d)
+                self.a.cvttsd2si(dest2, 14)
+                self.a.bind(done)
+                self.em_finish(d, dest2)
+                return
+            }
+            // a - q * b
+            self.a.cvttsd2si(R_RDX, 14)
+            self.a.imul(R_RDX, r)
+            self.a.neg(R_RDX)
+            self.a.alu(ALU_ADD, R_RDX, ar)
+        } else {
+            self.a.div32(r)
+        }
+    } else if op == OP_MULHIS {
+        self.a.imul1(r)
+    } else {
+        self.a.mul(r)
+    }
+    self.a.bind(done)
+    out := R_RDX
+    if op == OP_SDIV or op == OP_UDIV {
+        out = R_RAX
+    }
+    self.em_finish(d, out)
+}
+
+// ucomisd for `a cc b` on doubles: for < and <= the other way round, so the
+// flags read as `above`. Its second operand may be in memory.
+// (32-bit x86) d = a op b where only d's low 32 bits are ever read: 32-bit
+// work, d's top half left as it was. False: not one of these.
+fn Gen.em_bin_lo(mut self, int d, int op, int a, Opd b) -> bool {
+    if !(op == OP_ADD or op == OP_SUB or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_MUL or op == OP_SHL) {
+        return false
+    }
+    t := self.em_dest(d)
+    if op == OP_SHL {
+        if b.is_v {
+            sb := self.em_src(b.v)
+            if sb.k != PK_CONST {
+                return false
+            }
+            self.em_into_lo(t, a)
+            self.a.m32_lo_shl_i(t, int(sb.c & 63))
+        } else {
+            self.em_into_lo(t, a)
+            self.a.m32_lo_shl_i(t, int(b.i & 63))
+        }
+        self.em_finish(d, t)
+        return true
+    }
+    o := self.em_opd(b, R_R11)
+    if o.k == OK_R and o.r == t and !pl_eq(self.em_src(a), pl_reg(t)) {
+        // b already sits where the result goes
+        if op2_commutes(op) {
+            oa := self.em_opd(opd_v(a), R_R11)
+            self.em_lo_o(op, t, oa)
+            self.em_finish(d, t)
+            return true
+        }
+        self.a.m32_lo_mov(R_R11, t)
+        o = Opr(k = OK_R, r = R_R11)
+    }
+    self.em_into_lo(t, a)
+    self.em_lo_o(op, t, o)
+    self.em_finish(d, t)
+    return true
+}
+
+// (32-bit x86) the low 32 bits of v into r
+fn Gen.em_into_lo(mut self, int r, int v) {
+    self.em_mov_m(self.em_src(v), pl_reg(r), MV_LO)
+}
+
+// (32-bit x86) the low 32 bits of dst op= o
+fn Gen.em_lo_o(mut self, int op, int dst, Opr o) {
+    if op == OP_MUL {
+        if o.k == OK_R {
+            self.a.m32_lo_imul(dst, o.r)
+        } else if o.k == OK_I {
+            self.a.m32_lo_imul_i(dst, o.i)
+        } else {
+            self.a.load(R_R11, o.m)
+            self.a.m32_lo_imul(dst, R_R11)
+        }
+        return
+    }
+    alu := ALU_XOR
+    if op == OP_ADD {
+        alu = ALU_ADD
+    } else if op == OP_SUB {
+        alu = ALU_SUB
+    } else if op == OP_AND {
+        alu = ALU_AND
+    } else if op == OP_OR {
+        alu = ALU_OR
+    }
+    if o.k == OK_R {
+        self.a.m32_lo_alu(alu, dst, o.r)
+    } else if o.k == OK_I {
+        self.a.m32_lo_alui(alu, dst, o.i)
+    } else {
+        self.a.m32_lo_alu_m(alu, dst, o.m)
+    }
+}
+
+fn Gen.em_ucomisd_of(mut self, int cc, int a, int b) {
+    x := a
+    y := b
+    if cc == CC_L or cc == CC_LE {
+        x = b
+        y = a
+    }
+    xr := self.em_xreg_of(opd_v(x), 14)
+    o := self.em_xopd(opd_v(y), 15)
+    if o.is_x {
+        self.a.ucomisd(xr, o.x)
+    } else {
+        self.a.ucomisd_m(xr, o.m)
+    }
+}
+
+// A block's instructions. A compare whose only reader is the branch ending
+// the block is left for that branch.
+fn Gen.em_body(mut self, LFunc f, int b) {
+    insts := f.blocks[b].insts
+    tm := f.blocks[b].term
+    upto := insts.len
+    if tm.kind == TM_BR and !tm.b.is_v and tm.b.i == 0 and (tm.cc == CC_NE or tm.cc == CC_E) and self.em.reads[tm.a] == 1 and insts.len > 0 {
+        last := insts[insts.len - 1]
+        if last.op == I_FCMP and last.d == tm.a and (last.sub == CC_G or last.sub == CC_L or last.sub == CC_GE or last.sub == CC_LE) {
+            upto -= 1
+            self.em.fused = FU_DOUBLES
+            self.em.fu_cc = last.sub
+            self.em.fu_a = last.a
+            self.em.fu_b = last.b.v
+        } else if last.op == I_BIN and last.d == tm.a and last.sub == OP_AND and !last.b.is_v and fits32(last.b.i) {
+            upto -= 1
+            self.em.fused = FU_MASK
+            self.em.fu_a = last.a
+            self.em.fu_m = last.b.i
+        }
+    }
+    k := 0
+    while k < upto {
+        i := insts[k]
+        // a double loaded only for the arithmetic right after it: that reads
+        // it from memory itself
+        if i.op == I_LOAD and k + 1 < upto {
+            nx := insts[k + 1]
+            if nx.op == I_BIN and is_fop2(nx.sub) {
+                second := nx.b.is_v and nx.b.v == i.d and nx.a != i.d
+                first := nx.a == i.d and !(nx.b.is_v and nx.b.v == i.d) and op2_commutes(nx.sub)
+                if self.em.reads[i.d] == 1 and (second or first) {
+                    self.em.folded = true
+                    self.em.fold_v = i.d
+                    self.em.fold_addr = i.addr
+                    self.em_inst(nx)
+                    self.em.folded = false
+                    k += 2
+                    continue
+                }
+            }
+        }
+        // a divisor's check for 0 right before its division: the division
+        // does it itself, on its way for big numbers
+        if i.op == I_TRAP and i.sub == CC_E and !i.b.is_v and i.b.i == 0 and k + 1 < upto {
+            nx := insts[k + 1]
+            if nx.op == I_BIN and is_div_op(nx.sub) and nx.b.is_v and i.a == nx.b.v and !self.em.index[i.msg] and nx.d < self.em.free_div.len and self.em.free_div[nx.d] {
+                self.em.zero_check = self.em.stubs[i.msg]
+                self.em_inst(nx)
+                self.em.zero_check = -1
+                k += 2
+                continue
+            }
+        }
+        self.em_inst(i)
+        k += 1
+    }
+}
+
+fn Gen.em_term(mut self, LFunc f, Term t, int next) {
+    if t.kind == TM_JMP {
+        b := self.em.fwd[t.t]
+        if next == b {
+            return
+        }
+        // a jump to a small block that ends in a branch: a copy of that
+        // block goes right here instead
+        if small_block(f.blocks[b]) {
+            bt := f.blocks[b].term
+            here := self.em.cur
+            self.em.cur = b
+            self.em_body(f, b)
+            self.em_term(f, bt, next)
+            self.em.cur = here
+            return
+        }
+        self.a.jmp(self.em.labels[b])
+        return
+    }
+    if t.kind == TM_BR {
+        tt := self.em.fwd[t.t]
+        ff := self.em.fwd[t.f]
+        cc := t.cc
+        fu := self.em.fused
+        self.em.fused = FU_NONE
+        if fu == FU_MASK {
+            r := self.em_reg_of(self.em.fu_a, R_RAX)
+            self.a.test_i(r, int(self.em.fu_m))
+        } else if fu == FU_DOUBLES {
+            // a > b is `above` after ucomisd a, b: false when either is NaN
+            fc := self.em.fu_cc
+            self.em_ucomisd_of(fc, self.em.fu_a, self.em.fu_b)
+            c := CC_AE
+            if fc == CC_G or fc == CC_L {
+                c = CC_A
+            }
+            if t.cc == CC_NE {
+                cc = c
+            } else {
+                cc = invert(c)
+            }
+        } else {
+            self.em_compare(t.a, t.b, t.w32 or self.em_cmp32(t.a, t.b, t.cc))
+        }
+        lt := self.em.labels[tt]
+        lf := self.em.labels[ff]
+        // a jump to a block every way here went through is a loop going
+        // round again: when neither side comes next, that one is the branch
+        back_f := dominates(self.em.idom, ff, self.em.cur)
+        back_t := dominates(self.em.idom, tt, self.em.cur)
+        if next == tt or (next != ff and back_f and !back_t) {
+            self.a.jcc(invert(cc), lf)
+            if next != tt {
+                self.a.jmp(lt)
+            }
+        } else {
+            self.a.jcc(cc, lt)
+            if next != ff {
+                self.a.jmp(lf)
+            }
+        }
+        return
+    }
+    if t.kind == TM_RET {
+        rets := ret_regs()
+        Pl[] ms := []
+        Pl[] md := []
+        int[] mv := []
+        for k, v in t.vals {
+            ms.add(self.em_src(v))
+            md.add(pl_reg(rets[k]))
+            mv.add(self.em_mv(v, -1))
+        }
+        self.em_par_move(ms, md, mv)
+        if self.em.catch {
+            // the try around this one is the innermost again
+            self.a.load(R_R11, mm(R_RSP, self.em.pushed))
+            st := self.try_state(R_R10)
+            self.a.store(st, R_R11)
+        }
+        frame := self.em.vb - 8 * self.em.saved.len
+        if frame > 0 {
+            self.a.alui(ALU_ADD, R_RSP, frame)
+        }
+        if self.em.hs {
+            self.a.m32_saves(3)
+        }
+        for r in rev_ints(self.em.saved) {
+            self.a.pop(r)
+        }
+        if self.em.hs {
+            self.a.m32_saves(2)
+        }
+        self.a.ret()
+        return
+    }
+    if t.kind == TM_TABLE {
+        self.em_into(R_RAX, t.v)
+        if t.lo != 0 {
+            self.a.movi(R_R11, t.lo)
+            self.a.alu(ALU_SUB, R_RAX, R_R11)
+        }
+        int.long span := int.long(t.vals.len) - 1
+        if fits32(span) {
+            self.a.alui(ALU_CMP, R_RAX, int(span))
+        } else {
+            self.a.movi(R_R11, span)
+            self.a.alu(ALU_CMP, R_RAX, R_R11)
+        }
+        self.a.jcc(CC_A, self.em.labels[t.other])
+        table := self.a.label()
+        self.a.lea(R_R11, rip_label(table))
+        self.a.movsxd_m(R_RAX, mmi(R_R11, R_RAX, 4, 0))
+        self.a.alu(ALU_ADD, R_RAX, R_R11)
+        self.a.jmp_r(R_RAX)
+        self.a.bind(table)
+        for tb in t.vals {
+            self.a.table_entry(self.em.labels[tb], table)
+        }
+        return
+    }
+    if t.kind == TM_EXIT {
+        self.em_into(R_RAX, t.v)
+        self.exit_rax()
+    }
+}

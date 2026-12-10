@@ -1,0 +1,780 @@
+// Obfuscation for release builds (`corfli build -b1` .. `-b7`), mainly for
+// crackmes -- the reverse-engineering puzzles people post for others to
+// solve. It protects a binary the user compiled themselves, so the answer
+// isn't one `strings` away. Packing, a self-checksum and an anti-debug check
+// are techniques a protector shares with malware, because hiding a program
+// and guarding one are the same job; none of it is tuned to slip past
+// antivirus (a -b build is meant to look like the packer it is) or to reach
+// anything outside the program the compiler just built.
+//
+// The program ships encrypted. A decryptor stub, tacked on after everything
+// and made the entry point, unpacks the code and data in place and jumps to
+// the real _start; x86 keeps the caches coherent, so the rewritten bytes run
+// at once. On disk there's nothing to read: the strings and the instructions
+// are both gone.
+//
+// Levels 1..6 are byte for byte what the Rust compiler's src/obf.rs makes
+// (the build-and-run tests checked that); 7 is new here. Each level adds to
+// the one before it. The cipher is XTEA in counter mode, written twice: once
+// below, to pack, and once as machine code in the stub, to unpack. They have
+// to agree to the bit.
+include emit.cfl
+
+// XTEA round constant (and its 32-bit signed form, for the `add` immediate).
+const OB_DELTA := 0x9E3779B9
+const OB_DELTA_I32 := -1640531527
+// FNV-1a 64-bit.
+const OB_FNV_PRIME := 0x00000100000001B3
+
+fn ob_fnv_offset() -> int.long {
+    return i64_of(0xCBF29CE484222325)
+}
+
+// Param block: values the stub reads, patched in once the final layout and
+// ciphertext are known. It is the last thing in the code (so it is never
+// encrypted) and is the one region the self-checksum skips. These offsets
+// and the length are fixed for every level (1..6 match Rust; 7 derives any
+// extra key from these, so the block never grows).
+const OB_P_LEN1 := 0
+const OB_P_OFF2 := 8
+const OB_P_LEN2 := 16
+const OB_P_STRETCH := 24
+const OB_P_EXPECT := 32
+const OB_P_KEYA := 40
+const OB_P_KEYB := 56
+const OB_P_DK := 72
+const OB_P_SALT := 88
+const OB_P_LEN := 120
+
+// Single-step tripwire: a gap this large between two adjacent rdtsc reads
+// over the (quick) decryption means someone is stepping through it.
+const OB_STEP_THRESHOLD := 4294967296
+
+struct ObfCfg {
+    bool enc_code
+    int rounds
+    int layers
+    bool anti_debug
+    bool checksum
+    bool derive
+    int stretch
+    bool junk
+    bool timing
+    // level 7: reachable junk behind opaque predicates, and a decoy block
+    bool opaque
+    bool decoy
+}
+
+fn ob_cfg(int level) -> ObfCfg {
+    // base (level 1): encrypt only the data, with a light XTEA.
+    c := ObfCfg(enc_code = false, rounds = 16, layers = 1)
+    if level >= 2 {
+        c.enc_code = true
+    }
+    if level >= 3 {
+        c.rounds = 32
+        c.junk = true
+    }
+    if level >= 4 {
+        c.anti_debug = true
+    }
+    if level >= 5 {
+        c.layers = 2
+        c.checksum = true
+    }
+    if level >= 6 {
+        c.derive = true
+        c.stretch = 16384
+        c.timing = true
+    }
+    if level >= 7 {
+        // a third cipher layer (a per-byte rotate), a heavier key-stretch,
+        // and anti-disassembly of the stub itself
+        c.layers = 3
+        c.stretch = 65536
+        c.opaque = true
+        c.decoy = true
+    }
+    return c
+}
+
+struct Obf {
+    int level
+    ObfCfg cfg
+    int stub_label
+    int params_label
+}
+
+// ---------- emitting the stub (obf.rs emit_stub and its helpers) ----------
+
+// Raw bytes straight into the code (inline strings, junk).
+fn Gen.ob_raw(mut self, byte[] b) {
+    for x in b {
+        self.a.b(int(x))
+    }
+}
+
+// [rip + the param block + disp].
+fn ob_pmem(int params, int disp) -> Mem {
+    return ripd(TG_LABEL, int.long(params), disp)
+}
+
+// Emits the decryptor stub at the end of the code and returns the plan.
+// `real` is the real program entry (already bound). The returned stub label
+// becomes the image's entry point.
+fn Gen.ob_emit_stub(mut self, int level, int real) -> Obf {
+    cfg := ob_cfg(level)
+    os := self.os
+    params := self.a.label()
+    xtea := self.a.label()
+    decrypt := self.a.label()
+    // start the stub on a fresh 16-byte line.
+    while self.a.pos() % 16 != 0 {
+        self.a.b(0x90)
+    }
+    stub := self.a.here()
+
+    // Nothing is live at entry but rsp (kept balanced throughout), so the
+    // stub uses every other register freely. Through the run it keeps:
+    //   rbx = anti-debug nonce (0 when clean), r13 = image checksum,
+    //   r14 = key pointer, r12 = tripwire timestamp.
+
+    // 1. anti-debug reading -> rbx (0 = clean).
+    self.a.movi(R_RBX, 0)
+    if cfg.anti_debug {
+        self.ob_anti_debug(os)
+        if !cfg.derive {
+            // levels 4 and 5: a debugger just quits.
+            ok := self.a.label()
+            self.a.test(R_RBX, R_RBX)
+            self.a.jcc(CC_E, ok)
+            self.ob_die(os)
+            self.a.bind(ok)
+        }
+    }
+
+    // 2. checksum of the final (encrypted) image -> r13.
+    if cfg.checksum or cfg.derive {
+        self.ob_checksum(params)
+        if cfg.checksum and !cfg.derive {
+            // level 5: compare against the baked-in value; mismatch quits.
+            ok := self.a.label()
+            self.a.load(R_RAX, ob_pmem(params, OB_P_EXPECT))
+            self.a.alu(ALU_CMP, R_R13, R_RAX)
+            self.a.jcc(CC_E, ok)
+            self.ob_die(os)
+            self.a.bind(ok)
+        }
+    }
+
+    // 3. the real keys: r14 points at keyA (keyB at r14+16).
+    if cfg.derive {
+        self.ob_derive(params, xtea)
+    } else {
+        self.a.lea(R_R14, ob_pmem(params, OB_P_KEYA))
+    }
+
+    // (level 7) a reachable but never-taken branch into junk: a static
+    // disassembler can't tell it's dead.
+    if cfg.opaque {
+        self.ob_opaque()
+    }
+
+    // 4. tripwire start (level 6): remember the time, in a register decrypt
+    // preserves (r12).
+    if cfg.timing {
+        self.a.rdtsc()
+        self.a.shl_i(R_RDX, 32)
+        self.a.alu(ALU_OR, R_RAX, R_RDX)
+        self.a.mov(R_R12, R_RAX)
+    }
+
+    // 5. decrypt the code (everything before the stub), then the data. Each
+    // gets its own counter nonce (r13) so the two never share a keystream.
+    if cfg.enc_code {
+        self.ob_code_base(stub, params)
+        self.a.load(R_RCX, ob_pmem(params, OB_P_LEN1))
+        self.a.movi(R_R13, 0)
+        self.a.call(decrypt)
+    }
+    self.ob_code_base(stub, params)
+    self.a.load(R_RAX, ob_pmem(params, OB_P_OFF2))
+    self.a.alu(ALU_ADD, R_RSI, R_RAX)
+    self.a.load(R_RCX, ob_pmem(params, OB_P_LEN2))
+    self.a.movi(R_R13, 1)
+    self.a.call(decrypt)
+
+    // 6. tripwire close (level 6).
+    if cfg.timing {
+        self.a.rdtsc()
+        self.a.shl_i(R_RDX, 32)
+        self.a.alu(ALU_OR, R_RAX, R_RDX)
+        self.a.alu(ALU_SUB, R_RAX, R_R12)
+        self.a.movi(R_RCX, OB_STEP_THRESHOLD)
+        self.a.alu(ALU_CMP, R_RAX, R_RCX)
+        ok := self.a.label()
+        self.a.jcc(CC_BE, ok)
+        self.ob_die(os)
+        self.a.bind(ok)
+    }
+
+    // 7. hand control to the real program.
+    if cfg.derive {
+        self.a.alui(ALU_ADD, R_RSP, 32)
+    }
+    self.a.jmp(real)
+
+    // ---------- subroutines (reached only by call) ----------
+    self.ob_decrypt_routine(decrypt, xtea, cfg)
+    self.ob_xtea_routine(xtea, cfg.rounds)
+
+    // ---------- junk filler (unreachable) ----------
+    if cfg.junk {
+        self.ob_raw([byte(0xEB), byte(0xFF), byte(0xC0), byte(0x0F), byte(0x31), byte(0x48), byte(0xB8), byte(0x90), byte(0xE8), byte(0x00), byte(0xF4), byte(0xC3), byte(0x66), byte(0x0F), byte(0xEF), byte(0xFF), byte(0x69), byte(0x90), byte(0x48), byte(0x31), byte(0xDB), byte(0xCC), byte(0xEB), byte(0xF0)])
+    }
+
+    // (level 7) a decoy param block of plausible-looking key bytes that
+    // nothing reads, right before the real one.
+    if cfg.decoy {
+        self.ob_decoy()
+    }
+
+    // ---------- param block (last thing in the code) ----------
+    while self.a.pos() % 8 != 0 {
+        self.a.b(0x90)
+    }
+    self.a.bind(params)
+    for k in 0..OB_P_LEN {
+        self.a.b(0)
+    }
+
+    return Obf(level = level, cfg = cfg, stub_label = stub, params_label = params)
+}
+
+// rsi = the code base address = &stub - len1.
+fn Gen.ob_code_base(mut self, int stub, int params) {
+    self.a.lea(R_RSI, rip_label(stub))
+    self.a.load(R_RCX, ob_pmem(params, OB_P_LEN1))
+    self.a.alu(ALU_SUB, R_RSI, R_RCX)
+}
+
+// Reads a debugger indicator into rbx (0 = clean).
+fn Gen.ob_anti_debug(mut self, int os) {
+    if os == OS_WINDOWS {
+        // PEB->BeingDebugged (gs:[0x60]+2) and NtGlobalFlag (+0xBC & 0x70).
+        self.a.load_gs(R_RAX, 0x60)
+        self.a.load_u8(R_RBX, mm(R_RAX, 2))
+        self.a.load32(R_RCX, mm(R_RAX, 0xBC))
+        self.a.alui32(ALU_AND, R_RCX, 0x70)
+        self.a.alu32(ALU_OR, R_RBX, R_RCX)
+        return
+    }
+    // Linux: read /proc/self/status and look at TracerPid. No side effects,
+    // so a program that catches signals is undisturbed.
+    path := self.a.label()
+    needle := self.a.label()
+    after := self.a.label()
+    nodbg := self.a.label()
+    found := self.a.label()
+    traced := self.a.label()
+
+    self.a.lea(R_RDI, rip_label(path))
+    self.a.movi(R_RSI, 0)
+    self.a.movi(R_RDX, 0)
+    self.a.movi(R_RAX, 2)
+    self.a.syscall()
+    self.a.mov(R_R8, R_RAX)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_S, nodbg)
+    self.a.alui(ALU_SUB, R_RSP, 512)
+    self.a.mov(R_RDI, R_R8)
+    self.a.mov(R_RSI, R_RSP)
+    self.a.movi(R_RDX, 512)
+    self.a.movi(R_RAX, 0)
+    self.a.syscall()
+    // the scan window, worked out while rax still holds nbytes (close
+    // clobbers rax/rcx/r11, so r9 and r10 have to be set first).
+    self.a.mov(R_R9, R_RSP)
+    self.a.lea(R_R10, mmi(R_RSP, R_RAX, 1, -11))
+    self.a.mov(R_RDI, R_R8)
+    self.a.movi(R_RAX, 3)
+    self.a.syscall()
+    scan := self.a.here()
+    self.a.alu(ALU_CMP, R_R9, R_R10)
+    self.a.jcc(CC_A, nodbg)
+    self.a.mov(R_RSI, R_R9)
+    self.a.lea(R_RDI, rip_label(needle))
+    self.a.movi(R_RCX, 11)
+    self.a.repe_cmpsb()
+    self.a.jcc(CC_E, found)
+    self.a.inc(R_R9)
+    self.a.jmp(scan)
+    self.a.bind(found)
+    self.a.load_u8(R_RAX, mm(R_R9, 11))
+    self.a.alui32(ALU_CMP, R_RAX, 0x30)
+    self.a.jcc(CC_NE, traced)
+    self.a.alui(ALU_ADD, R_RSP, 512)
+    self.a.movi(R_RBX, 0)
+    self.a.jmp(after)
+    self.a.bind(traced)
+    self.a.alui(ALU_ADD, R_RSP, 512)
+    self.a.movi(R_RBX, 1)
+    self.a.jmp(after)
+    self.a.bind(nodbg)
+    self.a.movi(R_RBX, 0)
+    self.a.jmp(after)
+    // inline strings (never executed).
+    self.a.bind(path)
+    self.ob_raw(to_bytes("/proc/self/status"))
+    self.a.b(0)
+    self.a.bind(needle)
+    self.ob_raw(to_bytes("TracerPid:\t"))
+    self.a.bind(after)
+}
+
+// FNV-1a over the image except the trailing param block -> r13. Runs before
+// decryption, so it hashes the ciphertext. The region is [code_base,
+// &params) + all of the data.
+fn Gen.ob_checksum(mut self, int params) {
+    self.a.lea(R_R8, ob_pmem(params, OB_P_LEN))
+    self.a.load(R_RCX, ob_pmem(params, OB_P_OFF2))
+    self.a.mov(R_R9, R_R8)
+    self.a.alu(ALU_SUB, R_R9, R_RCX)
+    self.a.lea(R_R10, rip_label(params))
+    self.a.load(R_RCX, ob_pmem(params, OB_P_LEN2))
+    self.a.mov(R_R11, R_R8)
+    self.a.alu(ALU_ADD, R_R11, R_RCX)
+    self.a.movi(R_R12, OB_FNV_PRIME)
+    self.a.movi(R_R13, ob_fnv_offset())
+    // segment 1: [code_base, &params)
+    self.a.mov(R_RSI, R_R9)
+    self.ob_fnv_loop(R_R10)
+    // segment 2: [data_base, data_end)
+    self.a.mov(R_RSI, R_R8)
+    self.ob_fnv_loop(R_R11)
+}
+
+// Folds bytes [rsi, end) into r13 (FNV-1a, prime in r12). Advances rsi.
+fn Gen.ob_fnv_loop(mut self, int end) {
+    loop_ := self.a.here()
+    done := self.a.label()
+    self.a.alu(ALU_CMP, R_RSI, end)
+    self.a.jcc(CC_AE, done)
+    self.a.load_u8(R_RAX, mm(R_RSI, 0))
+    self.a.alu(ALU_XOR, R_R13, R_RAX)
+    self.a.imul(R_R13, R_R12)
+    self.a.inc(R_RSI)
+    self.a.jmp(loop_)
+    self.a.bind(done)
+}
+
+// Level 6: rebuild the keys on the stack from the checksum (r13) and the
+// anti-debug nonce (rbx), through the key-stretch, leaving r14 pointing at
+// them. Reserves 32 bytes of stack (freed before the jump).
+fn Gen.ob_derive(mut self, int params, int xtea) {
+    self.a.mov(R_RAX, R_R13)
+    self.a.alu(ALU_XOR, R_RAX, R_RBX)
+    self.a.mov(R_RDX, R_RAX)
+    self.a.shr_i(R_RDX, 32)
+    self.a.mov32(R_RAX, R_RAX)
+    self.a.lea(R_RBP, ob_pmem(params, OB_P_DK))
+    self.a.load(R_RBX, ob_pmem(params, OB_P_STRETCH))
+    st := self.a.here()
+    self.a.call(xtea)
+    self.a.alui(ALU_SUB, R_RBX, 1)
+    self.a.jcc(CC_NE, st)
+    self.a.mov32(R_R12, R_RAX)
+    self.a.mov32(R_R13, R_RDX)
+    self.a.alui(ALU_SUB, R_RSP, 32)
+    self.a.mov(R_R14, R_RSP)
+    self.a.movi(R_RBX, 0)
+    gen := self.a.here()
+    self.a.mov32(R_RAX, R_R12)
+    self.a.alu32(ALU_ADD, R_RAX, R_RBX)
+    self.a.mov32(R_RDX, R_R13)
+    self.a.lea(R_RBP, ob_pmem(params, OB_P_DK))
+    self.a.call(xtea)
+    self.a.store32(mmi(R_R14, R_RBX, 8, 0), R_RAX)
+    self.a.store32(mmi(R_R14, R_RBX, 8, 4), R_RDX)
+    self.a.inc(R_RBX)
+    self.a.alui32(ALU_CMP, R_RBX, 4)
+    self.a.jcc(CC_B, gen)
+    // keys ^= salt
+    self.a.lea(R_RSI, ob_pmem(params, OB_P_SALT))
+    self.a.movi(R_RCX, 0)
+    xs := self.a.here()
+    self.a.load32(R_RAX, mmi(R_RSI, R_RCX, 4, 0))
+    self.a.alu_mr(ALU_XOR, mmi(R_R14, R_RCX, 4, 0), R_RAX)
+    self.a.inc(R_RCX)
+    self.a.alui32(ALU_CMP, R_RCX, 8)
+    self.a.jcc(CC_B, xs)
+}
+
+// decrypt(rsi = ptr, rcx = len, r13 = counter nonce): XTEA-CTR, optionally a
+// second add layer and (level 7) a third rotate layer. r14 points at keyA
+// (keyB at r14+16).
+fn Gen.ob_decrypt_routine(mut self, int decrypt, int xtea, ObfCfg cfg) {
+    self.a.bind(decrypt)
+    self.a.movi(R_RBX, 0)
+    block := self.a.here()
+    ret := self.a.label()
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, ret)
+    // ksA = XTEA(keyA, (block, nonce)) -> r8
+    self.a.mov32(R_RAX, R_RBX)
+    self.a.mov32(R_RDX, R_R13)
+    self.a.mov(R_RBP, R_R14)
+    self.a.call(xtea)
+    self.a.mov32(R_R8, R_RAX)
+    self.a.mov32(R_R9, R_RDX)
+    self.a.shl_i(R_R9, 32)
+    self.a.alu(ALU_OR, R_R8, R_R9)
+    if cfg.layers >= 2 {
+        // ksB = XTEA(keyB, (block, nonce)) -> r11
+        self.a.mov32(R_RAX, R_RBX)
+        self.a.mov32(R_RDX, R_R13)
+        self.a.lea(R_RBP, mm(R_R14, 16))
+        self.a.call(xtea)
+        self.a.mov32(R_R11, R_RAX)
+        self.a.mov32(R_R9, R_RDX)
+        self.a.shl_i(R_R9, 32)
+        self.a.alu(ALU_OR, R_R11, R_R9)
+    }
+    self.a.movi(R_R15, 8)
+    byte_ := self.a.here()
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, ret)
+    self.a.load_u8(R_R10, mm(R_RSI, 0))
+    if cfg.layers >= 3 {
+        // undo the rotate layer: ror the byte by (ksA >> 29) & 7, using the
+        // 16-bit duplicate trick so one logical shift does a byte rotate.
+        // (rcx holds the length, so it is saved around the cl shift.)
+        self.a.mov(R_R9, R_RCX)
+        self.a.mov32(R_RCX, R_R8)
+        self.a.shr32_i(R_RCX, 29)
+        self.a.alui32(ALU_AND, R_RCX, 7)
+        self.a.mov32(R_RAX, R_R10)
+        self.a.mov32(R_RDX, R_R10)
+        self.a.shl32_i(R_RDX, 8)
+        self.a.alu32(ALU_OR, R_RAX, R_RDX)
+        self.a.shr_cl(R_RAX)
+        self.a.alui32(ALU_AND, R_RAX, 0xFF)
+        self.a.mov32(R_R10, R_RAX)
+        self.a.mov(R_RCX, R_R9)
+    }
+    if cfg.layers >= 2 {
+        self.a.alu32(ALU_SUB, R_R10, R_R11)
+    }
+    self.a.alu32(ALU_XOR, R_R10, R_R8)
+    self.a.store8(mm(R_RSI, 0), R_R10)
+    self.a.inc(R_RSI)
+    self.a.shr_i(R_R8, 8)
+    if cfg.layers >= 2 {
+        self.a.shr_i(R_R11, 8)
+    }
+    self.a.alui(ALU_SUB, R_RCX, 1)
+    self.a.alui32(ALU_SUB, R_R15, 1)
+    self.a.jcc(CC_NE, byte_)
+    self.a.inc(R_RBX)
+    self.a.jmp(block)
+    self.a.bind(ret)
+    self.a.ret()
+}
+
+// xtea(eax = v0, edx = v1, rbp = key ptr) -> (eax, edx).
+fn Gen.ob_xtea_routine(mut self, int xtea, int rounds) {
+    self.a.bind(xtea)
+    self.a.movi(R_RDI, 0)
+    self.a.movi(R_R15, int.long(rounds))
+    round := self.a.here()
+    // v0 += (((v1<<4) ^ (v1>>5)) + v1) ^ (sum + key[sum & 3])
+    self.a.mov32(R_R9, R_RDX)
+    self.a.shl32_i(R_R9, 4)
+    self.a.mov32(R_R10, R_RDX)
+    self.a.shr32_i(R_R10, 5)
+    self.a.alu32(ALU_XOR, R_R9, R_R10)
+    self.a.alu32(ALU_ADD, R_R9, R_RDX)
+    self.a.mov32(R_R10, R_RDI)
+    self.a.alui32(ALU_AND, R_R10, 3)
+    self.a.load32(R_R10, mmi(R_RBP, R_R10, 4, 0))
+    self.a.alu32(ALU_ADD, R_R10, R_RDI)
+    self.a.alu32(ALU_XOR, R_R9, R_R10)
+    self.a.alu32(ALU_ADD, R_RAX, R_R9)
+    // sum += delta
+    self.a.alui32(ALU_ADD, R_RDI, OB_DELTA_I32)
+    // v1 += (((v0<<4) ^ (v0>>5)) + v0) ^ (sum + key[(sum>>11) & 3])
+    self.a.mov32(R_R9, R_RAX)
+    self.a.shl32_i(R_R9, 4)
+    self.a.mov32(R_R10, R_RAX)
+    self.a.shr32_i(R_R10, 5)
+    self.a.alu32(ALU_XOR, R_R9, R_R10)
+    self.a.alu32(ALU_ADD, R_R9, R_RAX)
+    self.a.mov32(R_R10, R_RDI)
+    self.a.shr32_i(R_R10, 11)
+    self.a.alui32(ALU_AND, R_R10, 3)
+    self.a.load32(R_R10, mmi(R_RBP, R_R10, 4, 0))
+    self.a.alu32(ALU_ADD, R_R10, R_RDI)
+    self.a.alu32(ALU_XOR, R_R9, R_R10)
+    self.a.alu32(ALU_ADD, R_RDX, R_R9)
+    self.a.alui32(ALU_SUB, R_R15, 1)
+    self.a.jcc(CC_NE, round)
+    self.a.ret()
+}
+
+fn Gen.ob_die(mut self, int os) {
+    if os == OS_LINUX {
+        self.a.movi(R_RAX, 231)
+        self.a.movi(R_RDI, 42)
+        self.a.syscall()
+    } else {
+        self.a.b(0x0F)
+        self.a.b(0x0B)
+    }
+}
+
+// (level 7) `x*(x+1)` is even, so (it & 1) is 0 and the branch into junk is
+// never taken -- but a disassembler can't prove that, so the junk reads as
+// live code wedged into the stub.
+fn Gen.ob_opaque(mut self) {
+    land := self.a.label()
+    over := self.a.label()
+    self.a.rdtsc()
+    self.a.mov(R_RCX, R_RAX)
+    self.a.mov(R_RAX, R_RCX)
+    self.a.inc(R_RAX)
+    self.a.imul(R_RAX, R_RCX)
+    self.a.alui(ALU_AND, R_RAX, 1)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, land)
+    self.a.jmp(over)
+    self.a.bind(land)
+    self.ob_raw([byte(0x48), byte(0x31), byte(0xC0), byte(0xFF), byte(0xE0), byte(0x0F), byte(0x05), byte(0xCC), byte(0xE8), byte(0x11), byte(0x00), byte(0x90)])
+    self.a.bind(over)
+}
+
+// (level 7) a decoy param block: 120 random-looking bytes (from the build
+// seed, so reproducible) that nothing reads.
+fn Gen.ob_decoy(mut self) {
+    int.long[] s := [i64_of(0x6465636F7962616B)]
+    for k in 0..OB_P_LEN {
+        v := ob_splitmix(s)
+        self.a.b(int(v & 255))
+    }
+}
+
+// ================= packing (post-finish) =================
+
+const OB_M32 := 0xFFFFFFFF
+
+// XTEA over two 32-bit words; key is four u32 (as int.long, each < 2^32).
+fn ob_xtea(int.long[] key, int.long v0_in, int.long v1_in, int rounds) -> (int.long, int.long) {
+    v0 := v0_in & OB_M32
+    v1 := v1_in & OB_M32
+    int.long sum := 0
+    for r in 0..rounds {
+        t := (((v1 << 4) & OB_M32) ^ (v1 >> 5)) & OB_M32
+        t = (t + v1) & OB_M32
+        k0 := key[int(sum & 3)]
+        e0 := (sum + k0) & OB_M32
+        v0 = (v0 + (t ^ e0)) & OB_M32
+        sum = (sum + OB_DELTA) & OB_M32
+        u := (((v0 << 4) & OB_M32) ^ (v0 >> 5)) & OB_M32
+        u = (u + v0) & OB_M32
+        k1 := key[int((sum >> 11) & 3)]
+        e1 := (sum + k1) & OB_M32
+        v1 = (v1 + (u ^ e1)) & OB_M32
+    }
+    return v0, v1
+}
+
+// XTEA-CTR over a buffer, counter from 0, `nonce` the high word. Symmetric
+// apart from the add and rotate layers, so `encrypt` picks the direction.
+fn ob_crypt(mut byte[] buf, int.long[] keya, int.long[] keyb, int rounds, int layers, int.long nonce, bool encrypt) {
+    nblocks := (buf.len + 7) / 8
+    for bi in 0..nblocks {
+        a0, a1 := ob_xtea(keya, int.long(bi) & OB_M32, nonce, rounds)
+        ksa := (a1 << 32) | a0
+        int.long ksb := 0
+        if layers >= 2 {
+            b0, b1 := ob_xtea(keyb, int.long(bi) & OB_M32, nonce, rounds)
+            ksb = (b1 << 32) | b0
+        }
+        base := bi * 8
+        for j in 0..8 {
+            at := base + j
+            if at >= buf.len {
+                break
+            }
+            ka := int(shr_u(ksa, 8 * j) & 255)
+            kb := int(shr_u(ksb, 8 * j) & 255)
+            // the rotate amount is keyed off the same keystream word the
+            // stub reads: the top 3 bits of byte j's 32-bit window of ksA.
+            // Past byte 4 that window has run off the end of the 64-bit word,
+            // so the stub reads 0 there -- match it (a shift >= 64 is not 0
+            // on x86, it wraps).
+            int rot := 0
+            if 8 * j + 29 < 64 {
+                rot = int(shr_u(ksa, 8 * j + 29) & 7)
+            }
+            x := int(buf[at])
+            if encrypt {
+                x = x ^ ka
+                if layers >= 2 {
+                    x = (x + kb) & 255
+                }
+                if layers >= 3 {
+                    x = ob_rotl8(x, rot)
+                }
+            } else {
+                if layers >= 3 {
+                    x = ob_rotr8(x, rot)
+                }
+                if layers >= 2 {
+                    x = (x - kb) & 255
+                }
+                x = x ^ ka
+            }
+            buf[at] = byte(x & 255)
+        }
+    }
+}
+
+fn ob_rotl8(int v, int n) -> int {
+    m := n & 7
+    return ((v << m) | (v >> (8 - m))) & 255
+}
+
+fn ob_rotr8(int v, int n) -> int {
+    m := n & 7
+    return ((v >> m) | (v << (8 - m))) & 255
+}
+
+// 64-bit rotate left by 32 (swap halves).
+fn ob_rotl32_64(int.long v) -> int.long {
+    return (v << 32) | shr_u(v, 32)
+}
+
+fn ob_fnv1a(byte[] bytes) -> int.long {
+    h := ob_fnv_offset()
+    for b in bytes {
+        h = wrap_mul(h ^ int.long(b), OB_FNV_PRIME)
+    }
+    return h
+}
+
+fn ob_splitmix(mut int.long[] state) -> int.long {
+    x := wrap_add(state[0], i64_of(0x9E3779B97F4A7C15))
+    state[0] = x
+    z := x
+    z = wrap_mul(z ^ shr_u(z, 30), i64_of(0xBF58476D1CE4E5B9))
+    z = wrap_mul(z ^ shr_u(z, 27), i64_of(0x94D049BB133111EB))
+    return z ^ shr_u(z, 31)
+}
+
+fn ob_key4(mut int.long[] state) -> int.long[] {
+    a := ob_splitmix(state)
+    b := ob_splitmix(state)
+    return [a & OB_M32, shr_u(a, 32) & OB_M32, b & OB_M32, shr_u(b, 32) & OB_M32]
+}
+
+fn ob_put_u64(mut byte[] buf, int at, int.long v) {
+    for k in 0..8 {
+        buf[at + k] = byte(int((v >> (8 * k)) & 255))
+    }
+}
+
+fn ob_put_u32(mut byte[] buf, int at, int.long v) {
+    for k in 0..4 {
+        buf[at + k] = byte(int((v >> (8 * k)) & 255))
+    }
+}
+
+fn ob_put_key(mut byte[] buf, int at, int.long[] k) {
+    for i in 0..4 {
+        ob_put_u32(buf, at + 4 * i, k[i])
+    }
+}
+
+// FNV-1a over [code_base, params) + data.
+fn ob_image_hash(byte[] code, byte[] data, int params_off, int data_len) -> int.long {
+    h := ob_fnv_offset()
+    for i in 0..params_off {
+        h = wrap_mul(h ^ int.long(code[i]), OB_FNV_PRIME)
+    }
+    for i in 0..data_len {
+        h = wrap_mul(h ^ int.long(data[i]), OB_FNV_PRIME)
+    }
+    return h
+}
+
+// The salt that makes the stub's key-stretch (with nonce 0) land on the real
+// keys.
+fn ob_derive_salt(int.long h, int.long[] dk, int stretch, int rounds, int.long[] keya, int.long[] keyb) -> int.long[] {
+    s0 := h & OB_M32
+    s1 := shr_u(h, 32) & OB_M32
+    for r in 0..stretch {
+        n0, n1 := ob_xtea(dk, s0, s1, rounds)
+        s0 = n0
+        s1 = n1
+    }
+    int.long[] kw := []
+    for i in 0..4 {
+        w0, w1 := ob_xtea(dk, (s0 + int.long(i)) & OB_M32, s1, rounds)
+        kw.add(w0)
+        kw.add(w1)
+    }
+    chosen := [keya[0], keya[1], keya[2], keya[3], keyb[0], keyb[1], keyb[2], keyb[3]]
+    int.long[] salt := []
+    for w in 0..8 {
+        salt.add(kw[w] ^ chosen[w])
+    }
+    return salt
+}
+
+// Encrypts the image in place and patches the stub's param block. Call after
+// Asm.finish and before writing. `off2` is the code length (code_base ->
+// data_base). Gives back the new code and data.
+fn ob_pack(Obf obf, byte[] code_in, byte[] data_in, int off2, int params_off, int stub_off) -> (byte[], byte[]) {
+    cfg := obf.cfg
+    code := code_in
+    data := data_in
+    data_len := data.len
+    len1 := stub_off
+
+    // deterministic key material from the plaintext (reproducible builds).
+    sd := ob_fnv1a(code) ^ ob_rotl32_64(ob_fnv1a(data)) ^ int.long(obf.level)
+    int.long[] state := [sd]
+    keya := ob_key4(state)
+    keyb := ob_key4(state)
+    dk := ob_key4(state)
+
+    ob_put_u64(code, params_off + OB_P_LEN1, int.long(len1))
+    ob_put_u64(code, params_off + OB_P_OFF2, int.long(off2))
+    ob_put_u64(code, params_off + OB_P_LEN2, int.long(data_len))
+    ob_put_u64(code, params_off + OB_P_STRETCH, int.long(cfg.stretch))
+    ob_put_key(code, params_off + OB_P_KEYA, keya)
+    ob_put_key(code, params_off + OB_P_KEYB, keyb)
+    ob_put_key(code, params_off + OB_P_DK, dk)
+
+    if cfg.enc_code {
+        code_head := code.slice(0, len1)
+        ob_crypt(code_head, keya, keyb, cfg.rounds, cfg.layers, 0, true)
+        for k in 0..len1 {
+            code[k] = code_head[k]
+        }
+    }
+    ob_crypt(data, keya, keyb, cfg.rounds, cfg.layers, 1, true)
+
+    if cfg.checksum or cfg.derive {
+        h := ob_image_hash(code, data, params_off, data_len)
+        if cfg.derive {
+            salt := ob_derive_salt(h, dk, cfg.stretch, cfg.rounds, keya, keyb)
+            for w in 0..8 {
+                ob_put_u32(code, params_off + OB_P_SALT + 4 * w, salt[w])
+            }
+        } else {
+            ob_put_u64(code, params_off + OB_P_EXPECT, h)
+        }
+    }
+    return code, data
+}

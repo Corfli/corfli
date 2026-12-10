@@ -1,0 +1,50 @@
+*corfli.txt*  Corfli in Neovim
+
+Opening a .cfl file turns it all on. Nothing needs setting up.
+
+==============================================================================
+WHAT IT DOES                                                    *corfli*
+
+- Colors for keywords, types, strings with {values} and {x:.2} formats,
+  raw strings, chars, numbers and comments.
+- Indenting the way `corfli fmt` lays code out, as you type: four spaces a
+  level, `case` and `default` one level inside a switch and their code one
+  more, `}` back where its line started.
+- Saving formats the file with `corfli fmt` and checks it with
+  `corfli check`. Errors show at their place, with their notes; ]d and [d
+  go to the next and the one before.
+- `gc` comments lines out with //, and `gf` on an include opens the file.
+
+==============================================================================
+COMMANDS                                                *corfli-commands*
+
+:CorfliRun [args]       Builds and runs the program in a terminal at the
+                        bottom; [args] go to the program. Games that use
+                        key() work there.            *:CorfliRun*
+:CorfliTest             Runs `corfli test` in a terminal.  *:CorfliTest*
+:CorfliBuild [options]  `corfli build` in the background (-d debug, -w a
+                        Windows .exe); errors go into the quickfix list.
+                                                     *:CorfliBuild*
+:CorfliCheck            Checks the program; errors at their place and in
+                        the quickfix list (:copen).  *:CorfliCheck*
+:CorfliFmt              Formats the buffer now.      *:CorfliFmt*
+:CorfliFix              `corfli fix`: repairs corfli.toml. *:CorfliFix*
+
+In a project (a folder with corfli.toml) these work on the project; for a
+file on its own, on that file.
+
+Keys (<localleader> is \ unless you set it):        *corfli-keys*
+  \r  :CorfliRun     \t  :CorfliTest     \b  :CorfliBuild
+  \c  :CorfliCheck   \f  :CorfliFmt
+
+==============================================================================
+SETTINGS                                                *corfli-settings*
+
+Put these in your init.lua (before a .cfl file opens):
+>lua
+    vim.g.corfli_format_on_save = false   -- don't format when saving
+    vim.g.corfli_check_on_save = false    -- don't check when saving
+    vim.g.corfli_no_mappings = true       -- no \r \t \b \c \f
+    vim.g.corfli_cmd = "/path/to/corfli"  -- if it isn't on your PATH
+<
+ vim:tw=78:ts=8:ft=help:norl:

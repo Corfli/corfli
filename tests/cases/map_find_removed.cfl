@@ -1,0 +1,26 @@
+// m.find gives the place in m.keys and m.values also after removals
+// (removed keys wait in the map until it grows), and m.values[i] as a
+// place to change is that same one
+struct P { string name; int n }
+m := {"a": 1, "b": 2, "c": 3, "d": 4}
+m.remove("a")
+i := m.find("c")
+print(i, m.keys[i], m.values[i])
+m.values[i] = 30
+print(m, m["c"])
+m.remove("c")
+j := m.find("d")
+print(j, m.keys[j], m.values[j], m.find("c"), m.find("b"))
+P[int] ps := {}
+for k in 0..6 {
+    ps[k] = P("p{k}", k)
+}
+ps.remove(1)
+ps.remove(3)
+x := ps.find(4)
+ps.values[x].name = "four"
+ps.values[ps.find(0)].n += 100
+print(x, ps.keys, ps[4].name, ps[0].n, ps[5].name)
+for k, v in ps {
+    print(k, v.name, v.n)
+}

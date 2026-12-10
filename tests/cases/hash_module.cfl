@@ -1,0 +1,84 @@
+// the hash module against Python's hashlib, hmac, zlib, base64 and the
+// cryptography package
+include modules/hash
+fn data(int n) -> byte[] {
+    byte[] b := []
+    for i in 0..n {
+        b.add(byte((i * 131 + n * 7 + (i >> 3)) & 255))
+    }
+    return b
+}
+for n in [0, 1, 3, 55, 56, 63, 64, 65, 111, 112, 119, 120, 127, 128, 129, 1000] {
+    b := data(n)
+    print(n, crc32(b), adler32(b), fnv1a(b))
+    print(bytes_hex(md5(b)), bytes_hex(sha1(b)))
+    print(bytes_hex(sha224(b)), bytes_hex(sha256(b)))
+    print(bytes_hex(sha384(b)), bytes_hex(sha512(b)))
+    // in pieces of 1, 7, 64 and 100 bytes
+    for piece in [1, 7, 64, 100] {
+        for bits in [256, 512] {
+            s := sha2_new(bits)
+            at := 0
+            while at < n {
+                s.add(b.slice(at, min(n, at + piece)))
+                at += piece
+            }
+            print(piece, bits, bytes_hex(s.finish()))
+        }
+    }
+    key := data(n % 150)
+    print(bytes_hex(hmac(256, key, b)), bytes_hex(hmac(512, key, b)), bytes_hex(hmac(224, key, b)), bytes_hex(hmac(384, key, b)))
+    print(bytes_hex(hmac_sha1(key, b)), bytes_hex(hmac_md5(key, b)))
+    print(base64(b.slice(0, min(n, 300))))
+    print(bytes_hex(unbase64(base64(b))) == bytes_hex(b), hex_bytes(bytes_hex(b)) == b)
+}
+print(bytes_hex(pbkdf2(256, to_bytes("password"), to_bytes("salt"), 50, 32)))
+print(bytes_hex(pbkdf2(512, to_bytes("pass"), to_bytes("NaCl"), 1000, 100)))
+print(bytes_hex(pbkdf2(256, to_bytes("pw"), to_bytes("s"), 1, 70)))
+print(bytes_hex(hkdf_expand(256, hkdf_extract(256, data(13), data(22)), data(10), 42)))
+print(digest_text("sha256", "hello"), digest_text("md5", "hello"))
+print(same_bytes(data(10), data(10)), same_bytes(data(10), data(11)), same_bytes(to_bytes("ab"), to_bytes("ac")))
+
+fn cdata(int n, int seed) -> byte[] {
+    byte[] b := []
+    for i in 0..n {
+        b.add(byte((i * 151 + n * 3 + seed * 29 + (i >> 4)) & 255))
+    }
+    return b
+}
+for n in [0, 1, 15, 16, 17, 33, 64, 100, 1000] {
+    for kl in [16, 24, 32] {
+        key := cdata(kl, n + kl)
+        iv := cdata(16, n + 1)
+        print(n, kl, bytes_hex(aes_ctr(key, iv, cdata(n, 5))))
+        print(bytes_hex(aes_gcm_seal(key, iv.slice(0, 12), cdata(n % 40, 9), cdata(n, 6))))
+        print(bytes_hex(aes_gcm_seal(key, cdata(16 + n % 20, 3), cdata(n % 33, 2), cdata(n, 7))))
+        ok := false
+        back := aes_gcm_open(key, iv.slice(0, 12), cdata(n % 40, 9), aes_gcm_seal(key, iv.slice(0, 12), cdata(n % 40, 9), cdata(n, 6)), ok)
+        print(ok, back == cdata(n, 6))
+    }
+    key := cdata(32, n)
+    nonce := cdata(12, n + 2)
+    print(bytes_hex(chacha20(key, nonce, 7, cdata(n, 1))))
+    sealed := chacha_seal(key, nonce, cdata(n % 21, 4), cdata(n, 8))
+    print(bytes_hex(sealed))
+    ok := false
+    back := chacha_open(key, nonce, cdata(n % 21, 4), sealed, ok)
+    print(ok, back == cdata(n, 8))
+    if sealed.len > 0 {
+        sealed[sealed.len / 2] = sealed[sealed.len / 2] ^ 1
+        chacha_open(key, nonce, cdata(n % 21, 4), sealed, ok)
+        print(ok)
+    }
+    print(bytes_hex(poly1305(cdata(32, n + 9), cdata(n, 3))))
+}
+// iv all ones: the 128-bit counter carries over
+ones := [byte(255)].repeat(16)
+print(bytes_hex(aes_ctr(cdata(16, 1), ones, cdata(40, 2))))
+a := cdata(32, 77)
+b := cdata(32, 78)
+pa := x25519_public(a)
+pb := x25519_public(b)
+print(bytes_hex(pa), bytes_hex(pb), bytes_hex(x25519(a, pb)), x25519(a, pb) == x25519(b, pa))
+blk := aes_new(cdata(16, 3)).encrypt_block(cdata(16, 4))
+print(bytes_hex(blk))

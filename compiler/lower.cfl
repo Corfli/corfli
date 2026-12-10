@@ -1,0 +1,1487 @@
+// Typed IR -> LIR in SSA form (lower.rs; Braun et al., "Simple and
+// Efficient Construction of Static Single Assignment Form").
+//
+// A variable lives in SSA values unless something needs its address
+// (`.address`, passing it to a `mut` parameter) or other functions share it
+// (top-level variables used inside functions). Those live in memory, so
+// `:=` still moves them to a new address.
+include lir.cfl
+include check.cfl
+include lower_val.cfl
+include lower_expr.cfl
+include lower_stmt.cfl
+include moves.cfl
+include threads.cfl
+
+// list layout (lists.rs)
+const L_LEN := 0
+const L_CAP := 8
+const L_ITEMS := 16
+
+// Where a variable kept in memory is: one home, or (replaced from another
+// block) a pointer to the current one of two homes.
+struct MemSt {
+    bool dynamic
+    Addr p
+    Addr a
+    Addr b
+}
+
+// What a scope frees at its end: a variable, or a value made for a moment.
+struct Cleanup {
+    bool temp
+    int key
+    int v
+}
+
+struct LoopCx {
+    int brk
+    int cont
+    int depth
+}
+
+// (list, counter): list[counter] is always inside the list in this loop
+struct FitPair {
+    int list
+    int counter
+}
+
+// (list, counter, item): a struct list's item pointer, loaded once a round
+struct CachedItem {
+    int list
+    int counter
+    int item
+}
+
+// Where a slot's value is: a variable's place, or memory.
+struct At {
+    bool mem
+    int.long place
+    Addr addr
+}
+
+// What a function's code asked for from the whole program while it was
+// lowered: string literals, named words of writable memory, routines.
+struct Wants {
+    string[] lits
+    string[] bss_names
+    int[] bss_sizes
+    int.long[] rts
+}
+
+struct Lower {
+    // ---- the whole program ----
+    Program prog
+    SourceFile[] srcs
+    // CORFLI_COPIES=1: every copy made of a value that owns heap is told
+    // (where, and of what), to find the ones a program could do without
+    bool tell_copies
+    // where each global lives
+    MemSt[] gstore
+    // globals that have to stay in memory
+    bool[] shared
+    Writes[] writes
+    bool threads
+    bool has_try
+    // writable memory handed out so far, and the named pieces of it
+    int bss_size
+    int[string] bss_named
+    // program data: where each literal's bytes went (deduplicated)
+    int data_size
+    int[string] data_map
+    // the routines asked for, in order
+    int.long[] rts_wanted
+    bool[int.long] rts_seen
+    string[] rnames
+    string[] rshapes
+    // ---- the function being lowered ----
+    int fid
+    Var[] locals
+    // its code: the one item while it's built (popped when done)
+    LFunc[] fs
+    Wants wants
+    int cur
+    // SSA construction: (variable slot, block) -> value
+    int[int.long] defs
+    bool[] sealed
+    // block -> (slot, phi) waiting for the block to be sealed
+    int[][int] inc_slots
+    int[][int] inc_phis
+    int[] alias
+    int undef_v
+    // (variable, word) -> slot
+    int[int.long] svars
+    int nsvar
+    // variables kept in memory
+    bool[int] in_mem
+    // (variable, version) -> its home
+    MemSt[int.long] mem
+    int[int] cur_ver
+    Cleanup[][] scopes
+    LoopCx[] loops
+    FitPair[] fits
+    CachedItem[] item_cache
+    int[] cache_next
+    int[string] stub_map
+    int[] builders
+    int.long[int] consts
+}
+
+priv fn key2(int a, int b) -> int.long {
+    return (int.long(a) + 0x80000000) << 32 | int.long(b)
+}
+
+// ---------- the whole program ----------
+
+// (copies the program: a caller whose own variable holds it hands it over
+// instead with `lw := Lower(prog = prog, srcs = srcs)` and lw.start())
+fn lower_new(Program prog, SourceFile[] srcs) -> Lower {
+    l := Lower(prog = prog, srcs = srcs)
+    l.start()
+    return l
+}
+
+// What lowering needs to know about the whole program first. jobs > 1
+// (make_exe): also prog.calls, the shared globals worked out with them on
+// up to that many threads.
+fn Lower.start(mut self, int jobs := 1) {
+    self.rnames = rt_names()
+    self.rshapes = rt_shapes()
+    self.tell_copies = env_set("CORFLI_COPIES")
+    has_try := false
+    for f in self.prog.funcs {
+        if f.name.starts_with("\x01tryH") {
+            has_try = true
+        }
+    }
+    // (the checker knows whether a thread is started anywhere; only a case
+    // prune left out could have held the only one)
+    threads := self.prog.threads
+    if threads and self.prog.pruned {
+        threads = false
+        for f in self.prog.funcs {
+            if any_thread(f.body) {
+                threads = true
+                break
+            }
+        }
+    }
+    self.has_try = has_try
+    self.threads = threads
+    // (the checker's, unless pruning may have changed it)
+    if self.prog.writes.len == self.prog.funcs.len and !self.prog.pruned {
+        self.writes = self.prog.writes
+    } else {
+        self.writes = global_writes(self.prog)
+    }
+    if jobs > 1 {
+        self.shared = self.prog.calls_and_shared(jobs)
+    } else {
+        self.shared = shared_globals(self.prog)
+    }
+    for g in 0..self.prog.globals.len {
+        slots := 1
+        for t in self.prog.globals[g].vers {
+            slots = max(slots, ty_slots(t))
+        }
+        if self.prog.globals[g].dynamic {
+            p := self.bss_alloc(8)
+            a := self.bss_alloc(8 * slots)
+            b := self.bss_alloc(8 * slots)
+            self.gstore.add(MemSt(dynamic = true, p = addr_rip(TG_BSS, p, 0), a = addr_rip(TG_BSS, a, 0), b = addr_rip(TG_BSS, b, 0)))
+        } else {
+            self.gstore.add(MemSt(a = addr_rip(TG_BSS, self.bss_alloc(8 * slots), 0)))
+        }
+    }
+}
+
+fn Lower.bss_alloc(mut self, int size) -> int {
+    o := (self.bss_size + 7) & ~7
+    self.bss_size = o + max(size, 8)
+    return o
+}
+
+// A named piece of zeroed writable memory, shared by the runtime.
+fn Lower.bss(mut self, string name, int size) -> int {
+    if name in self.bss_named {
+        return self.bss_named[name]
+    }
+    o := self.bss_alloc(size)
+    self.bss_named[name] = o
+    return o
+}
+
+// A string literal: 8 zero bytes (= "not on the heap") then the text; the
+// same bytes go in once.
+fn Lower.data_lit(mut self, string s) -> int {
+    if s in self.data_map {
+        return self.data_map[s]
+    }
+    o := self.data_size
+    self.data_size += 8 + to_bytes(s).len
+    self.data_map[s] = o
+    return o
+}
+
+fn Lower.want_rt(mut self, int.long r) {
+    if !(r in self.rts_seen) {
+        self.rts_seen[r] = true
+        self.rts_wanted.add(r)
+    }
+}
+
+// The functions reachable from main, in the order they're lowered
+// (codegen.rs reachable): a stack, each function's calls pushed last first.
+fn reachable_funcs(Program prog) -> int[] {
+    bool[] seen := [false].repeat(prog.funcs.len)
+    int[] order := []
+    int[] stack := [prog.main]
+    while stack.len > 0 {
+        f := stack.pop()
+        if seen[f] {
+            continue
+        }
+        seen[f] = true
+        order.add(f)
+        int[] calls := []
+        prog_calls(prog, f, calls)
+        i := calls.len - 1
+        while i >= 0 {
+            stack.add(calls[i])
+            i -= 1
+        }
+    }
+    return order
+}
+
+// Lowers one function: its code with the program's literals and memory
+// put in (lower.rs lower, then resolve).
+fn Lower.lower_func(mut self, int fid) -> LFunc {
+    f := self.lower_raw(fid)
+    w := self.wants
+    self.resolve(f, w)
+    return f
+}
+
+// Lowers one function: its code, with what it asks of the whole program
+// (literals, memory, routines) numbered in self.wants, not placed yet.
+// Each function is lowered on its own: nothing here reads what's placed.
+fn Lower.lower_raw(mut self, int fid) -> LFunc {
+    self.begin(fid)
+    // the body is taken out while it's lowered and put back after (no copy)
+    body := self.prog.funcs[fid].take_body()
+    self.run(body)
+    self.prog.funcs[fid].body = body
+    return self.fs.pop()
+}
+
+// Places what f asked of the whole program (w, from lower_raw) and puts
+// the places in its code.
+fn Lower.resolve(mut self, mut LFunc f, Wants w) {
+    self.place(f, w, local_addrs(f))
+}
+
+// Where f's code has an address lowering numbered (a literal or a piece
+// of memory, placed by resolve): block << 32 | instruction.
+fn local_addrs(LFunc f) -> int.long[] {
+    int.long[] out := []
+    for b in 0..f.blocks.len {
+        for k in 0..f.blocks[b].insts.len {
+            if f.blocks[b].insts[k].has_addr() and f.blocks[b].insts[k].addr.base == A_RIP and f.blocks[b].insts[k].addr.t & TG_LOCAL != 0 {
+                out.add(int.long(b) << 32 | int.long(k))
+            }
+        }
+    }
+    return out
+}
+
+// resolve, with the addresses to put places in (from local_addrs).
+fn Lower.place(mut self, mut LFunc f, Wants w, int.long[] addrs) {
+    int[] lits := []
+    for s in w.lits {
+        lits.add(self.data_lit(s))
+    }
+    int[] bss := []
+    for k in 0..w.bss_names.len {
+        bss.add(self.bss(w.bss_names[k], w.bss_sizes[k]))
+    }
+    for r in w.rts {
+        self.want_rt(r)
+    }
+    for a in addrs {
+        b := int(a >> 32)
+        k := int(a & 0xFFFFFFFF)
+        kind := f.blocks[b].insts[k].addr.x
+        n := int(f.blocks[b].insts[k].addr.t & ~TG_LOCAL)
+        if kind == TG_DATA {
+            f.blocks[b].insts[k].addr.t = lits[n]
+        } else if kind == TG_BSS {
+            f.blocks[b].insts[k].addr.t = bss[n]
+        }
+    }
+}
+
+// A part of the functions, lowered on a thread: their code and what each
+// asked for (in the order of the part), and the bodies and locals, handed
+// back the same way.
+struct LowPart {
+    LFunc[] fs
+    Wants[] wants
+    int.long[][] addrs
+    TStmt[][] bodies
+    Var[][] locals
+}
+
+// The function's locals handed over (it's left with none), like take_body.
+priv fn Func.take_locals(mut self) -> Var[] {
+    Var[] out := []
+    while self.locals.len > 0 {
+        out.add(self.locals.pop())
+    }
+    out.reverse()
+    return out
+}
+
+// What a thread needs to lower `fids`: the program without the other
+// functions' bodies and locals (the bodies and locals of fids are handed
+// over: self is left without them), and nothing placed yet.
+fn Lower.slim(mut self, int[] fids) -> Lower {
+    p := Program(main = self.prog.main, globals = self.prog.globals, unicode_output = self.prog.unicode_output, screen = self.prog.screen, types = self.prog.types, threads = self.prog.threads, pruned = self.prog.pruned)
+    for f in self.prog.funcs {
+        p.funcs.add(Func(name = f.name, self_mut = f.self_mut, params = f.params, ret = f.ret, span = f.span, owns_params = f.owns_params))
+    }
+    for fid in fids {
+        p.funcs[fid].body = self.prog.funcs[fid].take_body()
+        p.funcs[fid].locals = self.prog.funcs[fid].take_locals()
+    }
+    return Lower(prog = p, srcs = self.srcs, tell_copies = self.tell_copies, gstore = self.gstore, shared = self.shared, writes = self.writes, threads = self.threads, has_try = self.has_try, rnames = self.rnames, rshapes = self.rshapes)
+}
+
+// Lowers fids on a thread of its own (see slim). (Only ever started as a
+// thread: lw0 is its own, moved, not copied.)
+fn lower_part(Lower lw0, int[] fids) -> LowPart {
+    lw := lw0
+    out := LowPart()
+    for fid in fids {
+        f := lw.lower_raw(fid)
+        out.addrs.add(local_addrs(f))
+        out.fs.add(f)
+        out.wants.add(lw.wants)
+    }
+    for fid in fids {
+        out.bodies.add(lw.prog.funcs[fid].take_body())
+        out.locals.add(lw.prog.funcs[fid].take_locals())
+    }
+    return out
+}
+
+// The functions of `seq` lowered, on up to `jobs` threads (this one
+// lowers a part too), then what each asked of the whole program placed in
+// the order of seq: the same as lower_func on each in turn, since each is
+// lowered on its own. They come back last first (the next pop is seq's
+// first).
+fn Lower.lower_all(mut self, int[] seq, int jobs) -> LFunc[] {
+    m := seq.len
+    parts := min(jobs, m / 32)
+    LFunc[] out := []
+    // (CORFLI_COPIES tells the copies as they're lowered: in order)
+    if parts < 2 or self.tell_copies {
+        for fid in seq {
+            out.add(self.lower_func(fid))
+        }
+        out.reverse()
+        return out
+    }
+    // parts that take about as long: the biggest first, each to the
+    // lightest part (part 0, lowered here, starts with a little: it hands
+    // the others out first; but it gets through a function in about 2/3
+    // of a thread's time: a new thread's memory is new to it)
+    int.long[] by_size := []
+    total := int.long(0)
+    for k, fid in seq {
+        // (about how much work it is: its statements and variables)
+        size := 8 + self.prog.funcs[fid].body.len + self.prog.funcs[fid].locals.len
+        total += size
+        by_size.add(int.long(size) << 32 | int.long(k))
+    }
+    by_size.sort()
+    by_size.reverse()
+    int.long[] load := [int.long(0)].repeat(parts)
+    load[0] = total * 3 / int.long(parts * 8)
+    int[] part_of := [0].repeat(m)
+    for key in by_size {
+        k := int(key & 0xFFFFFFFF)
+        best := 0
+        for q in 1..parts {
+            if load[q] < load[best] {
+                best = q
+            }
+        }
+        part_of[k] = best
+        if best == 0 {
+            load[best] += (key >> 32) * 2
+        } else {
+            load[best] += (key >> 32) * 3
+        }
+    }
+    int[][] pfids := []
+    for q in 0..parts {
+        int[] none := []
+        pfids.add(none)
+    }
+    for k, fid in seq {
+        pfids[part_of[k]].add(fid)
+    }
+    // (done[q - 1] is part q; part 0 is lowered here meanwhile)
+    thread LowPart[] jobs_ := []
+    for q in 1..parts {
+        jobs_.add(thread lower_part(self.slim(pfids[q]), pfids[q]))
+    }
+    mine := LowPart()
+    for fid in pfids[0] {
+        f := self.lower_raw(fid)
+        mine.addrs.add(local_addrs(f))
+        mine.fs.add(f)
+        mine.wants.add(self.wants)
+    }
+    done := await jobs_
+    for q in 1..parts {
+        k := pfids[q].len - 1
+        while k >= 0 {
+            fid := pfids[q][k]
+            self.prog.funcs[fid].body = done[q - 1].bodies.pop()
+            self.prog.funcs[fid].locals = done[q - 1].locals.pop()
+            k -= 1
+        }
+    }
+    done.add(mine)
+    // each function in turn from the back of its part (seq last first),
+    // then placed in the order of seq
+    LFunc[] rev := []
+    Wants[] wrev := []
+    int.long[][] arev := []
+    k := m - 1
+    while k >= 0 {
+        j := part_of[k] - 1
+        if j < 0 {
+            j = parts - 1
+        }
+        rev.add(done[j].fs.pop())
+        wrev.add(done[j].wants.pop())
+        arev.add(done[j].addrs.pop())
+        k -= 1
+    }
+    while rev.len > 0 {
+        f := rev.pop()
+        w := wrev.pop()
+        a := arev.pop()
+        self.place(f, w, a)
+        out.add(f)
+    }
+    out.reverse()
+    return out
+}
+
+fn Lower.begin(mut self, int fid) {
+    self.fid = fid
+    self.locals = self.prog.funcs[fid].locals
+    self.fs.clear()
+    self.fs.add(LFunc(catch = self.prog.funcs[fid].name.starts_with("\x01tryH"), no_try = !self.has_try))
+    self.wants = Wants()
+    self.cur = 0
+    self.defs.clear()
+    self.sealed.clear()
+    self.inc_slots.clear()
+    self.inc_phis.clear()
+    self.alias.clear()
+    self.undef_v = -1
+    self.svars.clear()
+    self.nsvar = 0
+    self.in_mem.clear()
+    self.mem.clear()
+    self.cur_ver.clear()
+    self.scopes.clear()
+    self.loops.clear()
+    self.fits.clear()
+    self.item_cache.clear()
+    self.cache_next.clear()
+    self.stub_map.clear()
+    self.builders.clear()
+    self.consts.clear()
+}
+
+// ---------- blocks and SSA ----------
+
+fn Lower.block(mut self) -> int {
+    self.sealed.add(false)
+    return self.fs[0].new_block()
+}
+
+fn Lower.v(mut self) -> int {
+    v := self.fs[0].new_v()
+    self.alias.add(v)
+    return v
+}
+
+fn Lower.find(mut self, int start) -> int {
+    v := start
+    while self.alias[v] != v {
+        next := self.alias[v]
+        self.alias[v] = self.alias[next]
+        v = next
+    }
+    return v
+}
+
+fn Lower.terminate(mut self, Term t) {
+    int[] sb1 := []
+    b := self.cur
+    if self.fs[0].blocks[b].term.kind != TM_OPEN {
+        return
+    }
+    int[] seen := []
+    t.succs_into(sb1)
+    for s in sb1 {
+        if !(s in seen) {
+            seen.add(s)
+            self.fs[0].blocks[s].preds.add(b)
+        }
+    }
+    self.fs[0].blocks[b].term = t
+}
+
+fn Lower.jmp(mut self, int dest) {
+    self.terminate(t_jmp(dest))
+}
+
+fn Lower.br(mut self, int cc, int a, Opd b, int t, int f) {
+    if t == f {
+        self.jmp(t)
+    } else {
+        self.terminate(t_br(cc, a, b, t, f))
+    }
+}
+
+// Code after a return/break/exit goes into a block nothing jumps to.
+fn Lower.dead(mut self) {
+    b := self.block()
+    self.sealed[b] = true
+    self.cur = b
+}
+
+fn Lower.seal(mut self, int b) {
+    if self.sealed[b] {
+        return
+    }
+    if b in self.inc_slots {
+        slots := self.inc_slots[b]
+        phis := self.inc_phis[b]
+        self.inc_slots.remove(b)
+        self.inc_phis.remove(b)
+        for k in 0..slots.len {
+            self.phi_operands(slots[k], phis[k], b)
+        }
+    }
+    self.sealed[b] = true
+}
+
+fn Lower.write(mut self, int s, int b, int v) {
+    self.defs[key2(s, b)] = v
+}
+
+fn Lower.read(mut self, int s, int b) -> int {
+    k := key2(s, b)
+    if k in self.defs {
+        return self.find(self.defs[k])
+    }
+    v := 0
+    if !self.sealed[b] {
+        phi := self.new_phi(b)
+        int[] slots := []
+        int[] phis := []
+        if b in self.inc_slots {
+            slots = self.inc_slots[b]
+            phis = self.inc_phis[b]
+        }
+        slots.add(s)
+        phis.add(phi)
+        self.inc_slots[b] = slots
+        self.inc_phis[b] = phis
+        v = phi
+    } else if self.fs[0].blocks[b].preds.len == 1 {
+        p := self.fs[0].blocks[b].preds[0]
+        v = self.read(s, p)
+    } else if self.fs[0].blocks[b].preds.len == 0 {
+        v = self.undef()
+    } else {
+        phi := self.new_phi(b)
+        self.write(s, b, phi)
+        v = self.phi_operands(s, phi, b)
+    }
+    self.write(s, b, v)
+    return v
+}
+
+fn Lower.new_phi(mut self, int b) -> int {
+    d := self.v()
+    self.fs[0].blocks[b].phis.add(Phi(d = d))
+    return d
+}
+
+fn Lower.phi_operands(mut self, int s, int phi, int b) -> int {
+    preds := self.fs[0].blocks[b].preds
+    int[] vals := []
+    for p in preds {
+        vals.add(self.read(s, p))
+    }
+    at := -1
+    for k in 0..self.fs[0].blocks[b].phis.len {
+        if self.fs[0].blocks[b].phis[k].d == phi {
+            at = k
+            break
+        }
+    }
+    if at >= 0 {
+        // (outside the loop, so the lists are handed over, not copied)
+        self.fs[0].blocks[b].phis[at].from = preds
+        self.fs[0].blocks[b].phis[at].vals = vals
+    }
+    return self.remove_trivial(phi, b)
+}
+
+fn Lower.remove_trivial(mut self, int phi, int b) -> int {
+    pos := -1
+    for k in 0..self.fs[0].blocks[b].phis.len {
+        if self.fs[0].blocks[b].phis[k].d == phi {
+            pos = k
+            break
+        }
+    }
+    if pos < 0 {
+        return self.find(phi)
+    }
+    args := self.fs[0].blocks[b].phis[pos].vals
+    same := -1
+    for x in args {
+        a := self.find(x)
+        if a == same or a == phi {
+            continue
+        }
+        if same >= 0 {
+            return phi
+        }
+        same = a
+    }
+    if same < 0 {
+        same = self.undef()
+    }
+    self.fs[0].blocks[b].phis.remove(pos)
+    self.alias[phi] = same
+    return same
+}
+
+fn Lower.undef(mut self) -> int {
+    if self.undef_v >= 0 {
+        return self.undef_v
+    }
+    d := self.v()
+    self.fs[0].blocks[0].insts.insert(0, i_const(d, 0))
+    self.undef_v = d
+    return d
+}
+
+fn Lower.svar(mut self, int key, int k) -> int {
+    kk := key2(key, k)
+    if kk in self.svars {
+        return self.svars[kk]
+    }
+    s := self.nsvar
+    self.nsvar += 1
+    self.svars[kk] = s
+    return s
+}
+
+fn Lower.temp_svar(mut self) -> int {
+    s := self.nsvar
+    self.nsvar += 1
+    return s
+}
+
+// ---------- small builders ----------
+
+fn Lower.konst(mut self, int.long v) -> int {
+    d := self.v()
+    self.fs[0].blocks[self.cur].insts.add(i_const(d, v))
+    self.consts[d] = v
+    return d
+}
+
+fn Lower.bin(mut self, int op, int a, Opd b) -> int {
+    d := self.v()
+    self.fs[0].blocks[self.cur].insts.add(i_bin(d, op, a, b))
+    return d
+}
+
+fn Lower.un(mut self, int op, int a) -> int {
+    d := self.v()
+    self.fs[0].blocks[self.cur].insts.add(i_un(d, op, a))
+    return d
+}
+
+fn Lower.load(mut self, Addr a) -> int {
+    d := self.v()
+    self.fs[0].blocks[self.cur].insts.add(i_load(d, a))
+    return d
+}
+
+fn Lower.store(mut self, Addr a, Opd v) {
+    self.fs[0].blocks[self.cur].insts.add(i_store(a, v))
+}
+
+fn Lower.lea(mut self, Addr a) -> int {
+    d := self.v()
+    self.fs[0].blocks[self.cur].insts.add(i_lea(d, a))
+    return d
+}
+
+fn Lower.call(mut self, int ck, int.long cf, int[] args, int nrets) -> int[] {
+    int[] rets := []
+    for k in 0..nrets {
+        rets.add(self.v())
+    }
+    self.fs[0].blocks[self.cur].insts.add(i_call(rets, ck, cf, args))
+    return rets
+}
+
+fn Lower.rt(mut self, int.long r, int[] args, int nrets) -> int[] {
+    return self.call(CK_RT, r, args, nrets)
+}
+
+// what a file routine's code means (files.rs file_error)
+fn file_error(FileOp op, int k) -> string {
+    verb := file_verb(op)
+    if k == 0 {
+        return "can't {verb} the file"
+    }
+    why := "it's a folder"
+    if k == 1 {
+        if op == FileOp.Write or op == FileOp.Append {
+            why = "the folder it goes in doesn't exist"
+        } else {
+            why = "there's no such file"
+        }
+    } else if k == 2 {
+        why = "no permission"
+    }
+    return "can't {verb} the file: {why}"
+}
+
+// Stops the program if `code` is a file error kind (negative).
+fn Lower.file_errors(mut self, int code, FileOp op, int.long sp) {
+    for k in 1..4 {
+        m := self.stub(sp, file_error(op, k))
+        self.trap(CC_E, code, opd_i(-k), m)
+    }
+    m := self.stub(sp, file_error(op, 0))
+    self.trap(CC_L, code, opd_i(0), m)
+}
+
+fn Lower.free(mut self, int p) {
+    self.rt(rt(RT_FREE), [p], 0)
+}
+
+fn Lower.lit(mut self, string s) -> int[] {
+    // the text sits after 8 zero bytes ("not on the heap")
+    self.wants.lits.add(s)
+    p := self.lea(addr_rip(TG_DATA, TG_LOCAL | int.long(self.wants.lits.len - 1), 8))
+    n := self.konst(to_bytes(s).len)
+    return [p, n]
+}
+
+fn Lower.stub(mut self, int.long sp, string msg) -> int {
+    // (the file is read where it is: `f := self.srcs[..]` would copy its text)
+    fi := span_file(sp)
+    line, col := self.srcs[fi].line_col(span_lo(sp))
+    text := "error: {msg}\n  --> {self.srcs[fi].display}:{line}:{col}\n"
+    if text in self.stub_map {
+        return self.stub_map[text]
+    }
+    i := self.fs[0].stubs.len
+    self.fs[0].stubs.add(Stub(text = text))
+    self.stub_map[text] = i
+    return i
+}
+
+// For `trap(cc, index, len, ..)`: the error names both numbers.
+fn Lower.index_stub(mut self, int.long sp) -> int {
+    fi := span_file(sp)
+    line, col := self.srcs[fi].line_col(span_lo(sp))
+    place := "  --> {self.srcs[fi].display}:{line}:{col}\n"
+    key := "#index{place}"
+    if key in self.stub_map {
+        return self.stub_map[key]
+    }
+    i := self.fs[0].stubs.len
+    self.fs[0].stubs.add(Stub(index = true, text = place))
+    self.stub_map[key] = i
+    return i
+}
+
+fn Lower.trap(mut self, int cc, int a, Opd b, int msg) {
+    self.fs[0].blocks[self.cur].insts.add(i_trap(cc, a, b, msg))
+}
+
+fn Lower.wrap(mut self, int v, int ty) -> int {
+    if ty == T_I16 {
+        return self.un(U_SX16, v)
+    }
+    if ty == T_I32 {
+        return self.un(U_SX32, v)
+    }
+    if ty == T_U8 {
+        return self.un(U_ZX8, v)
+    }
+    if ty == T_U16 {
+        return self.un(U_ZX16, v)
+    }
+    if ty == T_U32 or ty == T_CHAR {
+        return self.un(U_ZX32, v)
+    }
+    return v
+}
+
+fn Lower.need(mut self, int[] vals, int n) -> int[] {
+    out := vals
+    while out.len < n {
+        out.add(self.undef())
+    }
+    return out
+}
+
+// ---------- variables ----------
+
+fn Lower.var_kind(self, int key) -> LocalKind {
+    if key_is_global(key) {
+        return self.prog.globals[key_index(key)].kind
+    }
+    return self.locals[key].kind
+}
+
+fn Lower.var_dynamic(self, int key) -> bool {
+    if key_is_global(key) {
+        return self.prog.globals[key_index(key)].dynamic
+    }
+    return self.locals[key].dynamic
+}
+
+fn Lower.var_ty(self, int key, int ver) -> int {
+    if key_is_global(key) {
+        vers := self.prog.globals[key_index(key)].vers
+        return vers[min(ver, vers.len - 1)]
+    }
+    n := self.locals[key].vers.len
+    return self.locals[key].vers[min(ver, n - 1)]
+}
+
+fn Lower.owned(self, int key, int ver) -> bool {
+    switch self.var_kind(key) {
+        case MutParam(i): return false
+        case Borrowed: return false
+        case Param(i): return ver > 0 or self.var_dynamic(key) or self.prog.funcs[self.fid].owns_params
+        default: return true
+    }
+}
+
+fn Lower.is_reg(self, int key) -> bool {
+    return !(key in self.in_mem)
+}
+
+fn Lower.mem_st(self, int.long r) -> MemSt {
+    key := ref_key(r)
+    if key_is_global(key) {
+        return self.gstore[key_index(key)]
+    }
+    ver := ref_ver(r)
+    if self.locals[key].dynamic {
+        ver = 0
+    }
+    return self.mem[key2(key, ver)]
+}
+
+fn Lower.mem_addr(mut self, int.long r) -> Addr {
+    st := self.mem_st(r)
+    if !st.dynamic {
+        return st.a
+    }
+    v := self.load(st.p)
+    return addr_val(v, 0)
+}
+
+fn Lower.read_var(mut self, int.long r) -> int[] {
+    key := ref_key(r)
+    ty := self.var_ty(key, ref_ver(r))
+    n := words(ty)
+    int[] out := []
+    if self.is_reg(key) {
+        b := self.cur
+        for k in 0..n {
+            s := self.svar(key, k)
+            out.add(self.read(s, b))
+        }
+    } else {
+        a := self.mem_addr(r)
+        for k in 0..n {
+            out.add(self.load(a.plus(8 * k)))
+        }
+    }
+    return out
+}
+
+fn Lower.write_reg(mut self, int key, int[] vals) {
+    b := self.cur
+    for k, v in vals {
+        s := self.svar(key, k)
+        self.write(s, b, v)
+    }
+}
+
+fn Lower.store_words(mut self, Addr a, int[] vals) {
+    for k, v in vals {
+        self.store(a.plus(8 * k), opd_v(v))
+    }
+}
+
+fn Lower.place_addr(mut self, int.long p) -> Addr {
+    if !place_is_deref(p) {
+        return self.mem_addr(p)
+    }
+    ptr := self.read_var(place_var(p))[0]
+    return addr_val(ptr, 0)
+}
+
+fn Lower.place_ty(self, int.long p) -> int {
+    r := place_var(p)
+    return self.var_ty(ref_key(r), ref_ver(r))
+}
+
+fn Lower.slot_ty(self, Slot s) -> int {
+    t := self.place_ty(s.root)
+    for step in s.path {
+        switch step {
+            case FieldStep(i): t = self.prog.types.structs[ty_num(t)].fields[i].ty
+            case ItemStep(e): t = self.prog.types.elem(t)
+        }
+    }
+    return t
+}
+
+// Works out where a slot's value is: the indexes on the way first (in
+// order), then the pointers from the variable inward.
+fn Lower.slot_at(mut self, Slot s) -> At {
+    if s.path.len == 0 {
+        return At(place = s.root)
+    }
+    int[] idx := []
+    for step in s.path {
+        switch step {
+            case ItemStep(e):
+                vals := self.val(e)
+                idx.add(self.need(vals, 1)[0])
+            default:
+        }
+    }
+    ty := self.place_ty(s.root)
+    p := self.read_place(s.root)[0]
+    rootk := ref_key(place_var(s.root))
+    // the first step's index in a loop that keeps it inside the list
+    first_inside := false
+    cached := -1
+    switch s.path[0] {
+        case ItemStep(e):
+            for fp in self.fits {
+                if fp.list == rootk and is_counter(e, fp.counter) {
+                    first_inside = true
+                }
+            }
+            // ... whose item pointer may be loaded already
+            if s.path.len > 1 {
+                for c in self.item_cache {
+                    if c.list == rootk and is_counter(e, c.counter) {
+                        cached = c.item
+                        break
+                    }
+                }
+            }
+        default:
+    }
+    have_at := false
+    at := Addr()
+    have := false
+    ii := 0
+    for k, step in s.path {
+        if have_at and !have {
+            p = self.load(at)
+        }
+        have = false
+        if k == 0 and cached >= 0 {
+            switch step {
+                case ItemStep(e):
+                    ty = self.prog.types.elem(ty)
+                    ii += 1
+                    p = cached
+                    have = true
+                    have_at = true
+                    at = addr_val(cached, 0)
+                    continue
+                default:
+            }
+        }
+        switch step {
+            case FieldStep(i):
+                f := self.prog.types.structs[ty_num(ty)].fields[i]
+                ty = f.ty
+                at = addr_val(p, f.off)
+            case ItemStep(e):
+                ty = self.prog.types.elem(ty)
+                i := idx[ii]
+                ii += 1
+                if k == 0 and first_inside {
+                    at = self.item_at(p, i, ty)
+                } else {
+                    at = self.item_addr(p, i, ty, s.span)
+                }
+        }
+        have_at = true
+    }
+    return At(mem = true, addr = at)
+}
+
+// A list pointer (or other one-word value) where `slot_at` found it.
+fn Lower.at_read(mut self, At at) -> int {
+    if !at.mem {
+        return self.read_place(at.place)[0]
+    }
+    return self.load(at.addr)
+}
+
+fn Lower.at_write(mut self, At at, int v) {
+    if !at.mem {
+        self.write_place(at.place, [v])
+    } else {
+        self.store(at.addr, opd_v(v))
+    }
+}
+
+fn Lower.read_place(mut self, int.long p) -> int[] {
+    ty := self.place_ty(p)
+    if !place_is_deref(p) and self.is_reg(ref_key(p)) {
+        return self.read_var(p)
+    }
+    a := self.place_addr(p)
+    int[] out := []
+    for k in 0..words(ty) {
+        out.add(self.load(a.plus(8 * k)))
+    }
+    return out
+}
+
+fn Lower.write_place(mut self, int.long p, int[] vals) {
+    if !place_is_deref(p) and self.is_reg(ref_key(p)) {
+        self.write_reg(ref_key(p), vals)
+    } else {
+        a := self.place_addr(p)
+        self.store_words(a, vals)
+    }
+}
+
+// ---------- types ----------
+
+fn words(int t) -> int {
+    if t == T_STR {
+        return 2
+    }
+    if t == T_VOID or t == T_NEVER {
+        return 0
+    }
+    return 1
+}
+
+// Does a value of this type own heap memory that has to be freed?
+fn owns_heap(int t) -> bool {
+    return t == T_STR or ty_is_list(t) or ty_is_struct(t)
+}
+
+fn cc_for(BinOp op, bool signed) -> int {
+    if op == BinOp.Eq {
+        return CC_E
+    }
+    if op == BinOp.Ne {
+        return CC_NE
+    }
+    if signed {
+        if op == BinOp.Lt {
+            return CC_L
+        }
+        if op == BinOp.Le {
+            return CC_LE
+        }
+        if op == BinOp.Gt {
+            return CC_G
+        }
+        return CC_GE
+    }
+    if op == BinOp.Lt {
+        return CC_B
+    }
+    if op == BinOp.Le {
+        return CC_BE
+    }
+    if op == BinOp.Gt {
+        return CC_A
+    }
+    return CC_AE
+}
+
+
+// ---------- the function ----------
+
+fn Lower.run(mut self, TStmt[] body) {
+    entry := self.block()
+    self.sealed[entry] = true
+    self.cur = entry
+    // which locals need memory
+    int[] addr_taken := []
+    addr_vars_stmts(body, addr_taken)
+    for gi, sh in self.shared {
+        if sh {
+            self.in_mem[key_global(gi)] = true
+        }
+    }
+    for i, v in self.locals {
+        key := key_local(i)
+        if !(key in addr_taken) {
+            continue
+        }
+        self.in_mem[key] = true
+        maxw := 1
+        for t in v.vers {
+            maxw = max(maxw, words(t))
+        }
+        if v.dynamic {
+            p := self.fs[0].slot(1)
+            a := self.fs[0].slot(maxw)
+            b := self.fs[0].slot(maxw)
+            self.mem[key2(key, 0)] = MemSt(dynamic = true, p = addr_slot(p), a = addr_slot(a), b = addr_slot(b))
+        } else {
+            for ver, t in v.vers {
+                s := self.fs[0].slot(max(words(t), 1))
+                self.mem[key2(key, ver)] = MemSt(a = addr_slot(s))
+            }
+        }
+    }
+    // parameters arrive as words
+    int[][] pw := []
+    idx := 0
+    for p in self.prog.funcs[self.fid].params {
+        n := words(p.ty)
+        if p.is_mut {
+            n = 1
+        }
+        int[] ws := []
+        small := !p.is_mut and ty_is_int(p.ty) and wide_cmp(ty_min(p.ty), wide_i(-2147483648)) >= 0 and wide_cmp(ty_max(p.ty), wide_i(2147483647)) <= 0
+        for k in 0..n {
+            d := self.v()
+            self.fs[0].blocks[self.cur].insts.add(Inst(op = I_PARAM, d = d, msg = idx))
+            self.fs[0].param_small.add(small)
+            idx += 1
+            ws.add(d)
+        }
+        pw.add(ws)
+    }
+    self.fs[0].param_words = idx
+    self.scopes.add([])
+    for i, v in self.locals {
+        pi := -1
+        is_param := false
+        switch v.kind {
+            case Param(n):
+                pi = n
+                is_param = true
+            case MutParam(n): pi = n
+            default:
+        }
+        if pi < 0 {
+            continue
+        }
+        key := key_local(i)
+        self.cur_ver[key] = 0
+        self.scopes[0].add(Cleanup(key = key))
+        vals := pw[pi]
+        if v.dynamic and owns_heap(v.vers[0]) and is_param and !self.prog.funcs[self.fid].owns_params {
+            // replaced from inner blocks: own a copy, so replacing never
+            // frees the caller's string, list or struct
+            vals = self.own_copy(v.vers[0], vals)
+        }
+        if self.is_reg(key) {
+            self.write_reg(key, vals)
+        } else {
+            st := self.mem[key2(key, 0)]
+            if !st.dynamic {
+                self.store_words(st.a, vals)
+            } else {
+                self.store_words(st.a, vals)
+                pa := self.lea(st.a)
+                self.store(st.p, opd_v(pa))
+            }
+        }
+    }
+    for s in body {
+        self.stmt(s)
+    }
+    self.emit_drops(0)
+    self.terminate(t_ret([]))
+    // resolve values replaced while building SSA
+    n := self.fs[0].nv
+    int[] map := []
+    for v in 0..n {
+        map.add(self.find(v))
+    }
+    for b in 0..self.fs[0].blocks.len {
+        for k in 0..self.fs[0].blocks[b].phis.len {
+            for j in 0..self.fs[0].blocks[b].phis[k].vals.len {
+                self.fs[0].blocks[b].phis[k].vals[j] = map[self.fs[0].blocks[b].phis[k].vals[j]]
+            }
+        }
+        for k in 0..self.fs[0].blocks[b].insts.len {
+            self.fs[0].blocks[b].insts[k].remap(map)
+        }
+        self.fs[0].blocks[b].term.remap(map)
+    }
+}
+
+// ---------- scopes ----------
+
+fn Lower.emit_drop(mut self, Cleanup c) {
+    if c.temp {
+        self.free(c.v)
+        return
+    }
+    key := c.key
+    if !(key in self.cur_ver) {
+        return
+    }
+    ver := self.cur_ver[key]
+    ty := self.var_ty(key, ver)
+    if !self.owned(key, ver) or !(owns_heap(ty) or ty_is_task(ty)) {
+        return
+    }
+    p := self.read_var(var_ref(key, ver))[0]
+    self.drop_word(ty, p)
+}
+
+// the routine that lets go of a handle (threads.rs drop_rt)
+fn drop_rt(int ty) -> int.long {
+    if ty_is_threads(ty) {
+        return rt(RT_THREADLISTDROP)
+    }
+    if ty_is_thread(ty) {
+        return rt(RT_THREADDROP)
+    }
+    return rt(RT_TASKDETACH)
+}
+
+// Frees an owned string, list or struct, or lets go of a task (it keeps
+// running) or a thread (that waits for it).
+fn Lower.drop_word(mut self, int ty, int p) {
+    if ty_is_task(ty) {
+        self.rt(drop_rt(ty), [p], 0)
+    } else if ty_is_struct(ty) {
+        self.rt(rt_of(RT_STRUCTFREE, ty_num(ty), 0), [p], 0)
+    } else if self.prog.types.struct_items(ty) >= 0 {
+        self.rt(rt_of(RT_STRUCTLISTFREE, self.prog.types.struct_items(ty), 0), [p], 0)
+    } else if self.prog.types.list_items(ty) >= 0 and ty_is_list(ty) {
+        self.rt(rt_of(RT_NESTEDFREE, ty_num(ty), 0), [p], 0)
+    } else if ty_is_list(ty) {
+        s := self.konst(int.long(self.prog.types.elem(ty) == T_STR))
+        z := self.konst(0)
+        self.rt(rt(RT_LISTFREE), [p, s, z], 0)
+    } else {
+        self.free(p)
+    }
+}
+
+// (CORFLI_COPIES) where a copy is made, and of what, on stderr.
+fn Lower.tell_copy(self, int.long sp, int t, string why) {
+    fi := span_file(sp)
+    if fi < self.srcs.len {
+        line, col := self.srcs[fi].line_col(span_lo(sp))
+        eprintln("copy {self.prog.types.name(t)} ({why}) at {self.srcs[fi].display}:{line}:{col} in {self.prog.funcs[self.fid].name}")
+    }
+}
+
+// A copy of its own of a value of type t that owns heap.
+fn Lower.own_copy(mut self, int t, int[] vals) -> int[] {
+    if t == T_STR {
+        return self.rt(rt(RT_STRCOPY), vals, 2)
+    }
+    if ty_is_struct(t) {
+        return self.rt(rt_of(RT_STRUCTCOPY, ty_num(t), 0), vals, 1)
+    }
+    if self.prog.types.struct_items(t) >= 0 {
+        return self.rt(rt_of(RT_STRUCTLISTCOPY, self.prog.types.struct_items(t), 0), vals, 1)
+    }
+    if self.prog.types.list_items(t) >= 0 and ty_is_list(t) {
+        return self.rt(rt_of(RT_NESTEDCOPY, ty_num(t), 0), vals, 1)
+    }
+    size := self.konst(self.prog.types.elem_size(t))
+    s := self.konst(int.long(self.prog.types.elem(t) == T_STR))
+    return self.rt(rt(RT_LISTCOPY), [vals[0], size, s], 1)
+}
+
+fn Lower.empty_list(mut self) -> int {
+    t := self.want_bss("empty_list", 24)
+    return self.lea(addr_rip(TG_BSS, t, 8))
+}
+
+// 64 random bits, worked out here (as Rt::RandNext does): the state is a
+// plain value in memory, so a loop can keep it in a register
+fn Lower.rand_bits(mut self) -> int {
+    self.wants.rts.add(rt(RT_RANDNEXT))
+    t := self.want_bss("rand_state", 16)
+    at := addr_rip(TG_BSS, t, 0)
+    s0 := self.load(at)
+    k := self.konst(-7046029254386353131)
+    s := self.bin(OP_ADD, s0, opd_v(k))
+    self.store(at, opd_v(s))
+    z := s
+    int[] shifts := [30, 27]
+    int.long[] mults := [-4658895280553007687, -7723592293110705685]
+    for q in 0..2 {
+        t2 := self.bin(OP_SHR, z, opd_i(shifts[q]))
+        x := self.bin(OP_XOR, z, opd_v(t2))
+        mk := self.konst(mults[q])
+        z = self.bin(OP_MUL, x, opd_v(mk))
+    }
+    t3 := self.bin(OP_SHR, z, opd_i(31))
+    return self.bin(OP_XOR, z, opd_v(t3))
+}
+
+fn Lower.want_bss(mut self, string name, int size) -> int.long {
+    self.wants.bss_names.add(name)
+    self.wants.bss_sizes.add(size)
+    return TG_LOCAL | int.long(self.wants.bss_names.len - 1)
+}
+
+// The address of item `i` of list `l`, after checking `i` is inside it.
+fn Lower.item_addr(mut self, int l, int i, int item, int.long sp) -> Addr {
+    len := self.load(addr_val(l, L_LEN))
+    m := self.index_stub(sp)
+    self.trap(CC_AE, i, opd_v(len), m)
+    return self.item_at(l, i, item)
+}
+
+// The place of list variable `key` as it is now.
+fn Lower.list_place(self, int key) -> int.long {
+    ver := 0
+    if key in self.cur_ver {
+        ver = self.cur_ver[key]
+    }
+    r := var_ref(key, ver)
+    switch self.var_kind(key) {
+        case MutParam(i): return place_deref(r)
+        default: return r
+    }
+}
+
+// The struct pointer of list[counter] loaded this round, if any (-1).
+fn Lower.cached_item(self, TExpr l, TExpr i) -> int {
+    switch l.kind {
+        case Load(p):
+            k := ref_key(place_var(p))
+            for c in self.item_cache {
+                if c.list == k and is_counter(i, c.counter) {
+                    return c.item
+                }
+            }
+            return -1
+        default: return -1
+    }
+}
+
+// list[index] in a loop that keeps index inside list (see fits_lists).
+fn Lower.fits_index(self, TExpr l, TExpr i) -> bool {
+    switch l.kind {
+        case Load(p):
+            k := ref_key(place_var(p))
+            for fp in self.fits {
+                if fp.list == k and is_counter(i, fp.counter) {
+                    return true
+                }
+            }
+            return false
+        default: return false
+    }
+}
+
+// The address of item `i` of list `l`, unchecked.
+fn Lower.item_at(mut self, int l, int i, int item) -> Addr {
+    size := item_size(item)
+    if size <= 8 {
+        return addr_idx(l, i, size, L_ITEMS)
+    }
+    tz := 0
+    while (1 << tz) < size {
+        tz += 1
+    }
+    off := self.bin(OP_SHL, i, opd_i(tz))
+    a := self.bin(OP_ADD, l, opd_v(off))
+    return addr_val(a, L_ITEMS)
+}
+
+// A list item of type `item` (lists are packed by item size).
+fn Lower.load_item(mut self, Addr a, int item) -> int[] {
+    w := item_size(item)
+    if w == 16 {
+        x := self.load(a)
+        y := self.load(a.plus(8))
+        return [x, y]
+    }
+    if w == 8 {
+        return [self.load(a)]
+    }
+    d := self.v()
+    self.fs[0].blocks[self.cur].insts.add(i_loadn(d, a, w, ty_is_signed(item)))
+    return [d]
+}
+
+fn Lower.store_item(mut self, Addr a, int[] vals, int item) {
+    w := item_size(item)
+    if w == 16 or w == 8 {
+        self.store_words(a, vals)
+    } else {
+        self.fs[0].blocks[self.cur].insts.add(i_storen(a, vals[0], w))
+    }
+}
+
+fn Lower.emit_drops(mut self, int from) {
+    si := self.scopes.len - 1
+    while si >= from {
+        items := self.scopes[si]
+        k := items.len - 1
+        while k >= 0 {
+            self.emit_drop(items[k])
+            k -= 1
+        }
+        si -= 1
+    }
+}
+
+fn Lower.body(mut self, TStmt[] ss) {
+    self.scopes.add([])
+    for s in ss {
+        self.stmt(s)
+    }
+    top := self.scopes.len - 1
+    self.emit_drops(top)
+    self.scopes.pop()
+}

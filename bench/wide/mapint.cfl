@@ -1,0 +1,12 @@
+string[int] m := {}
+for i in 0..300000 {
+    m[i * 7] = "v"
+}
+int.long total := 0
+for r in 0..5 {
+    for i in 0..300000 {
+        if m.has(i * 7) { total += m[i * 7].len }
+        if m.has(i * 7 + 1) { total += 100 }
+    }
+}
+print(total, m.len)

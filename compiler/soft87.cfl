@@ -1,0 +1,1886 @@
+// The x87 in software, for targets that don't have one (ARM64, ARM32; and
+// x86-64 with CORFLI_SOFT87=1, to test it against the real x87).
+//
+// The runtime does some double work in the x87's 80-bit format (printing
+// and reading numbers, %, sin cos tan atan log exp pow). Each x87
+// instruction becomes a call to a helper written here with ordinary Asm
+// instructions, so every backend translates it like any other code. The
+// x87 stack (8 values: a 64-bit mantissa with its integer bit, then sign and
+// exponent, 16 bytes each), its top and the status word are kept per thread
+// at the place `s87_base` gives (see there).
+//
+// Add, subtract, multiply, divide, conversions, rounding to an integer,
+// fprem and fscale give exactly what the x87 gives (64-bit precision,
+// round to nearest even, which is all the runtime uses). fsin fcos fptan
+// fpatan fyl2x f2xm1 are series in 80-bit arithmetic, within a few units
+// of the last of its 64 bits: after rounding to a double they agree with
+// the x87 practically always.
+include x86.cfl
+include soft87_tab.cfl
+
+const S87_TOP := 128
+const S87_SW := 136
+// 8 scratch values for the series
+const S87_TMP := 144
+const S87_BYTES := 288
+
+const S87_IMIN := -9223372036854775807 - 1
+// 0xC000000000000000: the x87's "indefinite" NaN mantissa
+const S87_QNAN := -4611686018427387904
+const S87_Q62 := 4611686018427387904
+
+// helpers: primitives (registers in, registers out) and instructions
+const S87_FIN := 0
+const S87_ADD := 1
+const S87_SUB := 2
+const S87_MUL := 3
+const S87_DIV := 4
+const S87_FROMD := 5
+const S87_TOD := 6
+const S87_FROMI := 7
+const S87_TOI := 8
+const S87_RND := 9
+const S87_QROUND := 10
+const S87_SINR := 11
+const S87_COSR := 12
+const S87_ATANS := 13
+const S87_REDUCE := 14
+const S87_LOG2 := 15
+const S87_I_LDM := 20
+const S87_I_ILDM := 21
+const S87_I_STM := 22
+const S87_I_ISTM := 23
+const S87_I_MULM := 24
+const S87_I_STSW := 25
+const S87_I_STCW := 26
+const S87_I_LDM80 := 27
+// + (a << 8 | b) for the register instructions
+const S87_I_OP := 1000
+
+// ---------- the calls the x87 Asm methods become ----------
+
+fn Asm.s87_helper(mut self, int key) -> int {
+    for k, x in self.s87_keys {
+        if x == key {
+            return self.s87_labels[k]
+        }
+    }
+    l := self.label()
+    self.s87_keys.add(key)
+    self.s87_labels.add(l)
+    return l
+}
+
+// instruction `key` with rdi = the address of m (rdi is kept)
+fn Asm.s87_call_m(mut self, int key, Mem m) {
+    x := m
+    if x.base == MB_REG and x.r == R_RSP {
+        x.disp += 8
+    }
+    self.push(R_RDI)
+    self.lea(R_RDI, x)
+    self.call(self.s87_helper(key))
+    self.pop(R_RDI)
+}
+
+fn Asm.s87_call(mut self, int key) {
+    self.call(self.s87_helper(key))
+}
+
+fn Asm.s87_fld_m64(mut self, Mem m) {
+    self.s87_call_m(S87_I_LDM, m)
+}
+
+fn Asm.s87_fstp_m64(mut self, Mem m) {
+    self.s87_call_m(S87_I_STM, m)
+}
+
+fn Asm.s87_fild_m64(mut self, Mem m) {
+    self.s87_call_m(S87_I_ILDM, m)
+}
+
+fn Asm.s87_fistp_m64(mut self, Mem m) {
+    self.s87_call_m(S87_I_ISTM, m)
+}
+
+fn Asm.s87_fmul_m64(mut self, Mem m) {
+    self.s87_call_m(S87_I_MULM, m)
+}
+
+fn Asm.s87_fnstcw(mut self, Mem m) {
+    self.s87_call_m(S87_I_STCW, m)
+}
+
+fn Asm.s87_x87(mut self, int a, int b) {
+    self.s87_call(S87_I_OP + (a << 8 | b))
+}
+
+// ---------- the state ----------
+
+// r = where this thread's x87 state is
+fn Asm.s87_base(mut self, int r) {
+    if self.arm64 {
+        // x27 (set at the start and for each new thread)
+        self.a_w(0xAA1B03E0 | ar(r))
+    } else if self.arm32 {
+        // in the thread's register block
+        self.r_addi(Q_IP, Q_FP, int.long(RF_X87))
+        self.r_str(Q_IP, Q_FP, rf_off(r))
+        self.r_movi(Q_IP, 0)
+        self.r_str(Q_IP, Q_FP, rf_off(r) + 4)
+    } else {
+        m := self.s87_mem
+        self.lea(r, m)
+    }
+}
+
+// rbp = the place of st(i)
+fn Asm.s87_slot(mut self, int i) {
+    self.load(R_RBP, mm(R_RSI, S87_TOP))
+    if i != 0 {
+        self.alui(ALU_ADD, R_RBP, i)
+    }
+    self.alui(ALU_AND, R_RBP, 7)
+    self.shl_i(R_RBP, 4)
+    self.alu(ALU_ADD, R_RBP, R_RSI)
+}
+
+// (mreg, sereg) = st(i)
+fn Asm.s87_get(mut self, int i, int mreg, int sereg) {
+    self.s87_slot(i)
+    self.load(mreg, mm(R_RBP, 0))
+    self.load_u16(sereg, mm(R_RBP, 8))
+}
+
+fn Asm.s87_set(mut self, int i, int mreg, int sereg) {
+    self.s87_slot(i)
+    self.store(mm(R_RBP, 0), mreg)
+    self.store16(mm(R_RBP, 8), sereg)
+}
+
+fn Asm.s87_push(mut self, int mreg, int sereg) {
+    self.load(R_RBP, mm(R_RSI, S87_TOP))
+    self.alui(ALU_SUB, R_RBP, 1)
+    self.alui(ALU_AND, R_RBP, 7)
+    self.store(mm(R_RSI, S87_TOP), R_RBP)
+    self.s87_set(0, mreg, sereg)
+}
+
+fn Asm.s87_pop(mut self) {
+    self.load(R_RBP, mm(R_RSI, S87_TOP))
+    self.alui(ALU_ADD, R_RBP, 1)
+    self.alui(ALU_AND, R_RBP, 7)
+    self.store(mm(R_RSI, S87_TOP), R_RBP)
+}
+
+// scratch value k <-> A (r8 r9) or B (r10 r11)
+fn Asm.s87_tsave(mut self, int k) {
+    self.store(mm(R_RSI, S87_TMP + 16 * k), R_R8)
+    self.store(mm(R_RSI, S87_TMP + 16 * k + 8), R_R9)
+}
+
+fn Asm.s87_tload(mut self, int k, int mreg, int sereg) {
+    self.load(mreg, mm(R_RSI, S87_TMP + 16 * k))
+    self.load(sereg, mm(R_RSI, S87_TMP + 16 * k + 8))
+}
+
+// the status word's condition bits (C0 0x100, C1 0x200, C2 0x400, C3 0x4000)
+fn Asm.s87_sw(mut self, int bits) {
+    self.store_imm(mm(R_RSI, S87_SW), bits)
+}
+
+// a constant (by name, see soft87_tab.cfl) into (mreg, sereg)
+fn Asm.s87_const(mut self, string name, int mreg, int sereg) {
+    names := s87_const_names()
+    vals := s87_consts()
+    for k, n in names {
+        if n == name {
+            self.s87_value(vals[2 * k], vals[2 * k + 1], mreg, sereg)
+            return
+        }
+    }
+    eprintln("soft87: no constant " + name)
+    exit(70)
+}
+
+fn Asm.s87_value(mut self, int.long m, int.long se, int mreg, int sereg) {
+    self.movi(mreg, m)
+    self.movi(sereg, se)
+}
+
+fn Asm.s87_flipB(mut self) {
+    self.alui(ALU_XOR, R_R11, 0x8000)
+}
+
+// A = the polynomial (coefficients from the highest) in scratch value x
+fn Asm.s87_poly(mut self, int.long[] tab, int x) {
+    self.s87_value(tab[0], tab[1], R_R8, R_R9)
+    k := 2
+    while k < tab.len {
+        self.s87_tload(x, R_R10, R_R11)
+        self.call(self.s87_helper(S87_MUL))
+        self.s87_value(tab[k], tab[k + 1], R_R10, R_R11)
+        self.call(self.s87_helper(S87_ADD))
+        k += 2
+    }
+}
+
+// ---------- emitting the helpers (after everything else) ----------
+
+fn Asm.s87_emit(mut self) {
+    more := true
+    while more {
+        more = false
+        for k in 0..self.s87_keys.len {
+            l := self.s87_labels[k]
+            if self.labels[l] < 0 {
+                more = true
+                self.bind(l)
+                self.s87_body(self.s87_keys[k])
+            }
+        }
+    }
+}
+
+// what an instruction helper keeps (rdi is kept by the caller; STSW
+// changes ax)
+fn s87_saved(bool keep_rax) -> int[] {
+    int[] rs := [R_RCX, R_RDX, R_RBX, R_RBP, R_RSI, R_R8, R_R9, R_R10, R_R11, R_R12, R_R13, R_R14, R_R15]
+    if keep_rax {
+        rs.add(R_RAX)
+    }
+    return rs
+}
+
+fn Asm.s87_enter(mut self, bool keep_rax) {
+    for r in s87_saved(keep_rax) {
+        self.push(r)
+    }
+    self.s87_base(R_RSI)
+}
+
+fn Asm.s87_leave(mut self, bool keep_rax) {
+    rs := s87_saved(keep_rax)
+    k := rs.len - 1
+    while k >= 0 {
+        self.pop(rs[k])
+        k -= 1
+    }
+    self.ret()
+}
+
+fn Asm.s87_body(mut self, int key) {
+    if key == S87_FIN {
+        self.s87_fin()
+    } else if key == S87_ADD {
+        self.s87_add()
+    } else if key == S87_SUB {
+        self.s87_flipB()
+        self.jmp(self.s87_helper(S87_ADD))
+    } else if key == S87_MUL {
+        self.s87_mul()
+    } else if key == S87_DIV {
+        self.s87_div()
+    } else if key == S87_FROMD {
+        self.s87_fromd()
+    } else if key == S87_TOD {
+        self.s87_tod()
+    } else if key == S87_FROMI {
+        self.s87_fromi()
+    } else if key == S87_TOI {
+        self.s87_toi()
+    } else if key == S87_QROUND {
+        self.s87_qround()
+    } else if key == S87_RND {
+        self.s87_rnd()
+    } else if key == S87_SINR {
+        self.s87_sinr()
+    } else if key == S87_COSR {
+        self.s87_cosr()
+    } else if key == S87_ATANS {
+        self.s87_atans()
+    } else if key == S87_REDUCE {
+        self.s87_reduce()
+    } else if key == S87_LOG2 {
+        self.s87_log2()
+    } else if key >= S87_I_OP {
+        self.s87_op(key - S87_I_OP)
+    } else {
+        self.s87_mem_insn(key)
+    }
+}
+
+// ---------- primitives: A = (r8 mantissa, r9 sign|exponent), B = (r10,
+// r11); the result in A. They may change rax rcx rdx rbx r10-r15 (never
+// rsi rdi rbp). ----------
+
+// r8 (top bit set) + r12 (the bits after it), exponent r13, sign r14
+// (0 or 0x8000): rounded to nearest even, packed into A
+fn Asm.s87_fin(mut self) {
+    no := self.label()
+    up := self.label()
+    inf := self.label()
+    zero := self.label()
+    self.movi(R_RAX, S87_IMIN)
+    self.alu(ALU_CMP, R_R12, R_RAX)
+    self.jcc(CC_B, no)
+    self.jcc(CC_A, up)
+    self.test_i(R_R8, 1)
+    self.jcc(CC_E, no)
+    self.bind(up)
+    self.alui(ALU_ADD, R_R8, 1)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_NE, no)
+    self.mov(R_R8, R_RAX)
+    self.alui(ALU_ADD, R_R13, 1)
+    self.bind(no)
+    self.alui(ALU_CMP, R_R13, 0x7FFF)
+    self.jcc(CC_GE, inf)
+    self.alui(ALU_CMP, R_R13, 0)
+    self.jcc(CC_LE, zero)
+    self.mov(R_R9, R_R14)
+    self.alu(ALU_OR, R_R9, R_R13)
+    self.ret()
+    self.bind(inf)
+    self.mov(R_R8, R_RAX)
+    self.mov(R_R9, R_R14)
+    self.alui(ALU_OR, R_R9, 0x7FFF)
+    self.ret()
+    self.bind(zero)
+    self.movi(R_R8, 0)
+    self.mov(R_R9, R_R14)
+    self.ret()
+}
+
+fn Asm.s87_ret_nan(mut self) {
+    self.movi(R_R8, S87_QNAN)
+    self.movi(R_R9, 0xFFFF)
+    self.ret()
+}
+
+// A or B is a NaN or infinite (rax, rcx = their exponents): a NaN comes
+// back quiet. Otherwise jumps to `both_inf` (both infinite) or `a_inf`
+// (just A) or `b_inf` (just B).
+fn Asm.s87_specials(mut self, int both_inf, int a_inf, int b_inf) {
+    a_nan := self.label()
+    b_nan := self.label()
+    a_ok := self.label()
+    self.movi(R_RDX, S87_IMIN)
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_NE, a_ok)
+    self.alu(ALU_CMP, R_R8, R_RDX)
+    self.jcc(CC_NE, a_nan)
+    // A infinite
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_NE, a_inf)
+    self.alu(ALU_CMP, R_R10, R_RDX)
+    self.jcc(CC_NE, b_nan)
+    self.jmp(both_inf)
+    self.bind(a_ok)
+    self.alu(ALU_CMP, R_R10, R_RDX)
+    self.jcc(CC_NE, b_nan)
+    self.jmp(b_inf)
+    self.bind(a_nan)
+    self.movi(R_RDX, S87_Q62)
+    self.alu(ALU_OR, R_R8, R_RDX)
+    self.ret()
+    self.bind(b_nan)
+    self.mov(R_R8, R_R10)
+    self.mov(R_R9, R_R11)
+    self.movi(R_RDX, S87_Q62)
+    self.alu(ALU_OR, R_R8, R_RDX)
+    self.ret()
+}
+
+// rax = A's exponent, rcx = B's
+fn Asm.s87_exps(mut self) {
+    self.mov(R_RAX, R_R9)
+    self.alui32(ALU_AND, R_RAX, 0x7FFF)
+    self.mov(R_RCX, R_R11)
+    self.alui32(ALU_AND, R_RCX, 0x7FFF)
+}
+
+fn Asm.s87_add(mut self) {
+    spec := self.label()
+    bzero := self.label()
+    azero := self.label()
+    noswap := self.label()
+    swap := self.label()
+    self.s87_exps()
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_E, spec)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, spec)
+    self.test(R_R10, R_R10)
+    self.jcc(CC_E, bzero)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, azero)
+    // |A| >= |B|
+    self.alu(ALU_CMP, R_RAX, R_RCX)
+    self.jcc(CC_A, noswap)
+    self.jcc(CC_B, swap)
+    self.alu(ALU_CMP, R_R8, R_R10)
+    self.jcc(CC_AE, noswap)
+    self.bind(swap)
+    for p in [[R_R8, R_R10], [R_R9, R_R11], [R_RAX, R_RCX]] {
+        self.mov(R_RDX, p[0])
+        self.mov(p[0], p[1])
+        self.mov(p[1], R_RDX)
+    }
+    self.bind(noswap)
+    self.mov(R_R13, R_RAX)
+    self.mov(R_R14, R_R9)
+    self.alui32(ALU_AND, R_R14, 0x8000)
+    // B's mantissa shifted right by d = ea - eb: (rbx, r12), and what falls
+    // off folded into r12's lowest bit
+    self.mov(R_RDX, R_RAX)
+    self.alu(ALU_SUB, R_RDX, R_RCX)
+    far := self.label()
+    mid := self.label()
+    d0 := self.label()
+    aligned := self.label()
+    self.alui(ALU_CMP, R_RDX, 128)
+    self.jcc(CC_AE, far)
+    self.alui(ALU_CMP, R_RDX, 64)
+    self.jcc(CC_AE, mid)
+    self.test(R_RDX, R_RDX)
+    self.jcc(CC_E, d0)
+    self.mov(R_RCX, R_RDX)
+    self.mov(R_RBX, R_R10)
+    self.shr_cl(R_RBX)
+    self.movi(R_RCX, 64)
+    self.alu(ALU_SUB, R_RCX, R_RDX)
+    self.mov(R_R12, R_R10)
+    self.shl_cl(R_R12)
+    self.jmp(aligned)
+    self.bind(d0)
+    self.mov(R_RBX, R_R10)
+    self.movi(R_R12, 0)
+    self.jmp(aligned)
+    self.bind(mid)
+    self.movi(R_RBX, 0)
+    self.mov(R_RCX, R_RDX)
+    self.alui(ALU_SUB, R_RCX, 64)
+    self.mov(R_R12, R_R10)
+    self.shr_cl(R_R12)
+    self.alui(ALU_CMP, R_RDX, 64)
+    self.jcc(CC_E, aligned)
+    self.movi(R_RCX, 128)
+    self.alu(ALU_SUB, R_RCX, R_RDX)
+    self.mov(R_R15, R_R10)
+    self.shl_cl(R_R15)
+    self.test(R_R15, R_R15)
+    self.jcc(CC_E, aligned)
+    self.alui(ALU_OR, R_R12, 1)
+    self.jmp(aligned)
+    self.bind(far)
+    self.movi(R_RBX, 0)
+    self.movi(R_R12, 1)
+    self.bind(aligned)
+    fin := self.s87_helper(S87_FIN)
+    diff := self.label()
+    self.mov(R_RCX, R_R9)
+    self.alu(ALU_XOR, R_RCX, R_R11)
+    self.test_i(R_RCX, 0x8000)
+    self.jcc(CC_NE, diff)
+    // same signs: (r8, 0) + (rbx, r12)
+    nocarry := self.label()
+    self.alu(ALU_ADD, R_R8, R_RBX)
+    self.jcc(CC_AE, nocarry)
+    self.mov(R_RAX, R_R12)
+    self.alui(ALU_AND, R_RAX, 1)
+    self.shr_i(R_R12, 1)
+    self.alu(ALU_OR, R_R12, R_RAX)
+    self.mov(R_RAX, R_R8)
+    self.shl_i(R_RAX, 63)
+    self.alu(ALU_OR, R_R12, R_RAX)
+    self.shr_i(R_R8, 1)
+    self.movi(R_RAX, S87_IMIN)
+    self.alu(ALU_OR, R_R8, R_RAX)
+    self.alui(ALU_ADD, R_R13, 1)
+    self.bind(nocarry)
+    self.jmp(fin)
+    // different signs: (r8, 0) - (rbx, r12)
+    self.bind(diff)
+    self.movi(R_RCX, 0)
+    self.test(R_R12, R_R12)
+    self.setcc(CC_NE, R_RCX)
+    self.neg(R_R12)
+    self.alu(ALU_SUB, R_R8, R_RBX)
+    self.alu(ALU_SUB, R_R8, R_RCX)
+    nz := self.label()
+    norm := self.label()
+    self.mov(R_RAX, R_R8)
+    self.alu(ALU_OR, R_RAX, R_R12)
+    self.jcc(CC_NE, nz)
+    self.movi(R_R8, 0)
+    self.movi(R_R9, 0)
+    self.ret()
+    self.bind(nz)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_NE, norm)
+    self.mov(R_R8, R_R12)
+    self.movi(R_R12, 0)
+    self.alui(ALU_SUB, R_R13, 64)
+    self.bind(norm)
+    self.bsr(R_RAX, R_R8)
+    self.movi(R_RCX, 63)
+    self.alu(ALU_SUB, R_RCX, R_RAX)
+    self.jcc(CC_E, fin)
+    self.shl_cl(R_R8)
+    self.mov(R_RDX, R_R12)
+    self.shl_cl(R_R12)
+    self.alu(ALU_SUB, R_R13, R_RCX)
+    self.movi(R_RAX, 64)
+    self.alu(ALU_SUB, R_RAX, R_RCX)
+    self.mov(R_RCX, R_RAX)
+    self.shr_cl(R_RDX)
+    self.alu(ALU_OR, R_R8, R_RDX)
+    self.jmp(fin)
+    // a zero
+    ret_a := self.label()
+    self.bind(bzero)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_NE, ret_a)
+    self.mov(R_RAX, R_R9)
+    self.alu(ALU_AND, R_RAX, R_R11)
+    self.alui(ALU_AND, R_RAX, 0x8000)
+    self.mov(R_R9, R_RAX)
+    self.bind(ret_a)
+    self.ret()
+    self.bind(azero)
+    self.mov(R_R8, R_R10)
+    self.mov(R_R9, R_R11)
+    self.ret()
+    // NaN / infinity
+    both := self.label()
+    a_inf := self.label()
+    b_inf := self.label()
+    self.bind(spec)
+    self.s87_specials(both, a_inf, b_inf)
+    self.bind(both)
+    self.mov(R_RBX, R_R9)
+    self.alu(ALU_XOR, R_RBX, R_R11)
+    self.test_i(R_RBX, 0x8000)
+    self.jcc(CC_E, a_inf)
+    self.s87_ret_nan()
+    self.bind(a_inf)
+    self.ret()
+    self.bind(b_inf)
+    self.mov(R_R8, R_R10)
+    self.mov(R_R9, R_R11)
+    self.ret()
+}
+
+fn Asm.s87_mul(mut self) {
+    spec := self.label()
+    zero := self.label()
+    top := self.label()
+    self.s87_exps()
+    self.mov(R_R14, R_R9)
+    self.alu(ALU_XOR, R_R14, R_R11)
+    self.alui32(ALU_AND, R_R14, 0x8000)
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_E, spec)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, spec)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, zero)
+    self.test(R_R10, R_R10)
+    self.jcc(CC_E, zero)
+    self.mov(R_R13, R_RAX)
+    self.alu(ALU_ADD, R_R13, R_RCX)
+    self.alui(ALU_SUB, R_R13, 16383)
+    self.mov(R_RAX, R_R8)
+    self.mul(R_R10)
+    fin := self.s87_helper(S87_FIN)
+    self.test(R_RDX, R_RDX)
+    self.jcc(CC_S, top)
+    self.mov(R_R8, R_RDX)
+    self.shl_i(R_R8, 1)
+    self.mov(R_RCX, R_RAX)
+    self.shr_i(R_RCX, 63)
+    self.alu(ALU_OR, R_R8, R_RCX)
+    self.mov(R_R12, R_RAX)
+    self.shl_i(R_R12, 1)
+    self.jmp(fin)
+    self.bind(top)
+    self.mov(R_R8, R_RDX)
+    self.mov(R_R12, R_RAX)
+    self.alui(ALU_ADD, R_R13, 1)
+    self.jmp(fin)
+    self.bind(zero)
+    self.movi(R_R8, 0)
+    self.mov(R_R9, R_R14)
+    self.ret()
+    // inf * 0 is NaN, inf * x inf
+    both := self.label()
+    a_inf := self.label()
+    b_inf := self.label()
+    inf := self.label()
+    self.bind(spec)
+    self.s87_specials(both, a_inf, b_inf)
+    self.bind(a_inf)
+    self.test(R_R10, R_R10)
+    self.jcc(CC_NE, inf)
+    self.s87_ret_nan()
+    self.bind(b_inf)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_NE, inf)
+    self.s87_ret_nan()
+    self.bind(both)
+    self.bind(inf)
+    self.movi(R_R8, S87_IMIN)
+    self.mov(R_R9, R_R14)
+    self.alui(ALU_OR, R_R9, 0x7FFF)
+    self.ret()
+}
+
+fn Asm.s87_div(mut self) {
+    spec := self.label()
+    bzero := self.label()
+    zero := self.label()
+    inf := self.label()
+    self.s87_exps()
+    self.mov(R_R14, R_R9)
+    self.alu(ALU_XOR, R_R14, R_R11)
+    self.alui32(ALU_AND, R_R14, 0x8000)
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_E, spec)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, spec)
+    self.test(R_R10, R_R10)
+    self.jcc(CC_E, bzero)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, zero)
+    self.mov(R_R13, R_RAX)
+    self.alu(ALU_SUB, R_R13, R_RCX)
+    self.alui(ALU_ADD, R_R13, 16383)
+    // the quotient a bit at a time: r8 = what's left, rbx = the quotient
+    small := self.label()
+    top := self.label()
+    sub := self.label()
+    next := self.label()
+    self.movi(R_RBX, 0)
+    self.movi(R_R15, 64)
+    self.alu(ALU_CMP, R_R8, R_R10)
+    self.jcc(CC_B, small)
+    self.alu(ALU_SUB, R_R8, R_R10)
+    self.movi(R_RBX, 1)
+    self.movi(R_R15, 63)
+    self.jmp(top)
+    self.bind(small)
+    self.alui(ALU_SUB, R_R13, 1)
+    self.bind(top)
+    self.mov(R_RAX, R_R8)
+    self.shr_i(R_RAX, 63)
+    self.shl_i(R_R8, 1)
+    self.shl_i(R_RBX, 1)
+    self.test(R_RAX, R_RAX)
+    self.jcc(CC_NE, sub)
+    self.alu(ALU_CMP, R_R8, R_R10)
+    self.jcc(CC_B, next)
+    self.bind(sub)
+    self.alu(ALU_SUB, R_R8, R_R10)
+    self.alui(ALU_OR, R_RBX, 1)
+    self.bind(next)
+    self.alui(ALU_SUB, R_R15, 1)
+    self.jcc(CC_NE, top)
+    // the rest against half the divisor, as the bits after the quotient
+    more := self.label()
+    half := self.label()
+    exact := self.label()
+    go := self.label()
+    self.mov(R_RAX, R_R10)
+    self.alu(ALU_SUB, R_RAX, R_R8)
+    self.alu(ALU_CMP, R_R8, R_RAX)
+    self.jcc(CC_A, more)
+    self.jcc(CC_E, half)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, exact)
+    self.movi(R_R12, S87_Q62)
+    self.jmp(go)
+    self.bind(more)
+    self.movi(R_R12, S87_QNAN)
+    self.jmp(go)
+    self.bind(half)
+    self.movi(R_R12, S87_IMIN)
+    self.jmp(go)
+    self.bind(exact)
+    self.movi(R_R12, 0)
+    self.bind(go)
+    self.mov(R_R8, R_RBX)
+    self.jmp(self.s87_helper(S87_FIN))
+    // x / 0: NaN for 0 / 0, else infinite
+    self.bind(bzero)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_NE, inf)
+    self.s87_ret_nan()
+    self.bind(zero)
+    self.movi(R_R8, 0)
+    self.mov(R_R9, R_R14)
+    self.ret()
+    both := self.label()
+    a_inf := self.label()
+    b_inf := self.label()
+    self.bind(spec)
+    self.s87_specials(both, a_inf, b_inf)
+    self.bind(both)
+    self.s87_ret_nan()
+    self.bind(a_inf)
+    self.bind(inf)
+    self.movi(R_R8, S87_IMIN)
+    self.mov(R_R9, R_R14)
+    self.alui(ALU_OR, R_R9, 0x7FFF)
+    self.ret()
+    // finite / inf = 0
+    self.bind(b_inf)
+    self.jmp(zero)
+}
+
+// A = the double in rax (exactly)
+fn Asm.s87_fromd(mut self) {
+    infnan := self.label()
+    zd := self.label()
+    den := self.label()
+    inf := self.label()
+    self.mov(R_RDX, R_RAX)
+    self.shr_i(R_RDX, 63)
+    self.shl_i(R_RDX, 15)
+    self.mov(R_RCX, R_RAX)
+    self.shr_i(R_RCX, 52)
+    self.alui32(ALU_AND, R_RCX, 0x7FF)
+    self.mov(R_R8, R_RAX)
+    self.shl_i(R_R8, 12)
+    self.alui(ALU_CMP, R_RCX, 0x7FF)
+    self.jcc(CC_E, infnan)
+    self.test(R_RCX, R_RCX)
+    self.jcc(CC_E, zd)
+    self.shr_i(R_R8, 1)
+    self.movi(R_R9, S87_IMIN)
+    self.alu(ALU_OR, R_R8, R_R9)
+    self.alui(ALU_ADD, R_RCX, 16383 - 1023)
+    self.mov(R_R9, R_RDX)
+    self.alu(ALU_OR, R_R9, R_RCX)
+    self.ret()
+    self.bind(infnan)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, inf)
+    self.shr_i(R_R8, 1)
+    self.movi(R_R9, S87_QNAN)
+    self.alu(ALU_OR, R_R8, R_R9)
+    self.mov(R_R9, R_RDX)
+    self.alui(ALU_OR, R_R9, 0x7FFF)
+    self.ret()
+    self.bind(inf)
+    self.movi(R_R8, S87_IMIN)
+    self.mov(R_R9, R_RDX)
+    self.alui(ALU_OR, R_R9, 0x7FFF)
+    self.ret()
+    self.bind(zd)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_NE, den)
+    self.mov(R_R9, R_RDX)
+    self.ret()
+    // a subnormal: frac * 2^-1074, frac = r8 >> 12
+    self.bind(den)
+    self.bsr(R_RCX, R_R8)
+    self.mov(R_R9, R_RCX)
+    self.alui(ALU_ADD, R_R9, 15297)
+    self.alu(ALU_OR, R_R9, R_RDX)
+    self.movi(R_RAX, 63)
+    self.alu(ALU_SUB, R_RAX, R_RCX)
+    self.mov(R_RCX, R_RAX)
+    self.shl_cl(R_R8)
+    self.ret()
+}
+
+// rax = A as a double, rounded to nearest even (changes rcx rdx r10)
+fn Asm.s87_tod(mut self) {
+    tinf := self.label()
+    tz := self.label()
+    tover := self.label()
+    tden := self.label()
+    tpack := self.label()
+    tup := self.label()
+    self.mov(R_RDX, R_R9)
+    self.alui32(ALU_AND, R_RDX, 0x8000)
+    self.shl_i(R_RDX, 48)
+    self.mov(R_RCX, R_R9)
+    self.alui32(ALU_AND, R_RCX, 0x7FFF)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, tinf)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, tz)
+    self.test(R_RCX, R_RCX)
+    self.jcc(CC_E, tz)
+    self.alui(ALU_SUB, R_RCX, 16383 - 1023)
+    self.alui(ALU_CMP, R_RCX, 0x7FF)
+    self.jcc(CC_GE, tover)
+    self.alui(ALU_CMP, R_RCX, 0)
+    self.jcc(CC_LE, tden)
+    self.mov(R_RAX, R_R8)
+    self.shr_i(R_RAX, 11)
+    self.movi(R_R10, 4503599627370495)
+    self.alu(ALU_AND, R_RAX, R_R10)
+    self.mov(R_R10, R_R8)
+    self.alui(ALU_AND, R_R10, 0x7FF)
+    self.alui(ALU_CMP, R_R10, 0x400)
+    self.jcc(CC_B, tpack)
+    self.jcc(CC_A, tup)
+    self.test_i(R_RAX, 1)
+    self.jcc(CC_E, tpack)
+    self.bind(tup)
+    self.alui(ALU_ADD, R_RAX, 1)
+    self.movi(R_R10, 4503599627370496)
+    self.alu(ALU_CMP, R_RAX, R_R10)
+    self.jcc(CC_NE, tpack)
+    self.movi(R_RAX, 0)
+    self.alui(ALU_ADD, R_RCX, 1)
+    self.alui(ALU_CMP, R_RCX, 0x7FF)
+    self.jcc(CC_E, tover)
+    self.bind(tpack)
+    self.shl_i(R_RCX, 52)
+    self.alu(ALU_OR, R_RAX, R_RCX)
+    self.alu(ALU_OR, R_RAX, R_RDX)
+    self.ret()
+    self.bind(tover)
+    self.movi(R_RAX, 9218868437227405312)
+    self.alu(ALU_OR, R_RAX, R_RDX)
+    self.ret()
+    self.bind(tz)
+    self.mov(R_RAX, R_RDX)
+    self.ret()
+    tnan := self.label()
+    self.bind(tinf)
+    self.movi(R_RAX, S87_IMIN)
+    self.alu(ALU_CMP, R_R8, R_RAX)
+    self.jcc(CC_NE, tnan)
+    self.movi(R_RAX, 9218868437227405312)
+    self.alu(ALU_OR, R_RAX, R_RDX)
+    self.ret()
+    self.bind(tnan)
+    self.mov(R_RAX, R_R8)
+    self.shr_i(R_RAX, 11)
+    self.movi(R_R10, 4503599627370495)
+    self.alu(ALU_AND, R_RAX, R_R10)
+    self.movi(R_R10, 9221120237041090560)
+    self.alu(ALU_OR, R_RAX, R_R10)
+    self.alu(ALU_OR, R_RAX, R_RDX)
+    self.ret()
+    // a subnormal double: shift s = 12 - e (e <= 0)
+    t64 := self.label()
+    tdpack := self.label()
+    tdup := self.label()
+    self.bind(tden)
+    self.movi(R_R10, 12)
+    self.alu(ALU_SUB, R_R10, R_RCX)
+    self.alui(ALU_CMP, R_R10, 64)
+    self.jcc(CC_A, tz)
+    self.jcc(CC_E, t64)
+    self.mov(R_RCX, R_R10)
+    self.mov(R_RAX, R_R8)
+    self.shr_cl(R_RAX)
+    self.movi(R_RCX, 64)
+    self.alu(ALU_SUB, R_RCX, R_R10)
+    self.mov(R_R10, R_R8)
+    self.shl_cl(R_R10)
+    self.movi(R_RCX, S87_IMIN)
+    self.alu(ALU_CMP, R_R10, R_RCX)
+    self.jcc(CC_B, tdpack)
+    self.jcc(CC_A, tdup)
+    self.test_i(R_RAX, 1)
+    self.jcc(CC_E, tdpack)
+    self.bind(tdup)
+    self.alui(ALU_ADD, R_RAX, 1)
+    self.bind(tdpack)
+    self.alu(ALU_OR, R_RAX, R_RDX)
+    self.ret()
+    self.bind(t64)
+    self.movi(R_RAX, 0)
+    self.movi(R_R10, S87_IMIN)
+    self.alu(ALU_CMP, R_R8, R_R10)
+    self.jcc(CC_BE, tdpack)
+    self.movi(R_RAX, 1)
+    self.jmp(tdpack)
+}
+
+// A = the whole number in rax (exactly); FROMI + 1 word on: rax a
+// magnitude (not 0), rdx its sign
+fn Asm.s87_fromi(mut self) {
+    nz := self.label()
+    pos := self.label()
+    self.test(R_RAX, R_RAX)
+    self.jcc(CC_NE, nz)
+    self.movi(R_R8, 0)
+    self.movi(R_R9, 0)
+    self.ret()
+    self.bind(nz)
+    self.movi(R_RDX, 0)
+    self.test(R_RAX, R_RAX)
+    self.jcc(CC_NS, pos)
+    self.movi(R_RDX, 0x8000)
+    self.neg(R_RAX)
+    self.bind(pos)
+    self.s87_from_mag()
+}
+
+// A = rax (an unsigned magnitude, not 0) with the sign in rdx
+fn Asm.s87_from_mag(mut self) {
+    self.bsr(R_RCX, R_RAX)
+    self.mov(R_R9, R_RCX)
+    self.alui(ALU_ADD, R_R9, 16383)
+    self.alu(ALU_OR, R_R9, R_RDX)
+    self.movi(R_RDX, 63)
+    self.alu(ALU_SUB, R_RDX, R_RCX)
+    self.mov(R_RCX, R_RDX)
+    self.mov(R_R8, R_RAX)
+    self.shl_cl(R_R8)
+    self.ret()
+}
+
+// rax = r8 * 2^(u - 63) rounded to a whole number, nearest even, for
+// u = rcx from -1 to 62 (it can come out as 2^63); changes rcx rdx r10
+fn Asm.s87_qround(mut self) {
+    half := self.label()
+    round := self.label()
+    done := self.label()
+    up := self.label()
+    self.movi(R_RDX, 63)
+    self.alu(ALU_SUB, R_RDX, R_RCX)
+    self.alui(ALU_CMP, R_RDX, 64)
+    self.jcc(CC_E, half)
+    self.mov(R_RCX, R_RDX)
+    self.mov(R_RAX, R_R8)
+    self.shr_cl(R_RAX)
+    self.movi(R_RCX, 64)
+    self.alu(ALU_SUB, R_RCX, R_RDX)
+    self.mov(R_R10, R_R8)
+    self.shl_cl(R_R10)
+    self.jmp(round)
+    self.bind(half)
+    self.movi(R_RAX, 0)
+    self.mov(R_R10, R_R8)
+    self.bind(round)
+    self.movi(R_RDX, S87_IMIN)
+    self.alu(ALU_CMP, R_R10, R_RDX)
+    self.jcc(CC_B, done)
+    self.jcc(CC_A, up)
+    self.test_i(R_RAX, 1)
+    self.jcc(CC_E, done)
+    self.bind(up)
+    self.alui(ALU_ADD, R_RAX, 1)
+    self.bind(done)
+    self.ret()
+}
+
+// rax = A as a whole number, nearest even; 2^63 and over, inf and NaN
+// give the x87's 0x8000000000000000 (changes rcx rdx r10)
+fn Asm.s87_toi(mut self) {
+    indef := self.label()
+    zero := self.label()
+    big := self.label()
+    self.mov(R_RCX, R_R9)
+    self.alui32(ALU_AND, R_RCX, 0x7FFF)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, indef)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, zero)
+    self.test(R_RCX, R_RCX)
+    self.jcc(CC_E, zero)
+    self.alui(ALU_SUB, R_RCX, 16383)
+    self.alui(ALU_CMP, R_RCX, -1)
+    self.jcc(CC_L, zero)
+    self.alui(ALU_CMP, R_RCX, 63)
+    self.jcc(CC_GE, big)
+    self.call(self.s87_helper(S87_QROUND))
+    ok := self.label()
+    pos := self.label()
+    self.movi(R_RDX, S87_IMIN)
+    self.test(R_RAX, R_RAX)
+    self.jcc(CC_NS, ok)
+    // 2^63: only -2^63 fits
+    self.test_i(R_R9, 0x8000)
+    self.jcc(CC_E, indef)
+    self.ret()
+    self.bind(ok)
+    self.test_i(R_R9, 0x8000)
+    self.jcc(CC_E, pos)
+    self.neg(R_RAX)
+    self.bind(pos)
+    self.ret()
+    self.bind(big)
+    self.alui(ALU_CMP, R_RCX, 63)
+    self.jcc(CC_NE, indef)
+    self.test_i(R_R9, 0x8000)
+    self.jcc(CC_E, indef)
+    self.movi(R_RDX, S87_IMIN)
+    self.alu(ALU_CMP, R_R8, R_RDX)
+    self.jcc(CC_NE, indef)
+    self.mov(R_RAX, R_RDX)
+    self.ret()
+    self.bind(zero)
+    self.movi(R_RAX, 0)
+    self.ret()
+    self.bind(indef)
+    self.movi(R_RAX, S87_IMIN)
+    self.ret()
+}
+
+// A rounded to a whole number (frndint, nearest even; the sign stays)
+fn Asm.s87_rnd(mut self) {
+    keep := self.label()
+    to_zero := self.label()
+    self.mov(R_RCX, R_R9)
+    self.alui32(ALU_AND, R_RCX, 0x7FFF)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, keep)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, keep)
+    self.alui(ALU_SUB, R_RCX, 16383)
+    self.alui(ALU_CMP, R_RCX, 63)
+    self.jcc(CC_GE, keep)
+    self.alui(ALU_CMP, R_RCX, -1)
+    self.jcc(CC_L, to_zero)
+    self.call(self.s87_helper(S87_QROUND))
+    self.test(R_RAX, R_RAX)
+    self.jcc(CC_E, to_zero)
+    self.mov(R_RDX, R_R9)
+    self.alui32(ALU_AND, R_RDX, 0x8000)
+    self.s87_from_mag()
+    self.bind(to_zero)
+    self.movi(R_R8, 0)
+    self.alui32(ALU_AND, R_R9, 0x8000)
+    self.bind(keep)
+    self.ret()
+}
+
+// ---------- the series (scratch values: sin/cos 0-1, reduce 2-5, atan
+// 6-7, log 0-3) ----------
+
+// A = sin A, |A| <= pi/4
+fn Asm.s87_sinr(mut self) {
+    self.s87_tsave(0)
+    self.mov(R_R10, R_R8)
+    self.mov(R_R11, R_R9)
+    self.call(self.s87_helper(S87_MUL))
+    self.s87_tsave(1)
+    self.s87_poly(s87_tab_sin(), 1)
+    self.s87_tload(0, R_R10, R_R11)
+    self.jmp(self.s87_helper(S87_MUL))
+}
+
+// A = cos A, |A| <= pi/4
+fn Asm.s87_cosr(mut self) {
+    self.mov(R_R10, R_R8)
+    self.mov(R_R11, R_R9)
+    self.call(self.s87_helper(S87_MUL))
+    self.s87_tsave(1)
+    self.s87_poly(s87_tab_cos(), 1)
+    self.ret()
+}
+
+// A = atan A for |A| <= tan(pi/8)
+fn Asm.s87_atans(mut self) {
+    self.s87_tsave(6)
+    self.mov(R_R10, R_R8)
+    self.mov(R_R11, R_R9)
+    self.call(self.s87_helper(S87_MUL))
+    self.s87_tsave(7)
+    self.s87_poly(s87_tab_atan(), 7)
+    self.s87_tload(6, R_R10, R_R11)
+    self.jmp(self.s87_helper(S87_MUL))
+}
+
+// A = A brought within pi/4 by a whole number k of pi/2 (three pieces of
+// it: exact while k < 2^32); k mod 4 goes to scratch value 7
+fn Asm.s87_reduce(mut self) {
+    self.s87_tsave(2)
+    self.s87_const("twoopi", R_R10, R_R11)
+    self.call(self.s87_helper(S87_MUL))
+    self.call(self.s87_helper(S87_RND))
+    self.s87_tsave(3)
+    self.call(self.s87_helper(S87_TOI))
+    self.alui(ALU_AND, R_RAX, 3)
+    self.store(mm(R_RSI, S87_TMP + 16 * 7), R_RAX)
+    for piece in ["p1", "p2", "p3"] {
+        self.s87_tload(3, R_R8, R_R9)
+        self.s87_const(piece, R_R10, R_R11)
+        self.call(self.s87_helper(S87_MUL))
+        self.mov(R_R10, R_R8)
+        self.mov(R_R11, R_R9)
+        self.s87_tload(2, R_R8, R_R9)
+        self.call(self.s87_helper(S87_SUB))
+        self.s87_tsave(2)
+    }
+    self.ret()
+}
+
+// A = log2 A, A finite and > 0
+fn Asm.s87_log2(mut self) {
+    small := self.label()
+    // e (the exponent), and m = the mantissa in [1/sqrt2, sqrt2)
+    self.mov(R_RAX, R_R9)
+    self.alui32(ALU_AND, R_RAX, 0x7FFF)
+    self.alui(ALU_SUB, R_RAX, 16383)
+    self.movi(R_R9, 16383)
+    self.movi(R_RCX, -5402926248376769404)
+    self.alu(ALU_CMP, R_R8, R_RCX)
+    self.jcc(CC_BE, small)
+    self.movi(R_R9, 16382)
+    self.alui(ALU_ADD, R_RAX, 1)
+    self.bind(small)
+    self.store(mm(R_RSI, S87_TMP + 16 * 3), R_RAX)
+    self.s87_tsave(0)
+    // s = (m - 1) / (m + 1)
+    self.s87_const("one", R_R10, R_R11)
+    self.call(self.s87_helper(S87_SUB))
+    self.s87_tsave(1)
+    self.s87_tload(0, R_R8, R_R9)
+    self.s87_const("one", R_R10, R_R11)
+    self.call(self.s87_helper(S87_ADD))
+    self.mov(R_R10, R_R8)
+    self.mov(R_R11, R_R9)
+    self.s87_tload(1, R_R8, R_R9)
+    self.call(self.s87_helper(S87_DIV))
+    // log2 m = 2 log2(e) atanh s = 2 log2(e) s (1 + s^2/3 + s^4/5 ...)
+    self.s87_tsave(1)
+    self.mov(R_R10, R_R8)
+    self.mov(R_R11, R_R9)
+    self.call(self.s87_helper(S87_MUL))
+    self.s87_tsave(2)
+    self.s87_poly(s87_tab_atanh(), 2)
+    self.s87_tload(1, R_R10, R_R11)
+    self.call(self.s87_helper(S87_MUL))
+    self.s87_const("twol2e", R_R10, R_R11)
+    self.call(self.s87_helper(S87_MUL))
+    self.s87_tsave(1)
+    // + e
+    self.load(R_RAX, mm(R_RSI, S87_TMP + 16 * 3))
+    self.call(self.s87_helper(S87_FROMI))
+    self.s87_tload(1, R_R10, R_R11)
+    self.jmp(self.s87_helper(S87_ADD))
+}
+
+// ---------- the instructions ----------
+
+// fld / fild / fstp / fistp / fmul m64, fnstsw ax, fnstcw
+fn Asm.s87_mem_insn(mut self, int key) {
+    if key == S87_I_STSW {
+        self.s87_enter(false)
+        self.alui(ALU_AND, R_RAX, -65536)
+        self.load_u16(R_RCX, mm(R_RSI, S87_SW))
+        self.alu(ALU_OR, R_RAX, R_RCX)
+        self.s87_leave(false)
+        return
+    }
+    self.s87_enter(true)
+    if key == S87_I_LDM {
+        self.load(R_RAX, mm(R_RDI, 0))
+        self.call(self.s87_helper(S87_FROMD))
+        self.s87_push(R_R8, R_R9)
+    } else if key == S87_I_LDM80 {
+        self.load(R_R8, mm(R_RDI, 0))
+        self.load_u16(R_R9, mm(R_RDI, 8))
+        self.s87_push(R_R8, R_R9)
+    } else if key == S87_I_ILDM {
+        self.load(R_RAX, mm(R_RDI, 0))
+        self.call(self.s87_helper(S87_FROMI))
+        self.s87_push(R_R8, R_R9)
+    } else if key == S87_I_STM {
+        self.s87_get(0, R_R8, R_R9)
+        self.call(self.s87_helper(S87_TOD))
+        self.store(mm(R_RDI, 0), R_RAX)
+        self.s87_pop()
+    } else if key == S87_I_ISTM {
+        self.s87_get(0, R_R8, R_R9)
+        self.call(self.s87_helper(S87_TOI))
+        self.store(mm(R_RDI, 0), R_RAX)
+        self.s87_pop()
+    } else if key == S87_I_MULM {
+        self.load(R_RAX, mm(R_RDI, 0))
+        self.call(self.s87_helper(S87_FROMD))
+        self.mov(R_R10, R_R8)
+        self.mov(R_R11, R_R9)
+        self.s87_get(0, R_R8, R_R9)
+        self.call(self.s87_helper(S87_MUL))
+        self.s87_set(0, R_R8, R_R9)
+    } else if key == S87_I_STCW {
+        // precision 64 bits, round to nearest, everything masked
+        self.movi(R_RAX, 0x37F)
+        self.store16(mm(R_RDI, 0), R_RAX)
+    }
+    self.s87_leave(true)
+}
+
+// the register instructions, by their two bytes
+fn Asm.s87_op(mut self, int code) {
+    a := code >> 8
+    b := code & 255
+    self.s87_enter(true)
+    i := b & 7
+    if a == 0xD9 and b >= 0xC0 and b < 0xC8 {
+        // fld st(i)
+        self.s87_get(i, R_R8, R_R9)
+        self.s87_push(R_R8, R_R9)
+    } else if a == 0xD9 and b >= 0xC8 and b < 0xD0 {
+        // fxch st(i)
+        self.s87_get(0, R_R8, R_R9)
+        self.s87_get(i, R_R10, R_R11)
+        self.s87_set(0, R_R10, R_R11)
+        self.s87_set(i, R_R8, R_R9)
+    } else if a == 0xDD and b >= 0xD8 and b < 0xE0 {
+        // fstp st(i)
+        self.s87_get(0, R_R8, R_R9)
+        self.s87_set(i, R_R8, R_R9)
+        self.s87_pop()
+    } else if (a == 0xD8 or a == 0xDC or a == 0xDE) and b >= 0xC0 {
+        self.s87_arith(a, b)
+    } else if a == 0xD9 {
+        self.s87_d9(b)
+    } else {
+        eprintln("soft87: no x87 instruction {a} {b}")
+        exit(70)
+    }
+    self.s87_leave(true)
+}
+
+// D8 (st0 op= st(i)), DC (st(i) op= st0), DE (the same and pop)
+fn Asm.s87_arith(mut self, int a, int b) {
+    i := b & 7
+    kind := (b >> 3) & 7
+    dst := 0
+    src := i
+    if a != 0xD8 {
+        dst = i
+        src = 0
+    }
+    // which operation: for DC/DE the sub and div forms are the other way
+    // round (DC E8+i is st(i) = st(i) - st0)
+    op := kind
+    if a != 0xD8 {
+        if kind == 4 {
+            op = 5
+        } else if kind == 5 {
+            op = 4
+        } else if kind == 6 {
+            op = 7
+        } else if kind == 7 {
+            op = 6
+        }
+    }
+    // 0 add, 1 mul, 4 sub (dst - src), 5 subr (src - dst), 6 div (dst /
+    // src), 7 divr (src / dst)
+    if op == 5 or op == 7 {
+        self.s87_get(src, R_R8, R_R9)
+        self.s87_get(dst, R_R10, R_R11)
+    } else {
+        self.s87_get(dst, R_R8, R_R9)
+        self.s87_get(src, R_R10, R_R11)
+    }
+    if op == 0 {
+        self.call(self.s87_helper(S87_ADD))
+    } else if op == 1 {
+        self.call(self.s87_helper(S87_MUL))
+    } else if op == 4 or op == 5 {
+        self.call(self.s87_helper(S87_SUB))
+    } else if op == 6 or op == 7 {
+        self.call(self.s87_helper(S87_DIV))
+    } else {
+        eprintln("soft87: no x87 compare {a} {b}")
+        exit(70)
+    }
+    self.s87_set(dst, R_R8, R_R9)
+    if a == 0xDE {
+        self.s87_pop()
+    }
+}
+
+fn Asm.s87_d9(mut self, int b) {
+    if b == 0xE0 or b == 0xE1 {
+        // fchs / fabs
+        self.s87_get(0, R_R8, R_R9)
+        if b == 0xE0 {
+            self.alui(ALU_XOR, R_R9, 0x8000)
+        } else {
+            self.alui(ALU_AND, R_R9, 0x7FFF)
+        }
+        self.s87_set(0, R_R8, R_R9)
+    } else if b == 0xE5 {
+        self.s87_fxam()
+    } else if b == 0xE8 {
+        self.s87_const("one", R_R8, R_R9)
+        self.s87_push(R_R8, R_R9)
+    } else if b == 0xEE {
+        self.movi(R_R8, 0)
+        self.movi(R_R9, 0)
+        self.s87_push(R_R8, R_R9)
+    } else if b == 0xEA or b == 0xEB or b == 0xEC or b == 0xED {
+        names := ["l2e", "pi", "lg2", "ln2"]
+        self.s87_const(names[b - 0xEA], R_R8, R_R9)
+        self.s87_push(R_R8, R_R9)
+    } else if b == 0xFC {
+        self.s87_get(0, R_R8, R_R9)
+        self.call(self.s87_helper(S87_RND))
+        self.s87_set(0, R_R8, R_R9)
+    } else if b == 0xFD {
+        self.s87_fscale()
+    } else if b == 0xF8 or b == 0xF5 {
+        self.s87_fprem(b == 0xF5)
+    } else if b == 0xFE or b == 0xFF or b == 0xF2 {
+        self.s87_trig(b)
+    } else if b == 0xF3 {
+        self.s87_fpatan()
+    } else if b == 0xF1 {
+        self.s87_fyl2x()
+    } else if b == 0xF0 {
+        self.s87_f2xm1()
+    } else {
+        eprintln("soft87: no x87 instruction 217 {b}")
+        exit(70)
+    }
+}
+
+// C3 C2 C0 = the class of st0, C1 its sign
+fn Asm.s87_fxam(mut self) {
+    notspec := self.label()
+    done := self.label()
+    zero := self.label()
+    self.s87_get(0, R_R8, R_R9)
+    self.mov(R_RCX, R_R9)
+    self.alui32(ALU_AND, R_RCX, 0x8000)
+    self.shr_i(R_RCX, 6)
+    self.mov(R_RAX, R_R9)
+    self.alui32(ALU_AND, R_RAX, 0x7FFF)
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_NE, notspec)
+    // NaN 0x100, infinity 0x500
+    nan := self.label()
+    self.movi(R_RDX, S87_IMIN)
+    self.alu(ALU_CMP, R_R8, R_RDX)
+    self.jcc(CC_NE, nan)
+    self.alui(ALU_OR, R_RCX, 0x500)
+    self.jmp(done)
+    self.bind(nan)
+    self.alui(ALU_OR, R_RCX, 0x100)
+    self.jmp(done)
+    self.bind(notspec)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, zero)
+    // normal 0x400
+    self.alui(ALU_OR, R_RCX, 0x400)
+    self.jmp(done)
+    self.bind(zero)
+    self.alui(ALU_OR, R_RCX, 0x4000)
+    self.bind(done)
+    self.store(mm(R_RSI, S87_SW), R_RCX)
+}
+
+// st0 *= 2^st1 (st1 whole)
+fn Asm.s87_fscale(mut self) {
+    keep := self.label()
+    inf := self.label()
+    zero := self.label()
+    self.s87_get(1, R_R8, R_R9)
+    self.mov(R_R15, R_R9)
+    self.call(self.s87_helper(S87_TOI))
+    self.mov(R_RBX, R_RAX)
+    // too big for a whole number (or infinite): by its sign
+    fits := self.label()
+    self.movi(R_RAX, S87_IMIN)
+    self.alu(ALU_CMP, R_RBX, R_RAX)
+    self.jcc(CC_NE, fits)
+    self.movi(R_RBX, 1000000)
+    self.test_i(R_R15, 0x8000)
+    self.jcc(CC_E, fits)
+    self.movi(R_RBX, -1000000)
+    self.bind(fits)
+    self.s87_get(0, R_R8, R_R9)
+    self.mov(R_RCX, R_R9)
+    self.alui32(ALU_AND, R_RCX, 0x7FFF)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, keep)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, keep)
+    // (a huge st1 comes as 0x8000000000000000: clamp both ways)
+    self.movi(R_RAX, 100000)
+    self.alu(ALU_CMP, R_RBX, R_RAX)
+    self.jcc(CC_G, inf)
+    self.movi(R_RAX, -100000)
+    self.alu(ALU_CMP, R_RBX, R_RAX)
+    self.jcc(CC_L, zero)
+    self.alu(ALU_ADD, R_RCX, R_RBX)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_GE, inf)
+    self.alui(ALU_CMP, R_RCX, 0)
+    self.jcc(CC_LE, zero)
+    self.alui32(ALU_AND, R_R9, 0x8000)
+    self.alu(ALU_OR, R_R9, R_RCX)
+    self.s87_set(0, R_R8, R_R9)
+    self.jmp(keep)
+    self.bind(inf)
+    self.movi(R_R8, S87_IMIN)
+    self.alui32(ALU_AND, R_R9, 0x8000)
+    self.alui(ALU_OR, R_R9, 0x7FFF)
+    self.s87_set(0, R_R8, R_R9)
+    self.jmp(keep)
+    self.bind(zero)
+    self.movi(R_R8, 0)
+    self.alui32(ALU_AND, R_R9, 0x8000)
+    self.s87_set(0, R_R8, R_R9)
+    self.bind(keep)
+}
+
+// st0 = st0 rem st1, all at once (C2 = 0): the quotient cut toward zero
+// (fprem) or nearest even (fprem1)
+fn Asm.s87_fprem(mut self, bool nearest) {
+    self.s87_sw(0)
+    out := self.label()
+    nan := self.label()
+    self.s87_get(0, R_R8, R_R9)
+    self.s87_get(1, R_R10, R_R11)
+    self.s87_exps()
+    a_ok := self.label()
+    b_ok := self.label()
+    // NaNs stay (quiet), inf rem x and x rem 0 are NaN, x rem inf is x
+    self.movi(R_RDX, S87_IMIN)
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_NE, a_ok)
+    self.alu(ALU_CMP, R_R8, R_RDX)
+    self.jcc(CC_E, nan)
+    self.movi(R_RDX, S87_Q62)
+    self.alu(ALU_OR, R_R8, R_RDX)
+    self.jmp(out)
+    self.bind(a_ok)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_NE, b_ok)
+    self.alu(ALU_CMP, R_R10, R_RDX)
+    self.jcc(CC_E, out)
+    self.mov(R_R8, R_R10)
+    self.mov(R_R9, R_R11)
+    self.movi(R_RDX, S87_Q62)
+    self.alu(ALU_OR, R_R8, R_RDX)
+    self.jmp(out)
+    self.bind(b_ok)
+    self.test(R_R10, R_R10)
+    self.jcc(CC_E, nan)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, out)
+    // ea < eb: A is the remainder already (fprem1: unless |A| > |B| / 2)
+    below := self.label()
+    self.alu(ALU_CMP, R_RAX, R_RCX)
+    self.jcc(CC_B, below)
+    // r8 = A's mantissa reduced, rbx = the quotient's low bits
+    loop_top := self.label()
+    loop_end := self.label()
+    sub0 := self.label()
+    self.mov(R_R15, R_RAX)
+    self.alu(ALU_SUB, R_R15, R_RCX)
+    self.mov(R_R13, R_RCX)
+    self.movi(R_RBX, 0)
+    self.alu(ALU_CMP, R_R8, R_R10)
+    self.jcc(CC_B, sub0)
+    self.alu(ALU_SUB, R_R8, R_R10)
+    self.movi(R_RBX, 1)
+    self.bind(sub0)
+    nosub := self.label()
+    dosub := self.label()
+    self.bind(loop_top)
+    self.test(R_R15, R_R15)
+    self.jcc(CC_E, loop_end)
+    self.mov(R_RAX, R_R8)
+    self.shr_i(R_RAX, 63)
+    self.shl_i(R_R8, 1)
+    self.shl_i(R_RBX, 1)
+    self.test(R_RAX, R_RAX)
+    self.jcc(CC_NE, dosub)
+    self.alu(ALU_CMP, R_R8, R_R10)
+    self.jcc(CC_B, nosub)
+    self.bind(dosub)
+    self.alu(ALU_SUB, R_R8, R_R10)
+    self.alui(ALU_OR, R_RBX, 1)
+    self.bind(nosub)
+    self.alui(ALU_SUB, R_R15, 1)
+    self.jmp(loop_top)
+    self.bind(loop_end)
+    // r8 * 2^(eb - 16383 - 63) is the remainder (sign: A's)
+    self.mov(R_R14, R_R9)
+    self.alui32(ALU_AND, R_R14, 0x8000)
+    if nearest {
+        keep := self.label()
+        flip := self.label()
+        self.mov(R_RAX, R_R10)
+        self.alu(ALU_SUB, R_RAX, R_R8)
+        self.alu(ALU_CMP, R_R8, R_RAX)
+        self.jcc(CC_A, flip)
+        self.jcc(CC_B, keep)
+        self.test_i(R_RBX, 1)
+        self.jcc(CC_E, keep)
+        self.bind(flip)
+        self.mov(R_R8, R_RAX)
+        self.alui(ALU_XOR, R_R14, 0x8000)
+        self.bind(keep)
+    }
+    zero := self.label()
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, zero)
+    self.bsr(R_RAX, R_R8)
+    self.movi(R_RCX, 63)
+    self.alu(ALU_SUB, R_RCX, R_RAX)
+    self.shl_cl(R_R8)
+    self.alu(ALU_SUB, R_R13, R_RCX)
+    self.mov(R_R9, R_R14)
+    self.alu(ALU_OR, R_R9, R_R13)
+    self.jmp(out)
+    self.bind(zero)
+    self.mov(R_R9, R_R14)
+    self.jmp(out)
+    self.bind(below)
+    if nearest {
+        // ea = eb - 1 and A's mantissa over B's: |A| > |B| / 2, A - B
+        self.mov(R_RDX, R_RAX)
+        self.alui(ALU_ADD, R_RDX, 1)
+        self.alu(ALU_CMP, R_RDX, R_RCX)
+        self.jcc(CC_NE, out)
+        self.alu(ALU_CMP, R_R8, R_R10)
+        self.jcc(CC_BE, out)
+        self.mov(R_R11, R_R9)
+        self.alui32(ALU_AND, R_R11, 0x8000)
+        self.alu(ALU_OR, R_R11, R_RCX)
+        self.call(self.s87_helper(S87_SUB))
+    }
+    self.jmp(out)
+    self.bind(nan)
+    self.movi(R_R8, S87_QNAN)
+    self.movi(R_R9, 0xFFFF)
+    self.bind(out)
+    self.s87_set(0, R_R8, R_R9)
+}
+
+// fsin fcos fptan: |st0| >= 2^63 is out of range (C2, st0 stays)
+fn Asm.s87_trig(mut self, int b) {
+    done := self.label()
+    range := self.label()
+    self.s87_sw(0)
+    self.s87_get(0, R_R8, R_R9)
+    self.mov(R_RAX, R_R9)
+    self.alui32(ALU_AND, R_RAX, 0x7FFF)
+    // a NaN stays (quiet), inf is NaN; finite >= 2^63: out of range
+    finite := self.label()
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_NE, finite)
+    qn := self.label()
+    self.movi(R_RDX, S87_IMIN)
+    self.alu(ALU_CMP, R_R8, R_RDX)
+    self.jcc(CC_NE, qn)
+    self.movi(R_R8, S87_QNAN)
+    self.movi(R_R9, 0xFFFF)
+    self.bind(qn)
+    self.movi(R_RDX, S87_Q62)
+    self.alu(ALU_OR, R_R8, R_RDX)
+    self.s87_set(0, R_R8, R_R9)
+    self.jmp(done)
+    self.bind(finite)
+    self.alui(ALU_CMP, R_RAX, 16383 + 63)
+    self.jcc(CC_AE, range)
+    // within pi/4 (exponent below -1, or mantissa at most pi/4's): k = 0
+    small := self.label()
+    have := self.label()
+    self.store_imm(mm(R_RSI, S87_TMP + 16 * 7), 0)
+    self.alui(ALU_CMP, R_RAX, 16382)
+    self.jcc(CC_B, small)
+    self.jcc(CC_A, have)
+    self.movi(R_RCX, -3958705157555305931)
+    self.alu(ALU_CMP, R_R8, R_RCX)
+    self.jcc(CC_BE, small)
+    self.bind(have)
+    self.call(self.s87_helper(S87_REDUCE))
+    self.bind(small)
+    // the quadrant in scratch value 7; r in A
+    self.s87_tsave(5)
+    if b == 0xF2 {
+        // tan r, or -cos r / sin r in odd quadrants
+        self.call(self.s87_helper(S87_SINR))
+        self.s87_tsave(4)
+        self.s87_tload(5, R_R8, R_R9)
+        self.call(self.s87_helper(S87_COSR))
+        odd := self.label()
+        pushed := self.label()
+        self.load(R_RBX, mm(R_RSI, S87_TMP + 16 * 7))
+        self.test_i(R_RBX, 1)
+        self.jcc(CC_NE, odd)
+        self.mov(R_R10, R_R8)
+        self.mov(R_R11, R_R9)
+        self.s87_tload(4, R_R8, R_R9)
+        self.call(self.s87_helper(S87_DIV))
+        self.jmp(pushed)
+        self.bind(odd)
+        self.s87_tload(4, R_R10, R_R11)
+        self.call(self.s87_helper(S87_DIV))
+        self.alui(ALU_XOR, R_R9, 0x8000)
+        self.bind(pushed)
+        self.s87_set(0, R_R8, R_R9)
+        self.s87_const("one", R_R8, R_R9)
+        self.s87_push(R_R8, R_R9)
+        self.jmp(done)
+    } else {
+        self.load(R_RBX, mm(R_RSI, S87_TMP + 16 * 7))
+        if b == 0xFF {
+            self.alui(ALU_ADD, R_RBX, 1)
+            self.store(mm(R_RSI, S87_TMP + 16 * 7), R_RBX)
+        }
+        by_cos := self.label()
+        sign := self.label()
+        self.s87_tload(5, R_R8, R_R9)
+        self.test_i(R_RBX, 1)
+        self.jcc(CC_NE, by_cos)
+        self.call(self.s87_helper(S87_SINR))
+        self.jmp(sign)
+        self.bind(by_cos)
+        self.call(self.s87_helper(S87_COSR))
+        self.bind(sign)
+        keep := self.label()
+        self.load(R_RBX, mm(R_RSI, S87_TMP + 16 * 7))
+        self.test_i(R_RBX, 2)
+        self.jcc(CC_E, keep)
+        self.alui(ALU_XOR, R_R9, 0x8000)
+        self.bind(keep)
+        self.s87_set(0, R_R8, R_R9)
+        self.jmp(done)
+    }
+    self.bind(range)
+    self.s87_sw(0x400)
+    self.bind(done)
+}
+
+// st1 = atan(st1 / st0) in the right quadrant, pop
+fn Asm.s87_fpatan(mut self) {
+    done := self.label()
+    self.s87_get(1, R_R8, R_R9)
+    self.s87_get(0, R_R10, R_R11)
+    // rdx = y's sign (kept to the end), r12 = x's sign
+    self.mov(R_RDX, R_R9)
+    self.alui32(ALU_AND, R_RDX, 0x8000)
+    self.store(mm(R_RSI, S87_TMP + 16 * 0), R_RDX)
+    self.mov(R_R12, R_R11)
+    self.alui32(ALU_AND, R_R12, 0x8000)
+    self.store(mm(R_RSI, S87_TMP + 16 * 0 + 8), R_R12)
+    self.alui32(ALU_AND, R_R9, 0x7FFF)
+    self.alui32(ALU_AND, R_R11, 0x7FFF)
+    self.s87_exps()
+    // NaN: the NaN
+    nan_y := self.label()
+    nan_x := self.label()
+    fin := self.label()
+    self.movi(R_RDX, S87_IMIN)
+    y_ok := self.label()
+    x_ok := self.label()
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_NE, y_ok)
+    self.alu(ALU_CMP, R_R8, R_RDX)
+    self.jcc(CC_NE, nan_y)
+    self.bind(y_ok)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_NE, x_ok)
+    self.alu(ALU_CMP, R_R10, R_RDX)
+    self.jcc(CC_NE, nan_x)
+    self.bind(x_ok)
+    // the angle of (|x|, |y|) in [0, pi/2], then the quadrant from the signs
+    // y = 0: 0; x = 0 (y not): pi/2; both infinite: pi/4; y infinite:
+    // pi/2; x infinite: 0
+    zero_a := self.label()
+    half_a := self.label()
+    quarter := self.label()
+    general := self.label()
+    quad := self.label()
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, zero_a)
+    self.test(R_R10, R_R10)
+    self.jcc(CC_E, half_a)
+    y_fin := self.label()
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_NE, y_fin)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, quarter)
+    self.jmp(half_a)
+    self.bind(y_fin)
+    self.alui(ALU_CMP, R_RCX, 0x7FFF)
+    self.jcc(CC_E, zero_a)
+    self.jmp(general)
+    self.bind(zero_a)
+    self.movi(R_R8, 0)
+    self.movi(R_R9, 0)
+    self.jmp(quad)
+    self.bind(half_a)
+    self.s87_const("pi2", R_R8, R_R9)
+    self.jmp(quad)
+    self.bind(quarter)
+    self.s87_const("pi4", R_R8, R_R9)
+    self.jmp(quad)
+    // |y| / |x| or |x| / |y| (whichever is at most 1)
+    self.bind(general)
+    swapped := self.label()
+    divided := self.label()
+    self.movi(R_RBX, 0)
+    self.alu(ALU_CMP, R_RAX, R_RCX)
+    self.jcc(CC_B, divided)
+    self.jcc(CC_A, swapped)
+    self.alu(ALU_CMP, R_R8, R_R10)
+    self.jcc(CC_BE, divided)
+    self.bind(swapped)
+    self.movi(R_RBX, 1)
+    for p in [[R_R8, R_R10], [R_R9, R_R11]] {
+        self.mov(R_RDX, p[0])
+        self.mov(p[0], p[1])
+        self.mov(p[1], R_RDX)
+    }
+    self.bind(divided)
+    self.store(mm(R_RSI, S87_TMP + 16 * 1), R_RBX)
+    self.call(self.s87_helper(S87_DIV))
+    // t in [0, 1]: over tan(pi/8), pi/4 + atan((t - 1) / (t + 1))
+    plain := self.label()
+    have := self.label()
+    self.s87_const("tan8", R_R10, R_R11)
+    self.alu(ALU_CMP, R_R9, R_R11)
+    self.jcc(CC_B, plain)
+    self.jcc(CC_A, have)
+    self.alu(ALU_CMP, R_R8, R_R10)
+    self.jcc(CC_BE, plain)
+    self.bind(have)
+    self.s87_tsave(2)
+    self.s87_const("one", R_R10, R_R11)
+    self.call(self.s87_helper(S87_ADD))
+    self.s87_tsave(3)
+    self.s87_tload(2, R_R8, R_R9)
+    self.s87_const("one", R_R10, R_R11)
+    self.call(self.s87_helper(S87_SUB))
+    self.s87_tload(3, R_R10, R_R11)
+    self.call(self.s87_helper(S87_DIV))
+    self.call(self.s87_helper(S87_ATANS))
+    self.s87_const("pi4", R_R10, R_R11)
+    self.call(self.s87_helper(S87_ADD))
+    after := self.label()
+    self.jmp(after)
+    self.bind(plain)
+    self.call(self.s87_helper(S87_ATANS))
+    self.bind(after)
+    // swapped: pi/2 - a
+    unswapped := self.label()
+    self.load(R_RBX, mm(R_RSI, S87_TMP + 16 * 1))
+    self.test(R_RBX, R_RBX)
+    self.jcc(CC_E, unswapped)
+    self.mov(R_R10, R_R8)
+    self.mov(R_R11, R_R9)
+    self.s87_const("pi2", R_R8, R_R9)
+    self.call(self.s87_helper(S87_SUB))
+    self.bind(unswapped)
+    // x < 0: pi - a; then y's sign
+    self.bind(quad)
+    pos_x := self.label()
+    self.load(R_R12, mm(R_RSI, S87_TMP + 16 * 0 + 8))
+    self.test(R_R12, R_R12)
+    self.jcc(CC_E, pos_x)
+    self.mov(R_R10, R_R8)
+    self.mov(R_R11, R_R9)
+    self.s87_const("pi", R_R8, R_R9)
+    self.call(self.s87_helper(S87_SUB))
+    self.bind(pos_x)
+    self.load(R_RDX, mm(R_RSI, S87_TMP + 16 * 0))
+    self.alu(ALU_OR, R_R9, R_RDX)
+    self.jmp(fin)
+    self.bind(nan_x)
+    self.mov(R_R8, R_R10)
+    self.mov(R_R9, R_R11)
+    self.bind(nan_y)
+    self.movi(R_RDX, S87_Q62)
+    self.alu(ALU_OR, R_R8, R_RDX)
+    self.alui(ALU_OR, R_R9, 0x8000)
+    self.bind(fin)
+    self.s87_set(1, R_R8, R_R9)
+    self.s87_pop()
+    self.bind(done)
+}
+
+// st1 = st1 * log2(st0), pop
+fn Asm.s87_fyl2x(mut self) {
+    fin := self.label()
+    nan := self.label()
+    general := self.label()
+    self.s87_get(0, R_R8, R_R9)
+    self.mov(R_RAX, R_R9)
+    self.alui32(ALU_AND, R_RAX, 0x7FFF)
+    // NaN: stays; x < 0: NaN; x = 0: -inf; x = inf: inf
+    special := self.label()
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_E, special)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, special)
+    self.test_i(R_R9, 0x8000)
+    self.jcc(CC_NE, nan)
+    self.call(self.s87_helper(S87_LOG2))
+    self.jmp(general)
+    self.bind(special)
+    znan := self.label()
+    self.test(R_R8, R_R8)
+    self.jcc(CC_NE, znan)
+    // log2 0 = -inf
+    self.movi(R_R8, S87_IMIN)
+    self.movi(R_R9, 0xFFFF)
+    self.jmp(general)
+    self.bind(znan)
+    is_inf := self.label()
+    self.movi(R_RDX, S87_IMIN)
+    self.alu(ALU_CMP, R_R8, R_RDX)
+    self.jcc(CC_E, is_inf)
+    self.movi(R_RDX, S87_Q62)
+    self.alu(ALU_OR, R_R8, R_RDX)
+    self.jmp(fin)
+    self.bind(is_inf)
+    self.test_i(R_R9, 0x8000)
+    self.jcc(CC_NE, nan)
+    // * y (0 * inf is NaN by MUL)
+    self.bind(general)
+    self.s87_get(1, R_R10, R_R11)
+    self.call(self.s87_helper(S87_MUL))
+    self.jmp(fin)
+    self.bind(nan)
+    self.movi(R_R8, S87_QNAN)
+    self.movi(R_R9, 0xFFFF)
+    self.bind(fin)
+    self.s87_set(1, R_R8, R_R9)
+    self.s87_pop()
+}
+
+// st0 = 2^st0 - 1 (|st0| <= 1): y = st0 ln2, y (1 + y/2 + y^2/6 ...)
+fn Asm.s87_f2xm1(mut self) {
+    keep := self.label()
+    done := self.label()
+    self.s87_get(0, R_R8, R_R9)
+    self.mov(R_RAX, R_R9)
+    self.alui32(ALU_AND, R_RAX, 0x7FFF)
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_E, keep)
+    self.test(R_R8, R_R8)
+    self.jcc(CC_E, keep)
+    self.s87_const("ln2", R_R10, R_R11)
+    self.call(self.s87_helper(S87_MUL))
+    self.s87_tsave(0)
+    self.s87_poly(s87_tab_expm1(), 0)
+    self.s87_tload(0, R_R10, R_R11)
+    self.call(self.s87_helper(S87_MUL))
+    self.s87_set(0, R_R8, R_R9)
+    self.jmp(done)
+    // (2^inf - 1 = inf, 2^-inf - 1 = -1; NaN stays)
+    self.bind(keep)
+    self.alui(ALU_CMP, R_RAX, 0x7FFF)
+    self.jcc(CC_NE, done)
+    self.movi(R_RDX, S87_IMIN)
+    self.alu(ALU_CMP, R_R8, R_RDX)
+    self.jcc(CC_NE, done)
+    self.test_i(R_R9, 0x8000)
+    self.jcc(CC_E, done)
+    self.s87_const("one", R_R8, R_R9)
+    self.alui(ALU_OR, R_R9, 0x8000)
+    self.s87_set(0, R_R8, R_R9)
+    self.bind(done)
+}

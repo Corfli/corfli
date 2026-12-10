@@ -1,0 +1,9 @@
+int.long total := 0
+for r in 0..20000 {
+    int[] xs := []
+    for i in 0..100 {
+        xs.insert(0, i)
+    }
+    total += xs[0] + xs[99]
+}
+print(total)

@@ -1,0 +1,1067 @@
+include gen.cfl
+// Structs: runtime routines in machine code, one of each per struct type,
+// linked in only when used.
+//
+// A struct value is one pointer to its own heap block holding the fields
+// (packed biggest first, see check.rs collect_structs). Like a list it is
+// copied on `:=` and owns its strings, lists and inner structs. A field
+// that was moved out of a struct about to be freed is left as 0, so the
+// routines below skip null pointers.
+
+
+fn Gen.emit_struct_rt(mut self, int.long r) {
+    k := rt_kind(r)
+    id := rt_a(r)
+    if k == RT_STRUCTFREE {
+        self.rt_struct_free(id)
+    } else if k == RT_STRUCTCOPY {
+        self.rt_struct_copy(id)
+    } else if k == RT_SBSTRUCT {
+        self.rt_sb_struct(id)
+    } else if k == RT_SBENUMLIST {
+        // rdi = string builder, rsi = a list of enums: adds "[a, b]"
+        for x in [R_RBX, R_R12, R_R13] {
+            self.a.push(x)
+        }
+        self.a.mov(R_RBX, R_RDI)
+        self.a.mov(R_R12, R_RSI)
+        self.a.movi(R_R13, 0)
+        self.sb_lit(R_RBX, "[")
+        top := self.a.here()
+        end := self.a.label()
+        first := self.a.label()
+        self.a.alu_m(ALU_CMP, R_R13, mm(R_R12, LS_LEN))
+        self.a.jcc(CC_AE, end)
+        self.a.test(R_R13, R_R13)
+        self.a.jcc(CC_E, first)
+        self.sb_lit(R_RBX, ", ")
+        self.a.bind(first)
+        self.a.mov(R_RDI, R_RBX)
+        self.a.load_u8(R_RSI, mmi(R_R12, R_R13, 1, LS_ITEMS))
+        self.call_rt(rt_of(RT_SBENUM, id, 0))
+        self.a.inc(R_R13)
+        self.a.jmp(top)
+        self.a.bind(end)
+        self.sb_lit(R_RBX, "]")
+        for x in [R_R13, R_R12, R_RBX] {
+            self.a.pop(x)
+        }
+        self.a.ret()
+    } else if k == RT_SBENUM {
+        // rdi = string builder, rsi = the value: adds its name
+        def := self.prog.types.enums[id]
+        int[] ls := []
+        for m in 0..def.members.len {
+            l := self.a.label()
+            self.a.alui(ALU_CMP, R_RSI, m)
+            self.a.jcc(CC_E, l)
+            ls.add(l)
+        }
+        self.a.ret()
+        for m, name in def.members {
+            self.a.bind(ls[m])
+            self.lea_lit(R_RSI, name)
+            self.a.movi(R_RDX, blen(name))
+            app := self.rt_label(rt(RT_SBAPPEND))
+            self.a.jmp(app)
+        }
+    } else if k == RT_STRUCTLISTFREE {
+        self.rt_struct_list_free(id, false)
+    } else if k == RT_STRUCTLISTCLEAR {
+        self.rt_struct_list_free(id, true)
+    } else if k == RT_STRUCTLISTCOPY {
+        self.rt_struct_list_copy(id)
+    } else if k == RT_SBSTRUCTLIST {
+        self.rt_sb_struct_list(id)
+    } else if k == RT_NESTEDFREE {
+        self.rt_nested_free(id, false)
+    } else if k == RT_NESTEDCLEAR {
+        self.rt_nested_free(id, true)
+    } else if k == RT_NESTEDCOPY {
+        self.rt_nested_copy(id)
+    } else if k == RT_SBNESTED {
+        self.rt_sb_nested(id)
+    } else if k == RT_LISTFINDNESTED {
+        self.rt_list_find_nested(id)
+    } else if k == RT_SBOPT {
+        self.rt_sb_opt(id, rt_b(r) != 0)
+    } else if k == RT_LISTEQ {
+        self.rt_list_eq(id)
+    } else if k == RT_STRUCTEQ {
+        self.rt_struct_eq(id)
+    } else if k == RT_LISTFINDSTRUCT {
+        self.rt_list_find_struct(id)
+    } else if k == RT_LISTSORTBY {
+        self.merge_sort(false, id, rt_b(r))
+    }
+}
+
+fn Gen.rt_struct_free(mut self, int id) {
+    // rdi = struct (or 0): frees it and what it owns
+    def := self.prog.types.structs[id]
+    done := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, done)
+    FieldDef[] owned := []
+    for f in def.fields {
+        if f.ty == T_STR or ty_is_list(f.ty) or ty_is_struct(f.ty) {
+            owned.add(f)
+        }
+    }
+    if owned.len != 0 {
+        self.a.push(R_RBX)
+        self.a.mov(R_RBX, R_RDI)
+        for f in owned {
+            self.a.load(R_RDI, mm(R_RBX, f.off))
+            if f.ty == T_STR {
+                self.call_rt(rt(RT_FREE))
+            } else if ty_is_struct(f.ty) {
+                self.call_rt(rt_of(RT_STRUCTFREE, ty_num(f.ty), 0))
+            } else {
+                skip := self.a.label()
+                self.a.test(R_RDI, R_RDI)
+                self.a.jcc(CC_E, skip)
+                self.free_list_rdi(f.ty)
+                self.a.bind(skip)
+            }
+        }
+        self.a.mov(R_RDI, R_RBX)
+        self.a.pop(R_RBX)
+    }
+    free := self.rt_label(rt(RT_FREE))
+    self.a.jmp(free)
+    self.a.bind(done)
+    self.a.ret()
+}
+
+fn Gen.rt_struct_copy(mut self, int id) {
+    // rdi = struct -> rax = a copy with its own strings, lists and structs
+    // (nothing stays nothing: a struct an enum's value doesn't carry now)
+    def := self.prog.types.structs[id]
+    some := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_NE, some)
+    self.a.movi(R_RAX, 0)
+    self.a.ret()
+    self.a.bind(some)
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.movi(R_RDI, def.size)
+    self.call_rt(rt(RT_ALLOC))
+    self.a.mov(R_R12, R_RAX)
+    for k in 0..def.size / 8 {
+        self.a.load(R_RAX, mm(R_RBX, 8 * k))
+        self.a.store(mm(R_R12, 8 * k), R_RAX)
+    }
+    for f in def.fields {
+        if f.ty == T_STR {
+                self.a.load(R_RDI, mm(R_R12, f.off))
+                self.a.load(R_RSI, mm(R_R12, f.off + 8))
+                self.call_rt(rt(RT_STRCOPY))
+                self.a.store(mm(R_R12, f.off), R_RAX)
+                self.a.store(mm(R_R12, f.off + 8), R_RDX)
+        } else if ty_is_list(f.ty) {
+                self.a.load(R_RDI, mm(R_R12, f.off))
+                self.copy_list_rdi(f.ty)
+                self.a.store(mm(R_R12, f.off), R_RAX)
+        } else if ty_is_struct(f.ty) {
+                self.a.load(R_RDI, mm(R_R12, f.off))
+                self.call_rt(rt_of(RT_STRUCTCOPY, ty_num(f.ty), 0))
+                self.a.store(mm(R_R12, f.off), R_RAX)
+        }
+    }
+    self.a.mov(R_RAX, R_R12)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_sb_struct(mut self, int id) {
+    // rdi = string builder, rsi = struct: adds `Name(a = 1, b = "x")`
+    def := self.prog.types.structs[id]
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    if self.prog.types.is_map(id) {
+        kt := self.prog.types.map_key(id)
+        vt := self.prog.types.map_value(id)
+        // a map: {"a": 1, "b": 2}
+        for x in [R_R13, R_R14, R_R15] {
+            self.a.push(x)
+        }
+        // (removed keys are left out: [rsp] counts the ones written,
+        // [rsp + 8] is the map)
+        self.a.alui(ALU_SUB, R_RSP, 16)
+        self.a.store_imm(mm(R_RSP, 0), 0)
+        self.a.store(mm(R_RSP, 8), R_R12)
+        self.a.load(R_R14, mm(R_R12, 0))
+        self.a.load(R_R15, mm(R_R12, 8))
+        self.a.movi(R_R13, 0)
+        self.sb_lit(R_RBX, "{{")
+        top := self.a.here()
+        end := self.a.label()
+        first := self.a.label()
+        skip := self.a.label()
+        live := self.a.label()
+        self.a.alu_m(ALU_CMP, R_R13, mm(R_R14, LS_LEN))
+        self.a.jcc(CC_AE, end)
+        self.a.load(R_RAX, mm(R_RSP, 8))
+        self.a.load32(R_RCX, mm(R_RAX, 32))
+        self.a.test(R_RCX, R_RCX)
+        self.a.jcc(CC_E, live)
+        self.a.load(R_RCX, mm(R_RAX, 24))
+        self.a.load_u8(R_RCX, mmi(R_RCX, R_R13, 1, LS_ITEMS))
+        self.a.test(R_RCX, R_RCX)
+        self.a.jcc(CC_NE, skip)
+        self.a.bind(live)
+        self.a.alui_m(ALU_CMP, mm(R_RSP, 0), 0)
+        self.a.jcc(CC_E, first)
+        self.sb_lit(R_RBX, ", ")
+        self.a.bind(first)
+        self.a.alui_m(ALU_ADD, mm(R_RSP, 0), 1)
+        int[] tys := [kt, vt]
+        int[] lists := [R_R14, R_R15]
+        string[] afters := [": ", ""]
+        for x in 0..2 {
+            t := tys[x]
+            list := lists[x]
+            size := item_size(t)
+            at := Mem()
+            if size <= 8 {
+                at = mmi(list, R_R13, size, LS_ITEMS)
+            } else {
+                // (r12, the map itself, isn't needed any more)
+                self.a.mov(R_R12, R_R13)
+                self.a.shl_i(R_R12, 4)
+                at = mmi(list, R_R12, 1, LS_ITEMS)
+            }
+            self.sb_value(t, at, false)
+            self.sb_lit(R_RBX, afters[x])
+        }
+        self.a.bind(skip)
+        self.a.inc(R_R13)
+        self.a.jmp(top)
+        self.a.bind(end)
+        self.a.alui(ALU_ADD, R_RSP, 16)
+        self.sb_lit(R_RBX, "}}")
+        for x in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+            self.a.pop(x)
+        }
+        self.a.ret()
+        return
+    }
+    if def.variants.len != 0 {
+        // an enum that carries values: `Num(3)`, `Add(Num(1), Num(2))`
+        done := self.a.label()
+        for k, v in def.variants {
+            next := self.a.label()
+            self.a.load32(R_RAX, mm(R_R12, def.fields[0].off))
+            self.a.alui(ALU_CMP, R_RAX, k)
+            self.a.jcc(CC_NE, next)
+            self.sb_lit(R_RBX, v.name)
+            for n, fi in v.fields {
+                if n == 0 {
+                    self.sb_lit(R_RBX, "(")
+                } else {
+                    self.sb_lit(R_RBX, ", ")
+                }
+                f := def.fields[fi]
+                self.sb_value(f.ty, mm(R_R12, f.off), false)
+            }
+            if v.fields.len != 0 {
+                self.sb_lit(R_RBX, ")")
+            }
+            self.a.jmp(done)
+            self.a.bind(next)
+        }
+        self.a.bind(done)
+        self.a.pop(R_R12)
+        self.a.pop(R_RBX)
+        self.a.ret()
+        return
+    }
+    tuple := self.prog.types.is_tuple(id)
+    for k, f in def.fields {
+        head := ", " + f.name + " = "
+        if tuple {
+            head = ", "
+            if k == 0 {
+                head = "("
+            }
+        } else if k == 0 {
+            head = def.name + "(" + f.name + " = "
+        }
+        self.sb_lit(R_RBX, head)
+        self.sb_value(f.ty, mm(R_R12, f.off), false)
+    }
+    tail := ")"
+    if def.fields.len == 0 {
+        tail = def.name + "()"
+    }
+    self.sb_lit(R_RBX, tail)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+// Adds the text of the value of type t at `at` to the string builder in
+// rbx, the way it shows in a struct or list (strings and chars in quotes),
+// or `raw` (as print shows them alone).
+fn Gen.sb_value(mut self, int t, Mem at, bool raw) {
+    if t == T_STR {
+        if !raw {
+            self.sb_lit(R_RBX, "\"")
+        }
+        self.a.load(R_RSI, at)
+        self.a.load(R_RDX, mem_plus(at, 8))
+        self.a.mov(R_RDI, R_RBX)
+        self.call_rt(rt(RT_SBAPPEND))
+        if !raw {
+            self.sb_lit(R_RBX, "\"")
+        }
+    } else if t == T_CHAR {
+        if !raw {
+            self.sb_lit(R_RBX, "'")
+        }
+        self.a.load32(R_RSI, at)
+        self.a.mov(R_RDI, R_RBX)
+        self.call_rt(rt(RT_SBCHAR))
+        if !raw {
+            self.sb_lit(R_RBX, "'")
+        }
+    } else if t == T_BOOL {
+        f := self.a.label()
+        done := self.a.label()
+        self.a.load_u8(R_RAX, at)
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_E, f)
+        self.sb_lit(R_RBX, "true")
+        self.a.jmp(done)
+        self.a.bind(f)
+        self.sb_lit(R_RBX, "false")
+        self.a.bind(done)
+    } else if t == T_F64 or t == T_ADDR {
+        self.a.load(R_RSI, at)
+        self.a.mov(R_RDI, R_RBX)
+        if t == T_F64 {
+            self.call_rt(rt(RT_SBDOUBLE))
+        } else {
+            self.call_rt(rt(RT_SBHEX))
+        }
+    } else if ty_is_list(t) {
+        self.a.load(R_RSI, at)
+        self.a.mov(R_RDI, R_RBX)
+        self.sb_list_rsi(t)
+    } else if ty_is_struct(t) {
+        self.a.load(R_RSI, at)
+        self.a.mov(R_RDI, R_RBX)
+        self.call_rt(rt_of(RT_SBSTRUCT, ty_num(t), 0))
+    } else if ty_is_enum(t) {
+        self.a.load_u8(R_RSI, at)
+        self.a.mov(R_RDI, R_RBX)
+        self.call_rt(rt_of(RT_SBENUM, ty_num(t), 0))
+    } else {
+        self.load_sized(R_RSI, at, item_size(t), ty_is_signed(t))
+        self.a.mov(R_RDI, R_RBX)
+        if ty_is_signed(t) {
+            self.a.movi(R_RDX, 1)
+        } else {
+            self.a.movi(R_RDX, 0)
+        }
+        self.call_rt(rt(RT_SBINT))
+    }
+}
+
+fn Gen.rt_sb_opt(mut self, int li, bool raw) {
+    // rdi = string builder, rsi = an optional (a list of at most one): adds
+    // its value, or "none"
+    has := self.a.label()
+    done := self.a.label()
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.alui_m(ALU_CMP, mm(R_R12, LS_LEN), 0)
+    self.a.jcc(CC_NE, has)
+    self.sb_lit(R_RBX, "none")
+    self.a.jmp(done)
+    self.a.bind(has)
+    self.sb_value(self.prog.types.elem(ty_list(li)), mm(R_R12, LS_ITEMS), raw)
+    self.a.bind(done)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_struct_list_free(mut self, int id, bool clear) {
+    // rdi = a list of structs: frees each struct, then the list (clear:
+    // keeps the list's room and makes it empty)
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.movi(R_R12, 0)
+    top := self.a.here()
+    end := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R12, mm(R_RBX, LS_LEN))
+    self.a.jcc(CC_AE, end)
+    self.a.load(R_RDI, mmi(R_RBX, R_R12, 8, LS_ITEMS))
+    self.call_rt(rt_of(RT_STRUCTFREE, id, 0))
+    self.a.inc(R_R12)
+    self.a.jmp(top)
+    self.a.bind(end)
+    if clear {
+        self.a.store_imm(mm(R_RBX, LS_LEN), 0)
+        self.a.pop(R_R12)
+        self.a.pop(R_RBX)
+        self.a.ret()
+    } else {
+        self.a.mov(R_RDI, R_RBX)
+        self.a.pop(R_R12)
+        self.a.pop(R_RBX)
+        free := self.rt_label(rt(RT_FREE))
+        self.a.jmp(free)
+    }
+}
+
+fn Gen.rt_nested_free(mut self, int li, bool clear) {
+    // rdi = a list of lists: frees each list in it, then it (clear:
+    // keeps its room and makes it empty)
+    inner := self.prog.types.elem(ty_list(li))
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.movi(R_R12, 0)
+    top := self.a.here()
+    end := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R12, mm(R_RBX, LS_LEN))
+    self.a.jcc(CC_AE, end)
+    self.a.load(R_RDI, mmi(R_RBX, R_R12, 8, LS_ITEMS))
+    self.free_list_rdi(inner)
+    self.a.inc(R_R12)
+    self.a.jmp(top)
+    self.a.bind(end)
+    if clear {
+        self.a.store_imm(mm(R_RBX, LS_LEN), 0)
+        self.a.pop(R_R12)
+        self.a.pop(R_RBX)
+        self.a.ret()
+    } else {
+        self.a.mov(R_RDI, R_RBX)
+        self.a.pop(R_R12)
+        self.a.pop(R_RBX)
+        free := self.rt_label(rt(RT_FREE))
+        self.a.jmp(free)
+    }
+}
+
+fn Gen.rt_nested_copy(mut self, int li) {
+    // rdi = a list of lists -> rax = a copy with lists of its own
+    inner := self.prog.types.elem(ty_list(li))
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.movi(R_RSI, 8)
+    self.a.movi(R_RDX, 0)
+    self.call_rt(rt(RT_LISTCOPY))
+    self.a.mov(R_RBX, R_RAX)
+    self.a.movi(R_R12, 0)
+    top := self.a.here()
+    end := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R12, mm(R_RBX, LS_LEN))
+    self.a.jcc(CC_AE, end)
+    self.a.load(R_RDI, mmi(R_RBX, R_R12, 8, LS_ITEMS))
+    self.copy_list_rdi(inner)
+    self.a.store(mmi(R_RBX, R_R12, 8, LS_ITEMS), R_RAX)
+    self.a.inc(R_R12)
+    self.a.jmp(top)
+    self.a.bind(end)
+    self.a.mov(R_RAX, R_RBX)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_sb_nested(mut self, int li) {
+    // rdi = string builder, rsi = a list of lists: adds "[[1, 2], [3]]"
+    inner := self.prog.types.elem(ty_list(li))
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.movi(R_R13, 0)
+    self.sb_lit(R_RBX, "[")
+    top := self.a.here()
+    end := self.a.label()
+    first := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R13, mm(R_R12, LS_LEN))
+    self.a.jcc(CC_AE, end)
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_E, first)
+    self.sb_lit(R_RBX, ", ")
+    self.a.bind(first)
+    self.a.mov(R_RDI, R_RBX)
+    self.a.load(R_RSI, mmi(R_R12, R_R13, 8, LS_ITEMS))
+    self.sb_list_rsi(inner)
+    self.a.inc(R_R13)
+    self.a.jmp(top)
+    self.a.bind(end)
+    self.sb_lit(R_RBX, "]")
+    for r in [R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.rt_list_find_nested(mut self, int li) {
+    // rdi = a list of lists, rsi = a list -> rax = the first equal
+    // one's index, or -1
+    inner := ty_num(self.prog.types.elem(ty_list(li)))
+    top := self.a.label()
+    yes := self.a.label()
+    no := self.a.label()
+    out := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14] {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.load(R_R13, mm(R_RBX, LS_LEN))
+    self.a.movi(R_R14, 0)
+    self.a.bind(top)
+    self.a.alu(ALU_CMP, R_R14, R_R13)
+    self.a.jcc(CC_AE, no)
+    self.a.load(R_RDI, mmi(R_RBX, R_R14, 8, LS_ITEMS))
+    self.a.mov(R_RSI, R_R12)
+    self.call_rt(rt_of(RT_LISTEQ, inner, 0))
+    self.a.test32(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, yes)
+    self.a.inc(R_R14)
+    self.a.jmp(top)
+    self.a.bind(yes)
+    self.a.mov(R_RAX, R_R14)
+    self.a.jmp(out)
+    self.a.bind(no)
+    self.a.movi(R_RAX, -1)
+    self.a.bind(out)
+    for r in [R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.rt_struct_list_copy(mut self, int id) {
+    // rdi = a list of structs -> rax = a copy with its own structs
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.movi(R_RSI, 8)
+    self.a.movi(R_RDX, 0)
+    self.call_rt(rt(RT_LISTCOPY))
+    self.a.mov(R_RBX, R_RAX)
+    self.a.movi(R_R12, 0)
+    top := self.a.here()
+    end := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R12, mm(R_RBX, LS_LEN))
+    self.a.jcc(CC_AE, end)
+    self.a.load(R_RDI, mmi(R_RBX, R_R12, 8, LS_ITEMS))
+    self.call_rt(rt_of(RT_STRUCTCOPY, id, 0))
+    self.a.store(mmi(R_RBX, R_R12, 8, LS_ITEMS), R_RAX)
+    self.a.inc(R_R12)
+    self.a.jmp(top)
+    self.a.bind(end)
+    self.a.mov(R_RAX, R_RBX)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_sb_struct_list(mut self, int id) {
+    // rdi = string builder, rsi = a list of structs: adds "[A(..), A(..)]"
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.movi(R_R13, 0)
+    self.sb_lit(R_RBX, "[")
+    top := self.a.here()
+    end := self.a.label()
+    first := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R13, mm(R_R12, LS_LEN))
+    self.a.jcc(CC_AE, end)
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_E, first)
+    self.sb_lit(R_RBX, ", ")
+    self.a.bind(first)
+    self.a.mov(R_RDI, R_RBX)
+    self.a.load(R_RSI, mmi(R_R12, R_R13, 8, LS_ITEMS))
+    self.call_rt(rt_of(RT_SBSTRUCT, id, 0))
+    self.a.inc(R_R13)
+    self.a.jmp(top)
+    self.a.bind(end)
+    self.sb_lit(R_RBX, "]")
+    for r in [R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+// Jumps to `ne` unless the values of type `t` at `a` and `b` are equal
+// (`==`). Changes the scratch registers.
+
+fn Gen.eq_values(mut self, int t, Mem a, Mem b, int ne) {
+    if t == T_STR {
+        self.a.load(R_RDI, a)
+        self.a.load(R_RSI, mem_plus(a, 8))
+        self.a.load(R_RDX, b)
+        self.a.load(R_RCX, mem_plus(b, 8))
+        self.call_rt(rt(RT_STREQ))
+        self.a.test32(R_RAX, R_RAX)
+        self.a.jcc(CC_E, ne)
+    } else if t == T_F64 {
+        // nan is equal to nothing; 0 and -0 are equal
+        self.a.load(R_RAX, a)
+        self.a.movq_xr(0, R_RAX)
+        self.a.load(R_RCX, b)
+        self.a.movq_xr(1, R_RCX)
+        self.a.ucomisd(0, 1)
+        self.a.jcc(CC_P, ne)
+        self.a.jcc(CC_NE, ne)
+    } else if ty_is_list(t) {
+        self.a.load(R_RDI, a)
+        self.a.load(R_RSI, b)
+        self.call_rt(rt_of(RT_LISTEQ, ty_num(t), 0))
+        self.a.test32(R_RAX, R_RAX)
+        self.a.jcc(CC_E, ne)
+    } else if ty_is_struct(t) {
+        self.a.load(R_RDI, a)
+        self.a.load(R_RSI, b)
+        self.call_rt(rt_of(RT_STRUCTEQ, ty_num(t), 0))
+        self.a.test32(R_RAX, R_RAX)
+        self.a.jcc(CC_E, ne)
+    } else {
+        size := item_size(t)
+        self.load_sized(R_RAX, a, size, false)
+        self.load_sized(R_RCX, b, size, false)
+        self.a.alu(ALU_CMP, R_RAX, R_RCX)
+        self.a.jcc(CC_NE, ne)
+    }
+}
+
+fn Gen.rt_struct_eq(mut self, int id) {
+    // rdi, rsi = structs -> rax = 1 if every field is equal
+    def := self.prog.types.structs[id]
+    ne := self.a.label()
+    out := self.a.label()
+    // nothing (a struct an enum's value doesn't carry now) is equal
+    // to nothing only. (Two that are the very same struct still have
+    // their fields compared: one holding a NaN isn't equal to itself.)
+    first_some := self.a.label()
+    unequal := self.a.label()
+    start := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_NE, first_some)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_NE, unequal)
+    self.a.movi(R_RAX, 1)
+    self.a.ret()
+    self.a.bind(first_some)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_NE, start)
+    self.a.bind(unequal)
+    self.a.movi(R_RAX, 0)
+    self.a.ret()
+    self.a.bind(start)
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    // (a map inside something else: its keys, values and what was
+    // removed; where its keys are in its table doesn't count)
+    map := self.prog.types.is_map(id)
+    for f in def.fields {
+        if map and f.name == "slots" {
+            continue
+        }
+        self.eq_values(f.ty, mm(R_RBX, f.off), mm(R_R12, f.off), ne)
+    }
+    self.a.movi(R_RAX, 1)
+    self.a.jmp(out)
+    self.a.bind(ne)
+    self.a.movi(R_RAX, 0)
+    self.a.bind(out)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_list_eq(mut self, int li) {
+    // rdi, rsi = lists -> rax = 1 if they're as long and their items equal
+    lt := ty_list(li)
+    item := self.prog.types.elem(lt)
+    size := self.prog.types.elem_size(lt)
+    ne := self.a.label()
+    yes := self.a.label()
+    self.a.load(R_RCX, mm(R_RDI, LS_LEN))
+    self.a.alu_m(ALU_CMP, R_RCX, mm(R_RSI, LS_LEN))
+    self.a.jcc(CC_NE, ne)
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, yes)
+    if item == T_STR or item == T_F64 or ty_is_struct(item) or ty_is_list(item) {
+        // item by item; r15 = how far in, in bytes
+        all := self.a.label()
+        differ := self.a.label()
+        for r in [R_RBX, R_R12, R_R13, R_R15] {
+            self.a.push(r)
+        }
+        self.a.mov(R_RBX, R_RDI)
+        self.a.mov(R_R12, R_RSI)
+        self.a.mov(R_R13, R_RCX)
+        self.a.shl_i(R_R13, tz32(size))
+        self.a.movi(R_R15, 0)
+        top := self.a.here()
+        self.a.alu(ALU_CMP, R_R15, R_R13)
+        self.a.jcc(CC_AE, all)
+        self.eq_values(item, mmi(R_RBX, R_R15, 1, LS_ITEMS), mmi(R_R12, R_R15, 1, LS_ITEMS), differ)
+        self.a.alui(ALU_ADD, R_R15, size)
+        self.a.jmp(top)
+        l_all := [all, differ]
+        to_all := [yes, ne]
+        for l_k in 0..l_all.len {
+            l := l_all[l_k]
+            dest := to_all[l_k]
+            self.a.bind(l)
+            for r in [R_R15, R_R13, R_R12, R_RBX] {
+                self.a.pop(r)
+            }
+            self.a.jmp(dest)
+        }
+    } else {
+        // whole numbers, chars, bools: the same bytes exactly when equal
+        self.a.shl_i(R_RCX, tz32(size))
+        self.a.lea(R_RDI, mm(R_RDI, LS_ITEMS))
+        self.a.lea(R_RSI, mm(R_RSI, LS_ITEMS))
+        self.a.repe_cmpsb()
+        self.a.jcc(CC_NE, ne)
+    }
+    self.a.bind(yes)
+    self.a.movi(R_RAX, 1)
+    self.a.ret()
+    self.a.bind(ne)
+    self.a.movi(R_RAX, 0)
+    self.a.ret()
+}
+
+fn Gen.rt_list_find_struct(mut self, int id) {
+    // rdi = a list of structs, rsi = a struct -> rax = the first equal
+    // item's index, or -1
+    top := self.a.label()
+    yes := self.a.label()
+    no := self.a.label()
+    out := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14] {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.load(R_R13, mm(R_RBX, LS_LEN))
+    self.a.movi(R_R14, 0)
+    self.a.bind(top)
+    self.a.alu(ALU_CMP, R_R14, R_R13)
+    self.a.jcc(CC_AE, no)
+    self.a.load(R_RDI, mmi(R_RBX, R_R14, 8, LS_ITEMS))
+    self.a.mov(R_RSI, R_R12)
+    self.call_rt(rt_of(RT_STRUCTEQ, id, 0))
+    self.a.test32(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, yes)
+    self.a.inc(R_R14)
+    self.a.jmp(top)
+    self.a.bind(yes)
+    self.a.mov(R_RAX, R_R14)
+    self.a.jmp(out)
+    self.a.bind(no)
+    self.a.movi(R_RAX, -1)
+    self.a.bind(out)
+    for r in [R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+// Jumps to `yes` if field `f` of struct rdi is less than of struct rsi.
+// Changes the scratch registers.
+fn Gen.field_less(mut self, int id, int f, int yes) {
+    fd := self.prog.types.structs[id].fields[f]
+    if fd.ty == T_STR {
+        self.a.load(R_RDX, mm(R_RSI, fd.off))
+        self.a.load(R_RCX, mm(R_RSI, fd.off + 8))
+        self.a.load(R_RAX, mm(R_RDI, fd.off + 8))
+        self.a.load(R_RDI, mm(R_RDI, fd.off))
+        self.a.mov(R_RSI, R_RAX)
+        self.call_rt(rt(RT_STRCMP))
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_S, yes)
+    } else if fd.ty == T_F64 {
+        self.a.load(R_RAX, mm(R_RDI, fd.off))
+        self.a.movq_xr(0, R_RAX)
+        self.a.load(R_RCX, mm(R_RSI, fd.off))
+        self.a.movq_xr(1, R_RCX)
+        self.sort_less_f64(yes)
+    } else {
+        t := fd.ty
+        size := item_size(t)
+        self.load_sized(R_RAX, mm(R_RDI, fd.off), size, ty_is_signed(t))
+        self.load_sized(R_RCX, mm(R_RSI, fd.off), size, ty_is_signed(t))
+        self.a.alu(ALU_CMP, R_RAX, R_RCX)
+        cc := CC_B
+        if ty_is_signed(t) {
+            cc = CC_L
+        }
+        self.a.jcc(cc, yes)
+    }
+}
+
+// rdi = a list: sorted where it is, smallest first, equal items
+// keeping their order (a merge sort, bottom up, into a second block
+// and back): structs by a field (8-byte items, pointers), or strings.
+// Places in it are kept in bytes, so both go the same way.
+//
+// Strings are sorted as records of three words in two blocks of their
+// own: the string's first eight bytes as one number (in reading
+// order, zeros after a shorter one), then the string itself. Most
+// pairs are told apart by that number, without going to either
+// string's bytes (which are all over the heap); equal numbers are
+// settled by StrCmp.
+fn Gen.merge_sort(mut self, bool strs, int id, int f) {
+    // frame: [0] n, [8] from, [16] to, [24] run width, [32] lo, [40] mid,
+    // [48] hi, [56] the list's items (all but `from` and `to` in bytes)
+    size := 8
+    if strs {
+        size = 24
+    }
+    done := self.a.label()
+    pass := self.a.label()
+    passes_done := self.a.label()
+    run := self.a.label()
+    runs_done := self.a.label()
+    merge := self.a.label()
+    take_left := self.a.label()
+    take_right := self.a.label()
+    rest := self.a.label()
+    next := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    self.a.alui(ALU_SUB, R_RSP, 64)
+    self.a.load(R_RAX, mm(R_RDI, LS_LEN))
+    self.a.alui(ALU_CMP, R_RAX, 2)
+    self.a.jcc(CC_B, done)
+    if strs {
+        self.a.lea(R_RAX, mmi(R_RAX, R_RAX, 2, 0))
+        self.a.shl_i(R_RAX, 3)
+    } else {
+        self.a.shl_i(R_RAX, tz32(size))
+    }
+    self.a.store(mm(R_RSP, 0), R_RAX)
+    self.a.lea(R_RCX, mm(R_RDI, LS_ITEMS))
+    self.a.store(mm(R_RSP, 56), R_RCX)
+    if strs {
+        fill := self.a.label()
+        short := self.a.label()
+        more := self.a.label()
+        shift := self.a.label()
+        put := self.a.label()
+        self.a.mov(R_RDI, R_RAX)
+        self.call_rt(rt(RT_ALLOC))
+        self.a.store(mm(R_RSP, 8), R_RAX)
+        self.a.load(R_RDI, mm(R_RSP, 0))
+        self.call_rt(rt(RT_ALLOC))
+        self.a.store(mm(R_RSP, 16), R_RAX)
+        self.a.load(R_RSI, mm(R_RSP, 56))
+        self.a.load(R_RDI, mm(R_RSP, 8))
+        self.a.movi(R_R8, 0)
+        self.a.bind(fill)
+        self.a.load(R_RAX, mm(R_RSI, 0))
+        self.a.load(R_RDX, mm(R_RSI, 8))
+        self.a.store(mmi(R_RDI, R_R8, 1, 8), R_RAX)
+        self.a.store(mmi(R_RDI, R_R8, 1, 16), R_RDX)
+        self.a.alui(ALU_CMP, R_RDX, 8)
+        self.a.jcc(CC_B, short)
+        self.a.load(R_R9, mm(R_RAX, 0))
+        self.a.bswap(R_R9)
+        self.a.jmp(put)
+        self.a.bind(short)
+        self.a.movi(R_R9, 0)
+        self.a.mov(R_R10, R_RDX)
+        self.a.test(R_R10, R_R10)
+        self.a.jcc(CC_E, shift)
+        self.a.bind(more)
+        self.a.shl_i(R_R9, 8)
+        self.a.load_u8(R_R11, mm(R_RAX, 0))
+        self.a.alu(ALU_OR, R_R9, R_R11)
+        self.a.inc(R_RAX)
+        self.a.dec(R_R10)
+        self.a.jcc(CC_NE, more)
+        self.a.bind(shift)
+        self.a.movi(R_RCX, 8)
+        self.a.alu(ALU_SUB, R_RCX, R_RDX)
+        self.a.shl_i(R_RCX, 3)
+        self.a.shl_cl(R_R9)
+        self.a.bind(put)
+        self.a.store(mmi(R_RDI, R_R8, 1, 0), R_R9)
+        self.a.alui(ALU_ADD, R_RSI, 16)
+        self.a.alui(ALU_ADD, R_R8, 24)
+        self.a.alu_m(ALU_CMP, R_R8, mm(R_RSP, 0))
+        self.a.jcc(CC_B, fill)
+    } else {
+        self.a.store(mm(R_RSP, 8), R_RCX)
+        self.a.mov(R_RDI, R_RAX)
+        self.call_rt(rt(RT_ALLOC))
+        self.a.store(mm(R_RSP, 16), R_RAX)
+    }
+    self.a.store_imm(mm(R_RSP, 24), size)
+    // each pass merges pairs of sorted runs of `width` into runs twice as long
+    self.a.bind(pass)
+    self.a.load(R_RAX, mm(R_RSP, 24))
+    self.a.alu_m(ALU_CMP, R_RAX, mm(R_RSP, 0))
+    self.a.jcc(CC_AE, passes_done)
+    self.a.store_imm(mm(R_RSP, 32), 0)
+    self.a.bind(run)
+    self.a.load(R_RAX, mm(R_RSP, 32))
+    self.a.alu_m(ALU_CMP, R_RAX, mm(R_RSP, 0))
+    self.a.jcc(CC_AE, runs_done)
+    // mid = min(lo + width, n), hi = min(lo + 2 width, n)
+    slot_all := [40, 48]
+    twice_all := [false, true]
+    for slot_k in 0..slot_all.len {
+        slot := slot_all[slot_k]
+        twice := twice_all[slot_k]
+        ok := self.a.label()
+        self.a.load(R_RCX, mm(R_RSP, 24))
+        if twice {
+            self.a.shl_i(R_RCX, 1)
+        }
+        self.a.alu(ALU_ADD, R_RCX, R_RAX)
+        self.a.alu_m(ALU_CMP, R_RCX, mm(R_RSP, 0))
+        self.a.jcc(CC_BE, ok)
+        self.a.load(R_RCX, mm(R_RSP, 0))
+        self.a.bind(ok)
+        self.a.store(mm(R_RSP, slot), R_RCX)
+    }
+    // rbx = i (left run), r12 = j (right run), r13 = k (out), r14 = from, r15 = to
+    self.a.mov(R_RBX, R_RAX)
+    self.a.load(R_R12, mm(R_RSP, 40))
+    self.a.mov(R_R13, R_RAX)
+    self.a.load(R_R14, mm(R_RSP, 8))
+    self.a.load(R_R15, mm(R_RSP, 16))
+    self.a.bind(merge)
+    self.a.alu_m(ALU_CMP, R_RBX, mm(R_RSP, 40))
+    self.a.jcc(CC_AE, rest)
+    self.a.alu_m(ALU_CMP, R_R12, mm(R_RSP, 48))
+    self.a.jcc(CC_AE, take_left)
+    // the right one goes first only if it's less: that keeps ties in order
+    if !strs {
+            self.a.load(R_RDI, mmi(R_R14, R_R12, 1, 0))
+            self.a.load(R_RSI, mmi(R_R14, R_RBX, 1, 0))
+            self.field_less(id, f, take_right)
+    } else {
+            self.a.load(R_RAX, mmi(R_R14, R_R12, 1, 0))
+            self.a.alu_m(ALU_CMP, R_RAX, mmi(R_R14, R_RBX, 1, 0))
+            self.a.jcc(CC_B, take_right)
+            self.a.jcc(CC_A, take_left)
+            self.a.load(R_RDI, mmi(R_R14, R_R12, 1, 8))
+            self.a.load(R_RSI, mmi(R_R14, R_R12, 1, 16))
+            self.a.load(R_RDX, mmi(R_R14, R_RBX, 1, 8))
+            self.a.load(R_RCX, mmi(R_R14, R_RBX, 1, 16))
+            self.call_rt(rt(RT_STRCMP))
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_S, take_right)
+    }
+    self.a.bind(take_left)
+    self.merge_take(R_RBX, size)
+    self.a.jmp(merge)
+    self.a.bind(take_right)
+    self.merge_take(R_R12, size)
+    self.a.jmp(merge)
+    // the left run is used up: the rest of the right one
+    self.a.bind(rest)
+    self.a.alu_m(ALU_CMP, R_R12, mm(R_RSP, 48))
+    self.a.jcc(CC_AE, next)
+    self.merge_take(R_R12, size)
+    self.a.jmp(rest)
+    self.a.bind(next)
+    self.a.load(R_RAX, mm(R_RSP, 24))
+    self.a.shl_i(R_RAX, 1)
+    self.a.alu_mr(ALU_ADD, mm(R_RSP, 32), R_RAX)
+    self.a.jmp(run)
+    self.a.bind(runs_done)
+    self.a.load(R_RAX, mm(R_RSP, 8))
+    self.a.load(R_RCX, mm(R_RSP, 16))
+    self.a.store(mm(R_RSP, 8), R_RCX)
+    self.a.store(mm(R_RSP, 16), R_RAX)
+    self.a.load(R_RAX, mm(R_RSP, 24))
+    self.a.shl_i(R_RAX, 1)
+    self.a.store(mm(R_RSP, 24), R_RAX)
+    self.a.jmp(pass)
+    // the sorted items are in `from`: back into the list if that's the
+    // second block, which is freed either way
+    self.a.bind(passes_done)
+    if strs {
+        // the strings, in their new order, back into the list
+        copy := self.a.label()
+        self.a.load(R_RSI, mm(R_RSP, 8))
+        self.a.load(R_RDI, mm(R_RSP, 56))
+        self.a.movi(R_R8, 0)
+        self.a.bind(copy)
+        self.a.load(R_RAX, mmi(R_RSI, R_R8, 1, 8))
+        self.a.store(mm(R_RDI, 0), R_RAX)
+        self.a.load(R_RAX, mmi(R_RSI, R_R8, 1, 16))
+        self.a.store(mm(R_RDI, 8), R_RAX)
+        self.a.alui(ALU_ADD, R_RDI, 16)
+        self.a.alui(ALU_ADD, R_R8, 24)
+        self.a.alu_m(ALU_CMP, R_R8, mm(R_RSP, 0))
+        self.a.jcc(CC_B, copy)
+        self.a.load(R_RDI, mm(R_RSP, 8))
+        self.call_rt(rt(RT_FREE))
+        self.a.load(R_RDI, mm(R_RSP, 16))
+        self.call_rt(rt(RT_FREE))
+        self.a.jmp(done)
+    }
+    back := self.a.label()
+    free := self.a.label()
+    self.a.load(R_RSI, mm(R_RSP, 8))
+    self.a.alu_m(ALU_CMP, R_RSI, mm(R_RSP, 56))
+    self.a.jcc(CC_NE, back)
+    self.a.load(R_RDI, mm(R_RSP, 16))
+    self.a.jmp(free)
+    self.a.bind(back)
+    self.a.load(R_RDI, mm(R_RSP, 56))
+    self.a.load(R_RCX, mm(R_RSP, 0))
+    self.a.rep_movsb()
+    self.a.load(R_RDI, mm(R_RSP, 8))
+    self.a.bind(free)
+    self.call_rt(rt(RT_FREE))
+    self.a.bind(done)
+    self.a.alui(ALU_ADD, R_RSP, 64)
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+// The item at byte `at` of `from` (r14) to the out place (r13, of
+// `to`, r15); both move on by an item.
+fn Gen.merge_take(mut self, int at, int size) {
+    self.a.load(R_RAX, mmi(R_R14, at, 1, 0))
+    self.a.store(mmi(R_R15, R_R13, 1, 0), R_RAX)
+    if size == 24 {
+        self.a.load(R_RAX, mmi(R_R14, at, 1, 8))
+        self.a.store(mmi(R_R15, R_R13, 1, 8), R_RAX)
+        self.a.load(R_RAX, mmi(R_R14, at, 1, 16))
+        self.a.store(mmi(R_R15, R_R13, 1, 16), R_RAX)
+    }
+    self.a.alui(ALU_ADD, at, size)
+    self.a.alui(ALU_ADD, R_R13, size)
+}
+

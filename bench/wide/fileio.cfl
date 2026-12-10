@@ -1,0 +1,10 @@
+line := "the quick brown fox jumps over the lazy dog 0123456789\n"
+text := line.repeat(200000)
+for r in 0..5 {
+    write_file("bench_tmp.txt", text)
+    back := read_file("bench_tmp.txt")
+    if back.len != text.len { print("wrong") }
+}
+lines := read_file("bench_tmp.txt").lines()
+delete_file("bench_tmp.txt")
+print(lines.len)

@@ -1,0 +1,76 @@
+// errors caught by a try, mut parameters handed on, locals and globals,
+// a function that waits, and a mut self method deep down
+struct Box {
+    int n
+    string s
+}
+int gn := 0
+Box gbox := Box()
+fn set_fail(mut int x, mut Box b, int k) {
+    x += k
+    b.n += k
+    b.s += "{k}"
+    if k % 3 == 0 {
+        b = Box(n = 1000 + k, s = "whole")
+        fail("k={k}")
+    }
+}
+fn via(mut int x, mut Box b, int k) {
+    set_fail(x, b, k)
+    x *= 2
+}
+fn guarded(mut int x, mut Box b, int k) -> bool {
+    ok := try via(x, b, k)
+    return ok
+}
+fn pausing(mut int x, int k) {
+    x += k
+    wait(1)
+    if k == 2 {
+        fail("pause")
+    }
+    x += 100
+}
+fn Box.bump(mut self, int k) {
+    self.n += k
+    gn += 1
+    if k == 4 {
+        fail("bump")
+    }
+}
+fn deep(mut Box b, int d) {
+    if d == 0 {
+        b.bump(4)
+        return
+    }
+    b.s += "d"
+    deep(b, d - 1)
+}
+fn locals() -> int {
+    x := 0
+    b := Box()
+    for k in 1..7 {
+        print(guarded(x, b, k), x, b.n, b.s)
+    }
+    y := 5
+    for k in 1..4 {
+        ok := try pausing(y, k)
+        print(ok, y)
+    }
+    c := Box()
+    ok2 := try deep(c, 3)
+    print(ok2, c.n, c.s, gn)
+    return 0
+}
+locals()
+for k in 1..7 {
+    print(guarded(gn, gbox, k), gn, gbox.n, gbox.s)
+}
+for k in 1..4 {
+    ok := try pausing(gn, k)
+    print(ok, gn)
+}
+ok2 := try deep(gbox, 3)
+print(ok2, gbox.n, gbox.s, gn)
+via(gn, gbox, 1)
+print(gn, gbox.n, gbox.s)

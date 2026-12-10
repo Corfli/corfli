@@ -1,0 +1,68 @@
+// Builds corfli's Windows installer: packs a corfli.exe with the icon and
+// the version into installer/corfli.pak, then builds setup.cfl around it.
+// Run it in corfli's folder:
+//
+//   corfli run installer/build.cfl -- [corfli.exe] [-o setup.exe] [--corfli compiler]
+//
+// The defaults: target/corfli.exe, target/corfli-<version>-setup.exe, and
+// target/corfli (else the corfli on the PATH) to build with.
+
+include modules/corinst
+
+fn version_of(string cli) -> string {
+    got := try read_file(cli)
+    if got == none {
+        return ""
+    }
+    for line in got.value.lines() {
+        if line.starts_with("const VERSION := \"") {
+            v := line.slice(18, line.len)
+            return v.slice(0, v.find("\""))
+        }
+    }
+    return ""
+}
+
+if ci_kind("installer/setup.cfl") != 1 {
+    print("build: run it in corfli's folder (where installer/setup.cfl is)")
+    exit(1)
+}
+version := version_of("compiler/cli.cfl")
+if version == "" {
+    print("build: can't find VERSION in compiler/cli.cfl")
+    exit(1)
+}
+exe := "target/corfli.exe"
+out := "target/corfli-{version}-setup.exe"
+corfli := "target/corfli"
+if ci_kind(corfli) != 1 {
+    corfli = "corfli"
+}
+i := 0
+while i < args.len {
+    a := args[i]
+    i += 1
+    if a == "-o" and i < args.len {
+        out = args[i]
+        i += 1
+    } else if a == "--corfli" and i < args.len {
+        corfli = args[i]
+        i += 1
+    } else {
+        exe = a
+    }
+}
+p := Pack()
+p.set("name", "Corfli")
+p.set("version", version)
+if !p.add("corfli.exe", exe) or !p.icon("installer/corfli.ico") or !p.save("installer/corfli.pak") {
+    print("build: {p.error}")
+    exit(1)
+}
+print("  packed {exe} ({ci_size_text(ci_size(exe))}) into installer/corfli.pak ({ci_size_text(ci_size("installer/corfli.pak"))})")
+code := term.run("{corfli} build -w installer/setup.cfl -o {out}")
+if code != 0 {
+    print("build: building the setup failed")
+    exit(1)
+}
+print("  setup: {out} ({ci_size_text(ci_size(out))}), Corfli {version}")

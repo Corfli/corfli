@@ -1,0 +1,74 @@
+// config: settings kept in a text file, one `key = value` a line.
+//
+//     c := read_config("settings.txt")
+//     name := c.get("name", "player")
+//     level := c.get_int("level", 1)
+//     c.set("level", "{level + 1}")
+//     write_file("settings.txt", c.text())
+//
+// Lines starting with # are notes, and a missing file is an empty config.
+// This copy is yours: change it however you like.
+
+struct Config {
+    string[] keys
+    string[] values
+}
+
+fn read_config(string path) -> Config {
+    c := Config()
+    if !file_exists(path) {
+        return c
+    }
+    for line in read_file(path).lines() {
+        t := line.trim()
+        if t.len == 0 or t.starts_with("#") {
+            continue
+        }
+        at := t.find("=")
+        if at < 0 {
+            continue
+        }
+        c.set(t.slice(0, at).trim(), t.slice(at + 1, t.len).trim())
+    }
+    return c
+}
+
+fn Config.get(self, string key, string fallback) -> string {
+    for i in 0..self.keys.len {
+        if self.keys[i] == key {
+            return self.values[i]
+        }
+    }
+    return fallback
+}
+
+fn Config.get_int(self, string key, int fallback) -> int {
+    v := self.get(key, "")
+    if v.is_int() {
+        return int(v)
+    }
+    return fallback
+}
+
+fn Config.has(self, string key) -> bool {
+    return self.keys.contains(key)
+}
+
+fn Config.set(mut self, string key, string value) {
+    for i in 0..self.keys.len {
+        if self.keys[i] == key {
+            self.values[i] = value
+            return
+        }
+    }
+    self.keys.add(key)
+    self.values.add(value)
+}
+
+fn Config.text(self) -> string {
+    out := ""
+    for i in 0..self.keys.len {
+        out += "{self.keys[i]} = {self.values[i]}\n"
+    }
+    return out
+}

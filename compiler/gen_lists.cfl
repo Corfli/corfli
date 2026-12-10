@@ -1,0 +1,1299 @@
+include gen.cfl
+// Lists: runtime routines in machine code, linked in only when used.
+//
+// A list is one pointer to a heap block: [len][capacity][items...]. Each
+// item takes 8 bytes (a string 16: pointer, length). The empty list is a
+// shared zero block that is never written: adding to it makes a real one,
+// and freeing it does nothing (its heap header is 0), so `int[] xs` costs
+// no allocation. A list variable owns its block and its string items.
+
+
+const LS_LEN := 0
+const LS_CAP := 8
+const LS_ITEMS := 16
+
+// rax = the shared empty list.
+fn Gen.lea_empty_list(mut self, int r) {
+    e := self.bss("empty_list", 24)
+    self.a.lea(r, mem_plus(e, 8))
+}
+
+fn Gen.emit_list_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_LISTNEW {
+            // rdi = items, rsi = item size -> rax = a list of that many
+            // (unset) items
+            empty := self.a.label()
+            self.a.test(R_RDI, R_RDI)
+            self.a.jcc(CC_E, empty)
+            self.a.push(R_RDI)
+            self.a.mov(R_RAX, R_RDI)
+            self.a.imul(R_RAX, R_RSI)
+            self.a.lea(R_RDI, mm(R_RAX, LS_ITEMS))
+            self.call_rt(rt(RT_ALLOC))
+            self.a.pop(R_RCX)
+            self.a.store(mm(R_RAX, LS_LEN), R_RCX)
+            self.a.store(mm(R_RAX, LS_CAP), R_RCX)
+            self.a.ret()
+            self.a.bind(empty)
+            self.lea_empty_list(R_RAX)
+            self.a.ret()
+    } else if rt_kind(r) == RT_LISTADD {
+        self.rt_list_add()
+    } else if rt_kind(r) == RT_LISTFREE {
+        self.rt_list_free()
+    } else if rt_kind(r) == RT_LISTCOPY {
+        self.rt_list_copy()
+    } else if rt_kind(r) == RT_LISTCLEAR {
+            // rdi = list, rsi = 1 if it holds strings: empties it, keeping its room
+            self.a.push(R_RBX)
+            self.a.mov(R_RBX, R_RDI)
+            self.free_items(rt(RT_FREE))
+            self.a.store_imm(mm(R_RBX, LS_LEN), 0)
+            self.a.pop(R_RBX)
+            self.a.ret()
+    } else if rt_kind(r) == RT_SBLIST {
+        self.rt_sb_list()
+    } else if rt_kind(r) == RT_LISTSLICE {
+        li := rt_a(r)
+        self.rt_list_slice(li)
+    } else if rt_kind(r) == RT_LISTREPEAT {
+        li := rt_a(r)
+        self.rt_list_repeat(li)
+    } else if rt_kind(r) == RT_LISTREVERSE {
+        size := rt_a(r)
+        self.rt_list_reverse(size)
+    } else if rt_kind(r) == RT_LISTINSERT {
+            // rdi = list, rsi = item size, rdx = index (at most len) ->
+            // rax = the list (it may have moved), rdx = where item
+            // `index` goes; the items from there on moved up one
+            for r in [R_RBX, R_R12, R_R13] {
+                self.a.push(r)
+            }
+            self.a.mov(R_R12, R_RSI)
+            self.a.mov(R_R13, R_RDX)
+            self.call_rt(rt(RT_LISTADD))
+            self.a.mov(R_RBX, R_RAX)
+            // (len - 1 - index) items move up, copied from the end
+            self.a.load(R_RCX, mm(R_RBX, LS_LEN))
+            self.a.dec(R_RCX)
+            self.a.alu(ALU_SUB, R_RCX, R_R13)
+            self.a.imul(R_RCX, R_R12)
+            // from the end, 32 bytes a step, each step loaded before it's
+            // stored (safe going up); a backward rep movsb is a byte at
+            // a time
+            step := self.a.label()
+            eights := self.a.label()
+            bytes := self.a.label()
+            moved := self.a.label()
+            // (rdx: where the new last item goes, the end of what moves)
+            self.a.mov(R_RSI, R_RDX)
+            self.a.lea(R_RDI, mmi(R_RDX, R_R12, 1, 0))
+            self.a.bind(step)
+            self.a.alui(ALU_CMP, R_RCX, 32)
+            self.a.jcc(CC_B, eights)
+            self.a.alui(ALU_SUB, R_RSI, 32)
+            self.a.alui(ALU_SUB, R_RDI, 32)
+            self.a.movdqu_load(0, mm(R_RSI, 0))
+            self.a.movdqu_load(1, mm(R_RSI, 16))
+            self.a.movdqu_store(mm(R_RDI, 16), 1)
+            self.a.movdqu_store(mm(R_RDI, 0), 0)
+            self.a.alui(ALU_SUB, R_RCX, 32)
+            self.a.jmp(step)
+            self.a.bind(eights)
+            self.a.alui(ALU_CMP, R_RCX, 8)
+            self.a.jcc(CC_B, bytes)
+            self.a.alui(ALU_SUB, R_RSI, 8)
+            self.a.alui(ALU_SUB, R_RDI, 8)
+            self.a.load(R_RAX, mm(R_RSI, 0))
+            self.a.store(mm(R_RDI, 0), R_RAX)
+            self.a.alui(ALU_SUB, R_RCX, 8)
+            self.a.jmp(eights)
+            self.a.bind(bytes)
+            self.a.test(R_RCX, R_RCX)
+            self.a.jcc(CC_E, moved)
+            self.a.dec(R_RSI)
+            self.a.dec(R_RDI)
+            self.a.load_u8(R_RAX, mm(R_RSI, 0))
+            self.a.store8(mm(R_RDI, 0), R_RAX)
+            self.a.dec(R_RCX)
+            self.a.jmp(bytes)
+            self.a.bind(moved)
+            self.a.mov(R_RAX, R_R13)
+            self.a.imul(R_RAX, R_R12)
+            self.a.lea(R_RDX, mmi(R_RBX, R_RAX, 1, LS_ITEMS))
+            self.a.mov(R_RAX, R_RBX)
+            for r in [R_R13, R_R12, R_RBX] {
+                self.a.pop(r)
+            }
+            self.a.ret()
+    } else if rt_kind(r) == RT_LISTREMOVE {
+            // rdi = list, rsi = item size, rdx = index (inside the list):
+            // the items after it move down one (the caller read it first)
+            self.a.mov(R_RAX, R_RDX)
+            self.a.imul(R_RAX, R_RSI)
+            self.a.lea(R_R8, mmi(R_RDI, R_RAX, 1, LS_ITEMS))
+            self.a.load(R_RCX, mm(R_RDI, LS_LEN))
+            self.a.dec(R_RCX)
+            self.a.store(mm(R_RDI, LS_LEN), R_RCX)
+            self.a.alu(ALU_SUB, R_RCX, R_RDX)
+            self.a.imul(R_RCX, R_RSI)
+            self.a.mov(R_RDI, R_R8)
+            self.a.lea(R_RSI, mmi(R_R8, R_RSI, 1, 0))
+            // what moves is usually short (a queue taking its first
+            // item): 32 bytes a step, each loaded before it's stored,
+            // which is safe going down; rep movsb for long moves
+            long := self.a.label()
+            step := self.a.label()
+            eights := self.a.label()
+            bytes := self.a.label()
+            done := self.a.label()
+            self.a.alui(ALU_CMP, R_RCX, 2048)
+            self.a.jcc(CC_AE, long)
+            self.a.bind(step)
+            self.a.alui(ALU_CMP, R_RCX, 32)
+            self.a.jcc(CC_B, eights)
+            self.a.movdqu_load(0, mm(R_RSI, 0))
+            self.a.movdqu_load(1, mm(R_RSI, 16))
+            self.a.movdqu_store(mm(R_RDI, 0), 0)
+            self.a.movdqu_store(mm(R_RDI, 16), 1)
+            self.a.alui(ALU_ADD, R_RSI, 32)
+            self.a.alui(ALU_ADD, R_RDI, 32)
+            self.a.alui(ALU_SUB, R_RCX, 32)
+            self.a.jmp(step)
+            self.a.bind(eights)
+            self.a.alui(ALU_CMP, R_RCX, 8)
+            self.a.jcc(CC_B, bytes)
+            self.a.load(R_RAX, mm(R_RSI, 0))
+            self.a.store(mm(R_RDI, 0), R_RAX)
+            self.a.alui(ALU_ADD, R_RSI, 8)
+            self.a.alui(ALU_ADD, R_RDI, 8)
+            self.a.alui(ALU_SUB, R_RCX, 8)
+            self.a.jmp(eights)
+            self.a.bind(bytes)
+            self.a.test(R_RCX, R_RCX)
+            self.a.jcc(CC_E, done)
+            self.a.load_u8(R_RAX, mm(R_RSI, 0))
+            self.a.store8(mm(R_RDI, 0), R_RAX)
+            self.a.inc(R_RSI)
+            self.a.inc(R_RDI)
+            self.a.dec(R_RCX)
+            self.a.jmp(bytes)
+            self.a.bind(long)
+            self.a.rep_movsb()
+            self.a.bind(done)
+            self.a.ret()
+    } else if rt_kind(r) == RT_LISTJOIN {
+        self.rt_list_join()
+    } else if rt_kind(r) == RT_LISTSORT or rt_kind(r) == RT_LISTRADIX or rt_kind(r) == RT_LISTSORTS or rt_kind(r) == RT_LISTSORTF or rt_kind(r) == RT_STRCMP {
+        self.emit_sort_rt(r)
+    } else if rt_kind(r) == RT_LISTFINDINT {
+            // rdi = list, rsi = value, rdx = item size -> rax = the first
+            // equal item's index, or -1 (the low bytes say it: both are
+            // the same type)
+            yes := self.a.label()
+            no := self.a.label()
+            self.a.mov(R_R11, R_RDX)
+            self.a.load(R_RCX, mm(R_RDI, LS_LEN))
+            self.a.lea(R_RDI, mm(R_RDI, LS_ITEMS))
+            self.a.movi(R_R10, 0)
+            if true {
+                // ints (the usual list) four a round, int.longs in a
+                // loop of their own; the other sizes the general way
+                four := self.a.label()
+                eight := self.a.label()
+                tail4 := self.a.label()
+                hit := self.a.label()
+                other := self.a.label()
+                self.a.alui(ALU_CMP, R_R11, 4)
+                self.a.jcc(CC_E, four)
+                self.a.alui(ALU_CMP, R_R11, 8)
+                self.a.jcc(CC_NE, other)
+                self.a.bind(eight)
+                self.a.alu(ALU_CMP, R_R10, R_RCX)
+                self.a.jcc(CC_AE, no)
+                self.a.alu_m(ALU_CMP, R_RSI, mmi(R_RDI, R_R10, 8, 0))
+                self.a.jcc(CC_E, yes)
+                self.a.inc(R_R10)
+                self.a.jmp(eight)
+                self.a.bind(four)
+                self.a.movq_xr(0, R_RSI)
+                self.a.pshufd(0, 0, 0)
+                self.a.mov32(R_R9, R_RSI)
+                wide := self.a.here()
+                self.a.lea(R_RAX, mm(R_R10, 4))
+                self.a.alu(ALU_CMP, R_RAX, R_RCX)
+                self.a.jcc(CC_A, tail4)
+                self.a.movdqu_load(1, mmi(R_RDI, R_R10, 4, 0))
+                self.a.pcmpeqd(1, 0)
+                self.a.pmovmskb(R_RAX, 1)
+                self.a.test(R_RAX, R_RAX)
+                self.a.jcc(CC_NE, hit)
+                self.a.alui(ALU_ADD, R_R10, 4)
+                self.a.jmp(wide)
+                self.a.bind(hit)
+                self.a.bsf(R_RAX, R_RAX)
+                self.a.shr_i(R_RAX, 2)
+                self.a.alu(ALU_ADD, R_RAX, R_R10)
+                self.a.ret()
+                self.a.bind(tail4)
+                self.a.alu(ALU_CMP, R_R10, R_RCX)
+                self.a.jcc(CC_AE, no)
+                self.a.load32(R_R8, mmi(R_RDI, R_R10, 4, 0))
+                self.a.alu(ALU_CMP, R_R8, R_R9)
+                self.a.jcc(CC_E, yes)
+                self.a.inc(R_R10)
+                self.a.jmp(tail4)
+                self.a.bind(other)
+            }
+            self.load_sized_dyn(R_R9, mm(R_RSP, 0), R_R11, false, true)
+            top := self.a.here()
+            self.a.alu(ALU_CMP, R_R10, R_RCX)
+            self.a.jcc(CC_AE, no)
+            self.a.mov(R_RAX, R_R10)
+            self.a.imul(R_RAX, R_R11)
+            self.load_sized_dyn(R_R8, mmi(R_RDI, R_RAX, 1, 0), R_R11, false, false)
+            self.a.alu(ALU_CMP, R_R8, R_R9)
+            self.a.jcc(CC_E, yes)
+            self.a.inc(R_R10)
+            self.a.jmp(top)
+            self.a.bind(yes)
+            self.a.mov(R_RAX, R_R10)
+            self.a.ret()
+            self.a.bind(no)
+            self.a.movi(R_RAX, -1)
+            self.a.ret()
+    } else if rt_kind(r) == RT_LISTFINDSTR {
+            // rdi = list, (rsi, rdx) = string -> rax = the first equal
+            // item's index, or -1
+            done := self.a.label()
+            found := self.a.label()
+            for r in [R_RBX, R_R12, R_R13, R_R14] {
+                self.a.push(r)
+            }
+            self.a.mov(R_RBX, R_RDI)
+            self.a.mov(R_R12, R_RSI)
+            self.a.mov(R_R13, R_RDX)
+            self.a.movi(R_R14, 0)
+            top := self.a.here()
+            self.a.movi(R_RAX, -1)
+            self.a.alu_m(ALU_CMP, R_R14, mm(R_RBX, LS_LEN))
+            self.a.jcc(CC_AE, done)
+            // (StrEq only for an item of the same length whose last
+            // byte matches; length 0 is a match there and then)
+            next := self.a.label()
+            self.a.mov(R_RAX, R_R14)
+            self.a.shl_i(R_RAX, 4)
+            self.a.alu_m(ALU_CMP, R_R13, mmi(R_RBX, R_RAX, 1, LS_ITEMS + 8))
+            self.a.jcc(CC_NE, next)
+            self.a.test(R_R13, R_R13)
+            self.a.jcc(CC_E, found)
+            self.a.load(R_RDI, mmi(R_RBX, R_RAX, 1, LS_ITEMS))
+            self.a.load_u8(R_RCX, mmi(R_RDI, R_R13, 1, -1))
+            self.a.load_u8(R_RDX, mmi(R_R12, R_R13, 1, -1))
+            self.a.alu(ALU_CMP, R_RCX, R_RDX)
+            self.a.jcc(CC_NE, next)
+            self.a.mov(R_RSI, R_R13)
+            self.a.mov(R_RDX, R_R12)
+            self.a.mov(R_RCX, R_R13)
+            self.call_rt(rt(RT_STREQ))
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, found)
+            self.a.bind(next)
+            self.a.inc(R_R14)
+            self.a.jmp(top)
+            self.a.bind(found)
+            self.a.mov(R_RAX, R_R14)
+            self.a.bind(done)
+            for r in [R_R14, R_R13, R_R12, R_RBX] {
+                self.a.pop(r)
+            }
+            self.a.ret()
+    } else {
+        
+    }
+}
+
+// dst = the item at `mem`, `size` (a register: 1, 2, 4 or 8) bytes,
+// sign- or zero-extended. With `from_rsi`, the value comes from rsi
+// instead of memory (it's cut to the size, zero-extended).
+fn Gen.load_sized_dyn(mut self, int dst, Mem mem, int size, bool signed, bool from_rsi) {
+    l1 := self.a.label()
+    l2 := self.a.label()
+    l4 := self.a.label()
+    done := self.a.label()
+    self.a.alui(ALU_CMP, size, 4)
+    self.a.jcc(CC_E, l4)
+    self.a.alui(ALU_CMP, size, 2)
+    self.a.jcc(CC_E, l2)
+    self.a.alui(ALU_CMP, size, 1)
+    self.a.jcc(CC_E, l1)
+    if from_rsi {
+        self.a.mov(dst, R_RSI)
+    } else {
+        self.a.load(dst, mem)
+    }
+    self.a.jmp(done)
+    self.a.bind(l4)
+    if from_rsi {
+        self.a.mov32(dst, R_RSI)
+    } else if signed {
+        self.a.movsxd_m(dst, mem)
+    } else {
+        self.a.load32(dst, mem)
+    }
+    self.a.jmp(done)
+    self.a.bind(l2)
+    if from_rsi {
+        self.a.movzx16(dst, R_RSI)
+    } else {
+        self.a.load_u16(dst, mem)
+        if signed {
+            self.a.movsx16(dst, dst)
+        }
+    }
+    self.a.jmp(done)
+    self.a.bind(l1)
+    if from_rsi {
+        self.a.movzx8(dst, R_RSI)
+    } else {
+        self.a.load_u8(dst, mem)
+    }
+    self.a.bind(done)
+}
+
+fn Gen.rt_list_add(mut self) {
+    // rdi = list, rsi = item size -> rax = the list (it may have moved),
+    // rdx = where the new last item goes (already counted in len)
+    room := self.a.label()
+    at_least := self.a.label()
+    self.a.load(R_RAX, mm(R_RDI, LS_LEN))
+    self.a.alu_m(ALU_CMP, R_RAX, mm(R_RDI, LS_CAP))
+    self.a.jcc(CC_B, room)
+    // full: twice the room, at least 4 items
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.push(R_R13)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.load(R_R13, mm(R_RBX, LS_CAP))
+    self.a.alu(ALU_ADD, R_R13, R_R13)
+    self.a.alui(ALU_CMP, R_R13, 4)
+    self.a.jcc(CC_AE, at_least)
+    self.a.movi(R_R13, 4)
+    self.a.bind(at_least)
+    self.a.mov(R_RDX, R_R13)
+    self.a.imul(R_RDX, R_R12)
+    self.a.alui(ALU_ADD, R_RDX, LS_ITEMS)
+    self.a.load(R_RSI, mm(R_RBX, LS_LEN))
+    self.a.imul(R_RSI, R_R12)
+    self.a.alui(ALU_ADD, R_RSI, LS_ITEMS)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_GROW))
+    self.a.store(mm(R_RAX, LS_CAP), R_R13)
+    self.a.mov(R_RDI, R_RAX)
+    self.a.mov(R_RSI, R_R12)
+    self.a.pop(R_R13)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.bind(room)
+    self.a.load(R_RAX, mm(R_RDI, LS_LEN))
+    self.a.lea(R_RCX, mm(R_RAX, 1))
+    self.a.store(mm(R_RDI, LS_LEN), R_RCX)
+    self.a.imul(R_RAX, R_RSI)
+    self.a.lea(R_RDX, mmi(R_RDI, R_RAX, 1, LS_ITEMS))
+    self.a.mov(R_RAX, R_RDI)
+    self.a.ret()
+}
+
+// Frees the string items of the list in rbx with `free` (Free or
+// WipeFree) if rsi is 1. Keeps rbx.
+fn Gen.free_items(mut self, int.long free) {
+    done := self.a.label()
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_E, done)
+    self.a.push(R_R12)
+    self.a.movi(R_R12, 0)
+    top := self.a.here()
+    end := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R12, mm(R_RBX, LS_LEN))
+    self.a.jcc(CC_AE, end)
+    self.a.mov(R_RAX, R_R12)
+    self.a.shl_i(R_RAX, 4)
+    self.a.load(R_RDI, mmi(R_RBX, R_RAX, 1, LS_ITEMS))
+    self.call_rt(free)
+    self.a.inc(R_R12)
+    self.a.jmp(top)
+    self.a.bind(end)
+    self.a.pop(R_R12)
+    self.a.bind(done)
+}
+
+fn Gen.rt_list_free(mut self) {
+    // rdi = list, rsi = 1 if it holds strings, rdx = 1 to wipe the bytes
+    wipe := self.a.label()
+    self.a.push(R_RBX)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_NE, wipe)
+    self.free_items(rt(RT_FREE))
+    self.a.mov(R_RDI, R_RBX)
+    self.a.pop(R_RBX)
+    free := self.rt_label(rt(RT_FREE))
+    self.a.jmp(free)
+    self.a.bind(wipe)
+    self.free_items(rt(RT_WIPEFREE))
+    self.a.mov(R_RDI, R_RBX)
+    self.a.pop(R_RBX)
+    wf := self.rt_label(rt(RT_WIPEFREE))
+    self.a.jmp(wf)
+}
+
+fn Gen.rt_list_copy(mut self) {
+    // rdi = list, rsi = item size, rdx = 1 if it holds strings -> rax =
+    // a copy with its own strings, exactly as long as needed
+    empty := self.a.label()
+    done := self.a.label()
+    self.a.alui_m(ALU_CMP, mm(R_RDI, LS_LEN), 0)
+    self.a.jcc(CC_E, empty)
+    for r in [R_RBX, R_R12, R_R13, R_R14] {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.mov(R_R13, R_RDX)
+    self.a.load(R_RAX, mm(R_RBX, LS_LEN))
+    self.a.imul(R_RAX, R_R12)
+    self.a.lea(R_RDI, mm(R_RAX, LS_ITEMS))
+    self.call_rt(rt(RT_ALLOC))
+    self.a.mov(R_R14, R_RAX)
+    self.a.load(R_RCX, mm(R_RBX, LS_LEN))
+    self.a.imul(R_RCX, R_R12)
+    self.a.alui(ALU_ADD, R_RCX, LS_ITEMS)
+    self.a.mov(R_RSI, R_RBX)
+    self.a.mov(R_RDI, R_R14)
+    self.a.rep_movsb()
+    self.a.load(R_RAX, mm(R_R14, LS_LEN))
+    self.a.store(mm(R_R14, LS_CAP), R_RAX)
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_E, done)
+    self.a.movi(R_R12, 0)
+    top := self.a.here()
+    self.a.alu_m(ALU_CMP, R_R12, mm(R_R14, LS_LEN))
+    self.a.jcc(CC_AE, done)
+    self.a.mov(R_RAX, R_R12)
+    self.a.shl_i(R_RAX, 4)
+    self.a.load(R_RDI, mmi(R_R14, R_RAX, 1, LS_ITEMS))
+    self.a.load(R_RSI, mmi(R_R14, R_RAX, 1, LS_ITEMS + 8))
+    self.call_rt(rt(RT_STRCOPY))
+    self.a.mov(R_RCX, R_R12)
+    self.a.shl_i(R_RCX, 4)
+    self.a.store(mmi(R_R14, R_RCX, 1, LS_ITEMS), R_RAX)
+    self.a.store(mmi(R_R14, R_RCX, 1, LS_ITEMS + 8), R_RDX)
+    self.a.inc(R_R12)
+    self.a.jmp(top)
+    self.a.bind(done)
+    self.a.mov(R_RAX, R_R14)
+    for r in [R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+    self.a.bind(empty)
+    self.lea_empty_list(R_RAX)
+    self.a.ret()
+}
+
+fn Gen.sb_lit(mut self, int b, string s) {
+    self.a.mov(R_RDI, b)
+    self.lea_lit(R_RSI, s)
+    self.a.movi(R_RDX, blen(s))
+    self.call_rt(rt(RT_SBAPPEND))
+}
+
+fn Gen.rt_sb_list(mut self) {
+    // rdi = string builder, rsi = list, rdx = what it holds (0 signed
+    // number, 1 unsigned, 2 bool, 3 char, 4 string), rcx = item size:
+    // adds "[a, b, c]"
+    for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    self.a.mov(R_R15, R_RCX)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.mov(R_R13, R_RDX)
+    self.a.movi(R_R14, 0)
+    self.sb_lit(R_RBX, "[")
+    top := self.a.here()
+    end := self.a.label()
+    first := self.a.label()
+    next := self.a.label()
+    s := self.a.label()
+    c := self.a.label()
+    b := self.a.label()
+    n := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R14, mm(R_R12, LS_LEN))
+    self.a.jcc(CC_AE, end)
+    self.a.test(R_R14, R_R14)
+    self.a.jcc(CC_E, first)
+    self.sb_lit(R_RBX, ", ")
+    self.a.bind(first)
+    d := self.a.label()
+    self.a.alui(ALU_CMP, R_R13, 5)
+    self.a.jcc(CC_E, d)
+    self.a.alui(ALU_CMP, R_R13, 4)
+    self.a.jcc(CC_E, s)
+    self.a.alui(ALU_CMP, R_R13, 3)
+    self.a.jcc(CC_E, c)
+    self.a.alui(ALU_CMP, R_R13, 2)
+    self.a.jcc(CC_E, b)
+    self.a.jmp(n)
+    // doubles
+    self.a.bind(d)
+    self.a.load(R_RSI, mmi(R_R12, R_R14, 8, LS_ITEMS))
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_SBDOUBLE))
+    self.a.jmp(next)
+    // strings in quotes
+    self.a.bind(s)
+    self.sb_lit(R_RBX, "\"")
+    self.a.mov(R_RAX, R_R14)
+    self.a.shl_i(R_RAX, 4)
+    self.a.load(R_RSI, mmi(R_R12, R_RAX, 1, LS_ITEMS))
+    self.a.load(R_RDX, mmi(R_R12, R_RAX, 1, LS_ITEMS + 8))
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.sb_lit(R_RBX, "\"")
+    self.a.jmp(next)
+    // chars in single quotes
+    self.a.bind(c)
+    self.sb_lit(R_RBX, "'")
+    self.a.load32(R_RSI, mmi(R_R12, R_R14, 4, LS_ITEMS))
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_SBCHAR))
+    self.sb_lit(R_RBX, "'")
+    self.a.jmp(next)
+    self.a.bind(b)
+    f := self.a.label()
+    self.a.load_u8(R_RAX, mmi(R_R12, R_R14, 1, LS_ITEMS))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, f)
+    self.sb_lit(R_RBX, "true")
+    self.a.jmp(next)
+    self.a.bind(f)
+    self.sb_lit(R_RBX, "false")
+    self.a.jmp(next)
+    self.a.bind(n)
+    signed := self.a.label()
+    done := self.a.label()
+    self.a.mov(R_RAX, R_R14)
+    self.a.imul(R_RAX, R_R15)
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_E, signed)
+    self.load_sized_dyn(R_RSI, mmi(R_R12, R_RAX, 1, LS_ITEMS), R_R15, false, false)
+    self.a.jmp(done)
+    self.a.bind(signed)
+    self.load_sized_dyn(R_RSI, mmi(R_R12, R_RAX, 1, LS_ITEMS), R_R15, true, false)
+    self.a.bind(done)
+    self.a.mov(R_RDI, R_RBX)
+    self.a.movi(R_RDX, 1)
+    self.a.alu(ALU_SUB, R_RDX, R_R13)
+    self.call_rt(rt(RT_SBINT))
+    self.a.bind(next)
+    self.a.inc(R_R14)
+    self.a.jmp(top)
+    self.a.bind(end)
+    self.sb_lit(R_RBX, "]")
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.rt_list_join(mut self) {
+    // rdi = string[], (rsi, rdx) = what goes between -> rax, rdx = one string
+    for r in [R_RBX, R_R12, R_R13, R_R14] {
+        self.a.push(r)
+    }
+    self.a.alui(ALU_SUB, R_RSP, 24)
+    for k in 0..3 {
+        self.a.store_imm(mm(R_RSP, 8 * k), 0)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.mov(R_R13, R_RDX)
+    self.a.movi(R_R14, 0)
+    done := self.a.label()
+    first := self.a.label()
+    top := self.a.here()
+    self.a.alu_m(ALU_CMP, R_R14, mm(R_RBX, LS_LEN))
+    self.a.jcc(CC_AE, done)
+    self.a.test(R_R14, R_R14)
+    self.a.jcc(CC_E, first)
+    self.a.mov(R_RDI, R_RSP)
+    self.a.mov(R_RSI, R_R12)
+    self.a.mov(R_RDX, R_R13)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.bind(first)
+    self.a.mov(R_RAX, R_R14)
+    self.a.shl_i(R_RAX, 4)
+    self.a.load(R_RSI, mmi(R_RBX, R_RAX, 1, LS_ITEMS))
+    self.a.load(R_RDX, mmi(R_RBX, R_RAX, 1, LS_ITEMS + 8))
+    self.a.mov(R_RDI, R_RSP)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.inc(R_R14)
+    self.a.jmp(top)
+    self.a.bind(done)
+    self.a.mov(R_RDI, R_RSP)
+    self.call_rt(rt(RT_SBFINISH))
+    self.a.alui(ALU_ADD, R_RSP, 24)
+    for r in [R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+// ---------- sorting and comparing ----------
+
+// What a sort compares: numbers (item size, signed), strings or doubles.
+// Lists of whole numbers this long or longer sort by radix.
+const LS_RADIX_FROM := 64
+
+
+fn Gen.emit_sort_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_STRCMP {
+            // (rdi, rsi) vs (rdx, rcx) -> rax < 0, 0 or > 0, by bytes then
+            // length. Eight bytes a step while both have them (the first
+            // pair that differs is put in reading order and compared as
+            // one number), then byte by byte.
+            by_len := self.a.label()
+            tail := self.a.label()
+            differ := self.a.label()
+            out := self.a.label()
+            self.a.mov(R_R9, R_RSI)
+            self.a.alu(ALU_SUB, R_R9, R_RCX)
+            self.a.alu(ALU_CMP, R_RSI, R_RCX)
+            self.a.cmov(CC_B, R_RCX, R_RSI)
+            wide := self.a.here()
+            self.a.alui(ALU_CMP, R_RCX, 8)
+            self.a.jcc(CC_B, tail)
+            self.a.load(R_RAX, mm(R_RDI, 0))
+            self.a.load(R_R8, mm(R_RDX, 0))
+            self.a.alu(ALU_CMP, R_RAX, R_R8)
+            self.a.jcc(CC_NE, differ)
+            self.a.alui(ALU_ADD, R_RDI, 8)
+            self.a.alui(ALU_ADD, R_RDX, 8)
+            self.a.alui(ALU_SUB, R_RCX, 8)
+            self.a.jmp(wide)
+            self.a.bind(differ)
+            self.a.bswap(R_RAX)
+            self.a.bswap(R_R8)
+            self.a.alu(ALU_CMP, R_RAX, R_R8)
+            self.a.movi(R_RAX, 1)
+            self.a.movi(R_R8, -1)
+            self.a.cmov(CC_B, R_RAX, R_R8)
+            self.a.ret()
+            self.a.bind(tail)
+            self.a.test(R_RCX, R_RCX)
+            self.a.jcc(CC_E, by_len)
+            top := self.a.here()
+            self.a.load_u8(R_RAX, mm(R_RDI, 0))
+            self.a.load_u8(R_R8, mm(R_RDX, 0))
+            self.a.alu(ALU_SUB, R_RAX, R_R8)
+            self.a.jcc(CC_NE, out)
+            self.a.inc(R_RDI)
+            self.a.inc(R_RDX)
+            self.a.dec(R_RCX)
+            self.a.jcc(CC_NE, top)
+            self.a.bind(by_len)
+            self.a.mov(R_RAX, R_R9)
+            self.a.bind(out)
+            self.a.ret()
+    } else if rt_kind(r) == RT_LISTSORT {
+        self.rt_list_sort(false, rt_a(r), rt_b(r) != 0)
+    } else if rt_kind(r) == RT_LISTRADIX {
+        self.rt_list_radix(rt_a(r), rt_b(r) != 0)
+    } else if rt_kind(r) == RT_LISTSORTS {
+        self.merge_sort(true, 0, 0)
+    } else if rt_kind(r) == RT_LISTSORTF {
+        self.rt_list_sort(true, 8, false)
+    }
+}
+
+// dst = the item at `mm`, `size` bytes, sign- or zero-extended.
+fn Gen.load_sized(mut self, int dst, Mem mm, int size, bool signed) {
+    if size == 8 {
+        self.a.load(dst, mm)
+    } else if size == 4 and signed {
+        self.a.movsxd_m(dst, mm)
+    } else if size == 4 {
+        self.a.load32(dst, mm)
+    } else if size == 2 {
+        self.a.load_u16(dst, mm)
+        if signed {
+            self.a.movsx16(dst, dst)
+        }
+    } else {
+        self.a.load_u8(dst, mm)
+    }
+}
+
+fn Gen.rt_list_slice(mut self, int li) {
+    // rdi = list, rsi = from, rdx = to (cut to fit) -> rax = a new list
+    // of those items, with its own strings and structs
+    lt := ty_list(li)
+    item := self.prog.types.elem(lt)
+    size := self.prog.types.elem_size(lt)
+    shift := tz32(size)
+    a_ok := self.a.label()
+    b_ok := self.a.label()
+    empty := self.a.label()
+    out := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14] {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_NS, a_ok)
+    self.a.movi(R_RSI, 0)
+    self.a.bind(a_ok)
+    self.a.load(R_RCX, mm(R_RBX, LS_LEN))
+    self.a.alu(ALU_CMP, R_RDX, R_RCX)
+    self.a.jcc(CC_LE, b_ok)
+    self.a.mov(R_RDX, R_RCX)
+    self.a.bind(b_ok)
+    self.a.alu(ALU_SUB, R_RDX, R_RSI)
+    self.a.jcc(CC_LE, empty)
+    self.a.mov(R_R12, R_RSI)
+    self.a.mov(R_R13, R_RDX)
+    self.a.mov(R_RDI, R_R13)
+    self.a.movi(R_RSI, size)
+    self.call_rt(rt(RT_LISTNEW))
+    self.a.mov(R_R14, R_RAX)
+    self.a.lea(R_RDI, mm(R_R14, LS_ITEMS))
+    self.a.mov(R_RSI, R_R12)
+    self.a.shl_i(R_RSI, shift)
+    self.a.lea(R_RSI, mmi(R_RBX, R_RSI, 1, LS_ITEMS))
+    self.a.mov(R_RCX, R_R13)
+    self.a.shl_i(R_RCX, shift)
+    self.a.rep_movsb()
+    self.own_items(item)
+    self.a.mov(R_RAX, R_R14)
+    self.a.jmp(out)
+    self.a.bind(empty)
+    self.lea_empty_list(R_RAX)
+    self.a.bind(out)
+    for r in [R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+// The r13 items of the new list in r14, copied raw from another list,
+// get strings and structs of their own (uses rbx).
+fn Gen.own_items(mut self, int item) {
+    if item == T_STR or ty_is_struct(item) or ty_is_list(item) {
+        // rbx = item number
+        self.a.movi(R_RBX, 0)
+        top := self.a.here()
+        done := self.a.label()
+        self.a.alu(ALU_CMP, R_RBX, R_R13)
+        self.a.jcc(CC_AE, done)
+        if ty_is_struct(item) {
+            self.a.load(R_RDI, mmi(R_R14, R_RBX, 8, LS_ITEMS))
+            self.call_rt(rt_of(RT_STRUCTCOPY, ty_num(item), 0))
+            self.a.store(mmi(R_R14, R_RBX, 8, LS_ITEMS), R_RAX)
+        } else if ty_is_list(item) {
+            self.a.load(R_RDI, mmi(R_R14, R_RBX, 8, LS_ITEMS))
+            self.copy_list_rdi(item)
+            self.a.store(mmi(R_R14, R_RBX, 8, LS_ITEMS), R_RAX)
+        } else {
+            self.a.mov(R_RCX, R_RBX)
+            self.a.shl_i(R_RCX, 4)
+            self.a.load(R_RDI, mmi(R_R14, R_RCX, 1, LS_ITEMS))
+            self.a.load(R_RSI, mmi(R_R14, R_RCX, 1, LS_ITEMS + 8))
+            self.call_rt(rt(RT_STRCOPY))
+            self.a.mov(R_RCX, R_RBX)
+            self.a.shl_i(R_RCX, 4)
+            self.a.store(mmi(R_R14, R_RCX, 1, LS_ITEMS), R_RAX)
+            self.a.store(mmi(R_R14, R_RCX, 1, LS_ITEMS + 8), R_RDX)
+        }
+        self.a.inc(R_RBX)
+        self.a.jmp(top)
+        self.a.bind(done)
+    }
+}
+
+fn Gen.rt_list_repeat(mut self, int li) {
+    // rdi = list, rsi = n -> rax = a new list of its items n times over,
+    // with strings and structs of its own: one copy, then the copied
+    // part doubled until it's all there
+    lt := ty_list(li)
+    item := self.prog.types.elem(lt)
+    size := self.prog.types.elem_size(lt)
+    shift := tz32(size)
+    empty := self.a.label()
+    out := self.a.label()
+    more := self.a.label()
+    copied := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14] {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.load(R_RCX, mm(R_RBX, LS_LEN))
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_LE, empty)
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, empty)
+    self.a.mov(R_R12, R_RCX)
+    self.a.shl_i(R_R12, shift)
+    self.a.mov(R_R13, R_RCX)
+    self.a.imul(R_R13, R_RSI)
+    self.a.mov(R_RDI, R_R13)
+    self.a.movi(R_RSI, size)
+    self.call_rt(rt(RT_LISTNEW))
+    self.a.mov(R_R14, R_RAX)
+    if size <= 8 {
+        // one item (`[0].repeat(n)`, the usual case): written straight
+        // in, with no reading back of the copy. `rep stos` and `rep movs`
+        // cost a few hundred cycles to start on some processors, so only
+        // a long run of zeros is filled that way.
+        general := self.a.label()
+        fill := self.a.label()
+        self.a.alui(ALU_CMP, R_R12, size)
+        self.a.jcc(CC_NE, general)
+        self.load_sized(R_RAX, mm(R_RBX, LS_ITEMS), size, false)
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_NE, fill)
+        self.a.alui(ALU_CMP, R_R13, 4096 / size)
+        self.a.jcc(CC_B, fill)
+        self.a.lea(R_RDI, mm(R_R14, LS_ITEMS))
+        self.a.mov(R_RCX, R_R13)
+        if size > 1 {
+            self.a.shl_i(R_RCX, shift)
+        }
+        self.a.rep_stosb()
+        self.a.jmp(copied)
+        self.a.bind(fill)
+        self.a.movi(R_RCX, 0)
+        if size < 8 {
+            // narrow items: the item copied across a word, 8 bytes a
+            // store while a whole word fits (rdx = bytes, rcx = bytes
+            // done), then one item at a time
+            words := self.a.label()
+            wdone := self.a.label()
+            if size == 1 {
+                self.a.movi(R_R8, 0x0101010101010101)
+            } else if size == 2 {
+                self.a.movi(R_R8, 0x0001000100010001)
+            } else {
+                self.a.movi(R_R8, 0x0000000100000001)
+            }
+            self.a.imul(R_RAX, R_R8)
+            self.a.mov(R_RDX, R_R13)
+            if size > 1 {
+                self.a.shl_i(R_RDX, shift)
+            }
+            self.a.bind(words)
+            self.a.alui(ALU_CMP, R_RDX, 8)
+            self.a.jcc(CC_B, wdone)
+            self.a.store(mmi(R_R14, R_RCX, 1, LS_ITEMS), R_RAX)
+            self.a.alui(ALU_ADD, R_RCX, 8)
+            self.a.alui(ALU_SUB, R_RDX, 8)
+            self.a.jmp(words)
+            self.a.bind(wdone)
+            // rcx: bytes done -> items done
+            if size > 1 {
+                self.a.shr_i(R_RCX, shift)
+            }
+            self.a.alu(ALU_CMP, R_RCX, R_R13)
+            self.a.jcc(CC_AE, copied)
+        }
+        top := self.a.here()
+        self.store_sized(mmi(R_R14, R_RCX, size, LS_ITEMS), R_RAX, size)
+        self.a.inc(R_RCX)
+        self.a.alu(ALU_CMP, R_RCX, R_R13)
+        self.a.jcc(CC_B, top)
+        self.a.jmp(copied)
+        self.a.bind(general)
+    }
+    self.a.lea(R_RDI, mm(R_R14, LS_ITEMS))
+    self.a.lea(R_RSI, mm(R_RBX, LS_ITEMS))
+    self.a.mov(R_RCX, R_R12)
+    self.a.rep_movsb()
+    // rdx = bytes there so far, r8 = all of them
+    self.a.mov(R_RDX, R_R12)
+    self.a.mov(R_R8, R_R13)
+    self.a.shl_i(R_R8, shift)
+    self.a.bind(more)
+    self.a.alu(ALU_CMP, R_RDX, R_R8)
+    self.a.jcc(CC_AE, copied)
+    self.a.mov(R_RCX, R_R8)
+    self.a.alu(ALU_SUB, R_RCX, R_RDX)
+    self.a.alu(ALU_CMP, R_RCX, R_RDX)
+    self.a.cmov(CC_A, R_RCX, R_RDX)
+    self.a.lea(R_RSI, mm(R_R14, LS_ITEMS))
+    self.a.lea(R_RDI, mmi(R_R14, R_RDX, 1, LS_ITEMS))
+    self.a.alu(ALU_ADD, R_RDX, R_RCX)
+    self.a.rep_movsb()
+    self.a.jmp(more)
+    self.a.bind(copied)
+    self.own_items(item)
+    self.a.mov(R_RAX, R_R14)
+    self.a.jmp(out)
+    self.a.bind(empty)
+    self.lea_empty_list(R_RAX)
+    self.a.bind(out)
+    for r in [R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.rt_list_reverse(mut self, int size) {
+    // rdi = list: turns its items around, where they are
+    done := self.a.label()
+    self.a.load(R_RCX, mm(R_RDI, LS_LEN))
+    self.a.alui(ALU_CMP, R_RCX, 2)
+    self.a.jcc(CC_B, done)
+    self.a.lea(R_RSI, mm(R_RDI, LS_ITEMS))
+    self.a.dec(R_RCX)
+    self.a.shl_i(R_RCX, tz32(size))
+    self.a.lea(R_RDX, mmi(R_RSI, R_RCX, 1, 0))
+    top := self.a.here()
+    self.a.alu(ALU_CMP, R_RSI, R_RDX)
+    self.a.jcc(CC_AE, done)
+    o := 0
+    while o < size {
+        w := min(size, 8)
+        self.load_sized(R_R8, mm(R_RSI, o), w, false)
+        self.load_sized(R_R9, mm(R_RDX, o), w, false)
+        self.store_sized(mm(R_RSI, o), R_R9, w)
+        self.store_sized(mm(R_RDX, o), R_R8, w)
+        o += 8
+    }
+    self.a.alui(ALU_ADD, R_RSI, size)
+    self.a.alui(ALU_SUB, R_RDX, size)
+    self.a.jmp(top)
+    self.a.bind(done)
+    self.a.ret()
+}
+
+fn Gen.store_sized(mut self, Mem mm, int src, int size) {
+    if size == 8 {
+        self.a.store(mm, src)
+    } else if size == 4 {
+        self.a.store32(mm, src)
+    } else if size == 2 {
+        self.a.store16(mm, src)
+    } else {
+        self.a.store8(mm, src)
+    }
+}
+
+// Jumps to `yes` if double xmm0 comes before xmm1 when sorting: by
+// value, with nan after every number.
+fn Gen.sort_less_f64(mut self, int yes) {
+    nan := self.a.label()
+    no := self.a.label()
+    self.a.ucomisd(1, 0)
+    self.a.jcc(CC_P, nan)
+    self.a.jcc(CC_A, yes)
+    self.a.jmp(no)
+    // one of them is nan: xmm0 comes first if it's the number
+    self.a.bind(nan)
+    self.a.ucomisd(0, 0)
+    self.a.jcc(CC_NP, yes)
+    self.a.bind(no)
+}
+
+// Jumps to `yes` if item i comes before item j (items at rbx): doubles
+// (dbl) or numbers of `size` bytes.
+fn Gen.item_less(mut self, bool dbl, int size, bool signed, int i, int j, int yes) {
+    if dbl {
+        self.a.load(R_R9, mmi(R_RBX, i, 8, 0))
+        self.a.load(R_R10, mmi(R_RBX, j, 8, 0))
+        self.a.movq_xr(0, R_R9)
+        self.a.movq_xr(1, R_R10)
+        self.sort_less_f64(yes)
+    } else {
+        self.load_sized(R_R9, mmi(R_RBX, i, size, 0), size, signed)
+        self.load_sized(R_R10, mmi(R_RBX, j, size, 0), size, signed)
+        self.a.alu(ALU_CMP, R_R9, R_R10)
+        cc := CC_B
+        if signed {
+            cc = CC_L
+        }
+        self.a.jcc(cc, yes)
+    }
+}
+
+// Swaps items i and j (items at rbx).
+fn Gen.item_swap(mut self, bool dbl, int size_in, int i, int j) {
+    size := size_in
+    if dbl {
+        size = 8
+    }
+    self.load_sized(R_R10, mmi(R_RBX, i, size, 0), size, false)
+    self.load_sized(R_R11, mmi(R_RBX, j, size, 0), size, false)
+    self.store_sized(mmi(R_RBX, i, size, 0), R_R11, size)
+    self.store_sized(mmi(R_RBX, j, size, 0), R_R10, size)
+}
+
+// Turns list rdi's doubles into keys that sort as unsigned numbers
+// (to_keys), or back. Keeps rdi.
+fn Gen.double_keys(mut self, bool to_keys) {
+    top := self.a.label()
+    done := self.a.label()
+    neg := self.a.label()
+    put := self.a.label()
+    self.a.load(R_RCX, mm(R_RDI, LS_LEN))
+    self.a.lea(R_RSI, mm(R_RDI, LS_ITEMS))
+    self.a.movi(R_R8, -9223372036854775807 - 1)
+    self.a.bind(top)
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, done)
+    self.a.load(R_RAX, mm(R_RSI, 0))
+    self.a.test(R_RAX, R_RAX)
+    // a negative double, or a key that was a positive one: flip the sign
+    // bit only; else all of it
+    cc := CC_NS
+    if to_keys {
+        cc = CC_S
+    }
+    self.a.jcc(cc, neg)
+    self.a.alu(ALU_XOR, R_RAX, R_R8)
+    self.a.jmp(put)
+    self.a.bind(neg)
+    self.a.not_r(R_RAX)
+    self.a.bind(put)
+    self.a.store(mm(R_RSI, 0), R_RAX)
+    self.a.alui(ALU_ADD, R_RSI, 8)
+    self.a.dec(R_RCX)
+    self.a.jmp(top)
+    self.a.bind(done)
+}
+
+// rdi = list of numbers: sorted where it is, smallest first (radix sort
+// from 64 items; fewer: heapsort); one copy of this per item size and
+// kind a program sorts (strings: merge_sort)
+fn Gen.rt_list_sort(mut self, bool dbl, int size, bool signed) {
+    done := self.a.label()
+    sift := self.a.label()
+    // whole numbers, 64 or more: radix sort
+    if !dbl {
+        radix := self.rt_label(rt_of(RT_LISTRADIX, size, int(signed)))
+        self.a.alui_m(ALU_CMP, mm(R_RDI, LS_LEN), LS_RADIX_FROM)
+        self.a.jcc(CC_AE, radix)
+    }
+    // doubles, 64 or more: radix sort too, of keys that order like the
+    // numbers do, turned back after
+    if dbl {
+        few := self.a.label()
+        self.a.alui_m(ALU_CMP, mm(R_RDI, LS_LEN), LS_RADIX_FROM)
+        self.a.jcc(CC_B, few)
+        self.a.push(R_RDI)
+        self.double_keys(true)
+        self.a.load(R_RDI, mm(R_RSP, 0))
+        self.call_rt(rt_of(RT_LISTRADIX, 8, 0))
+        self.a.pop(R_RDI)
+        self.double_keys(false)
+        self.a.ret()
+        self.a.bind(few)
+    }
+    for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    self.a.lea(R_RBX, mm(R_RDI, LS_ITEMS))
+    self.a.load(R_R12, mm(R_RDI, LS_LEN))
+    self.a.alui(ALU_CMP, R_R12, 2)
+    self.a.jcc(CC_B, done)
+    // make a heap: sift down every parent, the last one first
+    self.a.mov(R_R13, R_R12)
+    self.a.shr_i(R_R13, 1)
+    build := self.a.here()
+    built := self.a.label()
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_E, built)
+    self.a.dec(R_R13)
+    self.a.mov(R_R14, R_R13)
+    self.a.mov(R_R15, R_R12)
+    self.a.call(sift)
+    self.a.jmp(build)
+    self.a.bind(built)
+    // move the largest to the end, one at a time
+    self.a.mov(R_R13, R_R12)
+    take := self.a.here()
+    self.a.dec(R_R13)
+    self.a.jcc(CC_E, done)
+    self.a.movi(R_R14, 0)
+    self.item_swap(dbl, size, R_R14, R_R13)
+    self.a.mov(R_R15, R_R13)
+    self.a.call(sift)
+    self.a.jmp(take)
+    self.a.bind(done)
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+    // sift item r14 down the heap of the first r15 items
+    self.a.bind(sift)
+    back := self.a.label()
+    no_right := self.a.label()
+    pick_right := self.a.label()
+    down := self.a.label()
+    top := self.a.here()
+    self.a.lea(R_RCX, mmi(R_R14, R_R14, 1, 1))
+    self.a.alu(ALU_CMP, R_RCX, R_R15)
+    self.a.jcc(CC_AE, back)
+    self.a.lea(R_RDX, mm(R_RCX, 1))
+    self.a.alu(ALU_CMP, R_RDX, R_R15)
+    self.a.jcc(CC_AE, no_right)
+    self.item_less(dbl, size, signed, R_RCX, R_RDX, pick_right)
+    self.a.jmp(no_right)
+    self.a.bind(pick_right)
+    self.a.mov(R_RCX, R_RDX)
+    self.a.bind(no_right)
+    self.item_less(dbl, size, signed, R_R14, R_RCX, down)
+    self.a.bind(back)
+    self.a.ret()
+    self.a.bind(down)
+    self.item_swap(dbl, size, R_R14, R_RCX)
+    self.a.mov(R_R14, R_RCX)
+    self.a.jmp(top)
+}
+
+fn Gen.radix_load(mut self, int size, int d, Mem m) {
+    if size == 1 {
+        self.a.load_u8(d, m)
+    } else if size == 2 {
+        self.a.load_u16(d, m)
+    } else if size == 4 {
+        self.a.load32(d, m)
+    } else {
+        self.a.load(d, m)
+    }
+}
+
+fn Gen.radix_store(mut self, int size, Mem m, int s) {
+    if size == 1 {
+        self.a.store8(m, s)
+    } else if size == 2 {
+        self.a.store16(m, s)
+    } else if size == 4 {
+        self.a.store32(m, s)
+    } else {
+        self.a.store(m, s)
+    }
+}
+
+// rdx = byte b of rax (with the sign flip for a signed top byte)
+fn Gen.radix_digit(mut self, int sz, bool signed, int b) {
+    self.a.mov(R_RDX, R_RAX)
+    if b > 0 {
+        self.a.shr_i(R_RDX, 8 * b)
+    }
+    self.a.movzx8(R_RDX, R_RDX)
+    if signed and b == sz - 1 {
+        self.a.alui32(ALU_XOR, R_RDX, 0x80)
+    }
+}
+
+// rdi = list of whole numbers (`size` bytes each), 64 or more: sorted
+// where it is, smallest first, by LSD radix sort.
+fn Gen.rt_list_radix(mut self, int size, bool signed) {
+    sz := size
+    hist_bytes := sz * 256 * 8
+    for r in [R_RBX, R_RBP, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    self.a.lea(R_RBX, mm(R_RDI, LS_ITEMS))
+    self.a.load(R_R12, mm(R_RDI, LS_LEN))
+    // one block: the counts, then a buffer as big as the items
+    self.a.mov(R_RDI, R_R12)
+    if size > 1 {
+        self.a.shl_i(R_RDI, tz32(size))
+    }
+    self.a.alui(ALU_ADD, R_RDI, hist_bytes)
+    self.call_rt(rt(RT_ALLOC))
+    self.a.mov(R_R13, R_RAX)
+    self.a.lea(R_R14, mm(R_RAX, hist_bytes))
+    self.a.mov(R_RDI, R_R13)
+    self.a.movi(R_RCX, hist_bytes)
+    self.a.movi(R_RAX, 0)
+    self.a.rep_stosb()
+    // count every byte of every item
+    if self.a.m32 and sz <= 4 {
+        // (32-bit x86: in real registers)
+        self.a.m32_radix_count(sz, signed)
+    } else {
+        self.a.movi(R_RCX, 0)
+        count := self.a.here()
+        self.radix_load(size, R_RAX, mmi(R_RBX, R_RCX, size, 0))
+        for b in 0..sz {
+            self.radix_digit(sz, signed, b)
+            self.a.inc_m(mmi(R_R13, R_RDX, 8, b * 2048))
+        }
+        self.a.inc(R_RCX)
+        self.a.alu(ALU_CMP, R_RCX, R_R12)
+        self.a.jcc(CC_B, count)
+    }
+    // r15 = where the items are now, rbp = where they go
+    self.a.mov(R_R15, R_RBX)
+    self.a.mov(R_RBP, R_R14)
+    for b in 0..sz {
+        skip := self.a.label()
+        // a byte every item has the same: nothing to do
+        self.radix_load(size, R_RAX, mm(R_R15, 0))
+        self.radix_digit(sz, signed, b)
+        self.a.alu_m(ALU_CMP, R_R12, mmi(R_R13, R_RDX, 8, b * 2048))
+        self.a.jcc(CC_E, skip)
+        // counts -> where each byte's items start
+        self.a.movi(R_RCX, 0)
+        self.a.movi(R_RDX, 0)
+        sum := self.a.here()
+        self.a.load(R_RAX, mmi(R_R13, R_RCX, 8, b * 2048))
+        self.a.store(mmi(R_R13, R_RCX, 8, b * 2048), R_RDX)
+        self.a.alu(ALU_ADD, R_RDX, R_RAX)
+        self.a.inc(R_RCX)
+        self.a.alui(ALU_CMP, R_RCX, 256)
+        self.a.jcc(CC_B, sum)
+        // each item to its place
+        if self.a.m32 and sz <= 4 {
+            self.a.m32_radix_put(sz, signed, b)
+        } else {
+            self.a.movi(R_RCX, 0)
+            put := self.a.here()
+            self.radix_load(size, R_RAX, mmi(R_R15, R_RCX, size, 0))
+            self.radix_digit(sz, signed, b)
+            self.a.load(R_R8, mmi(R_R13, R_RDX, 8, b * 2048))
+            self.a.lea(R_R9, mm(R_R8, 1))
+            self.a.store(mmi(R_R13, R_RDX, 8, b * 2048), R_R9)
+            self.radix_store(size, mmi(R_RBP, R_R8, size, 0), R_RAX)
+            self.a.inc(R_RCX)
+            self.a.alu(ALU_CMP, R_RCX, R_R12)
+            self.a.jcc(CC_B, put)
+        }
+        // the buffer is where they are now
+        self.a.mov(R_RAX, R_R15)
+        self.a.mov(R_R15, R_RBP)
+        self.a.mov(R_RBP, R_RAX)
+        self.a.bind(skip)
+    }
+    // back into the list if they ended in the buffer
+    home := self.a.label()
+    self.a.alu(ALU_CMP, R_R15, R_RBX)
+    self.a.jcc(CC_E, home)
+    self.a.mov(R_RDI, R_RBX)
+    self.a.mov(R_RSI, R_R15)
+    self.a.mov(R_RCX, R_R12)
+    if size > 1 {
+        self.a.shl_i(R_RCX, tz32(size))
+    }
+    self.a.rep_movsb()
+    self.a.bind(home)
+    self.a.mov(R_RDI, R_R13)
+    self.call_rt(rt(RT_FREE))
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBP, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}

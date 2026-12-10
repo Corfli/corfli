@@ -1,0 +1,20 @@
+{"noa": 13, "dan": 16, "tal": 9} 3 13 true false true
+-1 2 ["noa", "dan", "tal"] [13, 16, 9]
+noa
+dan
+tal
+noa is 13
+dan is 16
+tal is 9
+{"noa": 13, "tal": 9} 2
+1000 n999 none true
+143
+{red: 3, green: 5}
+{"a": P(x = 1, tags = ["t"])} 1
+{'a': [1, 2]}
+Reg(names = {"k": 3}, n = 0) 3
+{"a": 3, "b": 2, "c": 1}
+{1: "one", 2: "two"} two
+{1099511627776: 5, -3: 6} 6
+599994 true
+50000 v49999

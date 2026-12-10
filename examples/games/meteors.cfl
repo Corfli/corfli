@@ -1,0 +1,105 @@
+// Meteors: fly left and right (arrow keys, or A and D) and don't get hit.
+// It gets faster. Space starts over.
+include modules/corgame
+
+struct Rock {
+    double x
+    double y
+    double speed
+    int size
+}
+
+g := game_open(240, 300, "Meteors", zoom = 2)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+ship := sprite([
+    "....#....",
+    "...###...",
+    "...#o#...",
+    "..#####..",
+    ".###o###.",
+    "#########",
+    "#.#...#.#",
+], ".#o", [-1, rgb(200, 210, 235), rgb(90, 190, 255)])
+
+Rock[] rocks := []
+int[] stars := []
+for i in 0..40 {
+    stars.add(random(0, 239))
+    stars.add(random(0, 299))
+}
+x := 110.0
+alive := true
+time := 0.0
+best := 0.0
+spawn := 0.0
+
+while g.running() {
+    if !alive and g.pressed("space") {
+        rocks.clear()
+        x = 110.0
+        alive = true
+        time = 0.0
+        spawn = 0.0
+    }
+    if alive {
+        if g.key("left") or g.key("a") {
+            x -= 170 * g.dt
+        }
+        if g.key("right") or g.key("d") {
+            x += 170 * g.dt
+        }
+        x = max(0.0, min(x, 222.0))
+        time += g.dt
+        best = max(best, time)
+        spawn -= g.dt
+        if spawn <= 0 {
+            // more of them, and faster, as time goes on
+            spawn = max(0.12, 0.6 - time * 0.012)
+            rocks.add(Rock(x = double(random(0, 230)), y = -12.0, speed = 70 + time * 4 + random(0, 60), size = random(3, 8)))
+        }
+        i := 0
+        while i < rocks.len {
+            rocks[i].y += rocks[i].speed * g.dt
+            r := rocks[i]
+            // close enough to the ship's middle: hit
+            ddx := r.x - (x + 9)
+            ddy := r.y - 272
+            if ddx * ddx + ddy * ddy < double((r.size + 6) * (r.size + 6)) {
+                alive = false
+            }
+            if r.y > 320 {
+                rocks.remove(i)
+            } else {
+                i++
+            }
+        }
+    }
+
+    g.fill(rgb(8, 9, 20))
+    for i in 0..40 {
+        sy := (stars[2 * i + 1] + g.frame * (1 + i % 3)) % 300
+        g.pixel(stars[2 * i], sy, rgb(90 + i * 3, 90 + i * 3, 120 + i * 3))
+    }
+    for r in rocks {
+        g.circle(int(r.x), int(r.y), r.size, rgb(150, 130, 110))
+        g.circle(int(r.x) - 1, int(r.y) - 1, r.size / 2, rgb(185, 165, 140))
+    }
+    if alive {
+        g.draw(ship, int(x), 262, 2)
+        if g.frame % 4 < 2 {
+            g.rect(int(x) + 7, 276, 4, 4, rgb(255, 170, 60))
+        }
+    }
+    g.text("{time:.1} s", 4, 2, rgb(230, 230, 240))
+    g.text("best {best:.1}", 160, 2, rgb(130, 135, 165))
+    if !alive {
+        g.text("hit!", 120 - text_width("hit!", 3) / 2, 110, rgb(255, 120, 100), 3)
+        g.text("space: again", 84, 160, rgb(150, 155, 180))
+    }
+    g.show()
+    g.tick(60)
+}

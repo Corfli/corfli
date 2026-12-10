@@ -1,0 +1,19 @@
+// each part of `a, b := f()` is handed over, not copied
+struct P { string name; int[] xs }
+fn two(int n) -> (string, P, int[], int) {
+    p := P(name = "p{n}", xs = [n, n + 1])
+    return "s{n}", p, [1, 2, n], n * 2
+}
+fn opt(int n) -> (int?, string) {
+    return n, "x" + "{n}"
+}
+total := 0
+for i in 0..20000 {
+    a, p, xs, k := two(i)
+    _, q, _, _ := two(i + 1)
+    o, t := opt(i)
+    total += a.len + p.xs[1] + xs[2] + k + q.name.len + o.value + t.len
+}
+print(total)
+a, p, xs, k := two(7)
+print(a, p, xs, k)

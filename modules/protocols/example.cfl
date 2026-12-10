@@ -1,0 +1,46 @@
+include modules/protocols
+
+// A WebSocket server and a client that talks to it, both in this program
+// (the server runs on another core). Nothing leaves the computer.
+fn shout_server(Socket listening) -> int {
+    listener := listening
+    v := http_accept(listener, 5000)
+    guest := ws_accept(v)
+    count := 0
+    while guest.open {
+        data := guest.receive()
+        if !guest.open {
+            break
+        }
+        count += 1
+        if guest.binary {
+            guest.send_bytes(data.reversed())
+        } else {
+            guest.send(net_text(data).upper())
+        }
+    }
+    listener.close()
+    return count
+}
+
+server := http_listen(0, "127.0.0.1")
+worker := thread shout_server(server)
+
+ws := ws_connect("ws://127.0.0.1:{server.port}/chat")
+print("connected:", ws.open)
+ws.send("hello")
+print(ws.read())
+ws.send("x".repeat(70000))
+print(ws.read().len)
+ws.send_bytes([1, 2, 3])
+print(ws.receive(), ws.binary)
+ws.close()
+print("messages the server got:", await worker)
+
+print(time_text(0), "/", time_text(1767225600))
+
+// These reach out to the internet, so they're left for you to try:
+//     print(time_text(ntp_time()))
+//     print(whois("example.com"))
+//     print(port_open("example.com", 443))
+//     ws := ws_connect("wss://echo.websocket.org/")

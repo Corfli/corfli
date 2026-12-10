@@ -1,0 +1,37 @@
+fn divmod(int a, int b) -> (int, int) {
+    return a / b, a % b
+}
+fn parse(string s) -> (string, int[], bool) {
+    parts := s.split("=")
+    if parts.len < 2 {
+        return s, [], false
+    }
+    return parts[0], [int(x) for x in parts[1].split(",")], true
+}
+fn guess(int n) {
+    if n > 5 {
+        return "big", n * 2
+    }
+    return "small", n
+}
+q, r := divmod(17, 5)
+print(q, r)
+name, nums, ok := parse("xs=1,2,3")
+print(name, nums, ok)
+name, nums, ok := parse("nothing")
+print(name, nums, ok)
+label, _ := guess(9)
+_, twice := guess(2)
+print(label, twice, divmod(9, 4), guess(7))
+struct S { int n }
+fn S.both(self) -> (S, string) {
+    return S(n = self.n + 1), "s{self.n}"
+}
+s2, text := S(n = 4).both()
+print(s2, text)
+total := 0
+for i in 1..4 {
+    a, b := divmod(100, i)
+    total += a + b
+}
+print(total)

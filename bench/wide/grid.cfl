@@ -1,0 +1,39 @@
+n := 200
+int[][] g := []
+for y in 0..n {
+    int[] row := []
+    for x in 0..n {
+        v := 0
+        if (x * 7 + y * 13) % 3 == 0 { v = 1 }
+        row.add(v)
+    }
+    g.add(row)
+}
+for step in 0..30 {
+    int[][] next := []
+    for y in 0..n {
+        int[] row := []
+        for x in 0..n {
+            c := 0
+            for dy in -1 to 1 {
+                for dx in -1 to 1 {
+                    if dx != 0 or dy != 0 {
+                        yy := (y + dy + n) % n
+                        xx := (x + dx + n) % n
+                        c += g[yy][xx]
+                    }
+                }
+            }
+            v := 0
+            if c == 3 or (c == 2 and g[y][x] == 1) { v = 1 }
+            row.add(v)
+        }
+        next.add(row)
+    }
+    g = next
+}
+alive := 0
+for row in g {
+    alive += row.sum()
+}
+print(alive)

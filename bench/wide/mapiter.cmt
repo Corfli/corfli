@@ -1,0 +1,14 @@
+use basic, map
+fun main() {
+    m = {"k0": 0}
+    for (i in 0 to 50000) {
+        m["k{i}"] = i
+    }
+    total = 0
+    for (r in 0 to 40) {
+        for (k in m) {
+            total += m[k] + len(k)
+        }
+    }
+    printl(total)
+}

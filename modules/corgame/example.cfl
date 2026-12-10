@@ -1,0 +1,69 @@
+include modules/corgame
+
+// A ball that bounces around, and a paddle you move with the arrow keys
+// (or A and D). Escape, or closing the window, ends it.
+g := game_open(320, 200, "corgame: bounce", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+ball := sprite([
+    ".####.",
+    "######",
+    "##oo##",
+    "##oo##",
+    "######",
+    ".####.",
+], ".#o", [-1, rgb(255, 200, 60), rgb(255, 255, 255)])
+
+x := 160.0
+y := 60.0
+vx := 90.0
+vy := 70.0
+paddle := 140
+hits := 0
+
+while g.running() {
+    if g.pressed("escape") {
+        g.close()
+    }
+    if g.key("left") or g.key("a") {
+        paddle -= 3
+    }
+    if g.key("right") or g.key("d") {
+        paddle += 3
+    }
+    paddle = max(0, min(paddle, g.width - 40))
+
+    x += vx * g.dt
+    y += vy * g.dt
+    if x < 0 or x > g.width - 6 {
+        vx = -vx
+        x = max(0.0, min(x, double(g.width - 6)))
+    }
+    if y < 12 {
+        vy = -vy
+        y = 12.0
+    }
+    if y > 180 and y < 186 and vy > 0 and x + 6 > paddle and x < paddle + 40 {
+        vy = -vy * 1.05
+        vx *= 1.05
+        hits++
+    }
+    if y > g.height {
+        x = 160.0
+        y = 60.0
+        vx = 90.0
+        vy = 70.0
+        hits = 0
+    }
+
+    g.fill(rgb(18, 22, 40))
+    g.rect(0, 11, g.width, 1, rgb(70, 80, 120))
+    g.text("hits {hits}", 4, 0, rgb(230, 230, 240))
+    g.rect(paddle, 186, 40, 5, rgb(120, 200, 255))
+    g.draw(ball, int(x), int(y))
+    g.show()
+    g.tick(60)
+}

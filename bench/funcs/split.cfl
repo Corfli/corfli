@@ -1,0 +1,7 @@
+s := "alpha,beta,gamma,delta,epsilon,".repeat(20000)
+total := 0
+for i in 0..40 {
+    parts := s.split(",")
+    total += parts.len + parts.join(";").len
+}
+print(total)

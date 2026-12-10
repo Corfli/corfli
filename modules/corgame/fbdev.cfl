@@ -1,0 +1,708 @@
+// corgame with no window system: the picture goes straight to the Linux
+// framebuffer (/dev/fb0) and the keys come from the input devices
+// (/dev/input/event*). That's what retro handhelds running Linux have
+// (muOS, Knulli, ROCKNIX... on Anbernic, TrimUI, Miyoo): build with
+// `corfli build -t handheld`. Used whenever there's no X display, or
+// when CORFLI_FB names the framebuffer to use.
+//
+// The picture is stretched to fill the screen (keeping its shape) and put
+// in the middle. Select and Start held together, or Menu held, close the
+// game, so that every game can be left. The buttons are keys: the D-pad and the left stick are
+// "up" "down" "left" "right"; the face buttons "a" "b" "x" "y" by their
+// labels on a Nintendo-style pad (A on the right); "l" "r" "l2" "r2"
+// "select" "start" "menu". So that games made for a keyboard work as they
+// are, A is "space" too, Start "enter", Select "tab" and Menu "escape".
+
+include corgame.cfl
+
+struct CgFb {
+    int.long fd := -1
+    int.long tty := -1
+    // the screen: its size, bytes per pixel and per row, and where in
+    // the framebuffer what's shown starts
+    int sw
+    int sh
+    int bytes
+    int stride
+    int.long start
+    // where each color's bits go in a pixel
+    int r_at
+    int r_bits
+    int g_at
+    int g_bits
+    int b_at
+    int b_bits
+    // where the picture goes, and how big each of its pixels is shown
+    int x0
+    int y0
+    // the picture's size on the screen, which of its columns each screen
+    // column shows, and one screen row of it
+    int dw
+    int dh
+    int[] xmap
+    byte[] line
+    // (the same row as whole pixels, when the screen takes them as they are)
+    int[] wide
+    // a second row and the two mixed, for screen rows that fall between
+    // two of the picture's rows; and which row of the picture each holds
+    int[] wide2
+    int[] mix
+    int row1 := -1
+    int row2 := -1
+    bool cleared
+    // two or three screens' worth of framebuffer: each frame is drawn on
+    // one that isn't shown, then the screen is switched to it (no
+    // tearing). With three, never on the one shown just before either:
+    // a driver may keep showing that one until the next refresh.
+    byte[] vinfo
+    // (the screen's settings as they were, put back when the game closes)
+    byte[] vinfo_was
+    int pages := 1
+    int page
+    // when the last switch came back (the screen's refresh), how long one
+    // refresh is (from the screen's timings), and how far into a refresh
+    // the next switch is asked for, in hundredths (0: as soon as the frame
+    // is drawn, which is right when nothing else draws to the screen;
+    // CORFLI_FB_PHASE sets it, for a driver that wants it late)
+    int.long flipped
+    int.long period := 16600000
+    int phase
+    // pixels are already as the screen takes them (32 bits, red high)
+    bool plain
+    // this device's own button codes and their names ("a,space"), when
+    // its system says them (muOS); none: the usual gamepad codes
+    int[] codes
+    string[] names
+    // the left stick's axes
+    int axis_x
+    int axis_y := 1
+    bool sel
+    bool start_held
+    // the input devices, and each one's stick: the middle and half its
+    // range, for x then y (half 0: no stick)
+    int.long[] inputs
+    int[] sticks
+    int ev_size
+    // the D-pad (hat) and the stick: -1, 0 or 1 each way
+    int hat_x
+    int hat_y
+    int stick_x
+    int stick_y
+}
+
+fn cg_cstr(string s) -> byte[] {
+    byte[] out := []
+    for c in s {
+        out.add(byte(int(c) & 255))
+    }
+    out.add(0)
+    return out
+}
+
+fn cg_get32s(byte[] b, int at) -> int {
+    v := cg_get32(b, at)
+    if v >= 0x80000000 {
+        return int(v - 0x100000000)
+    }
+    return int(v)
+}
+
+// A small settings file's one word ("": there's none).
+fn cg_fb_word(string path) -> string {
+    if !file_exists(path) {
+        return ""
+    }
+    return read_file(path).trim()
+}
+
+// One of this device's buttons: the code its file says, and its names.
+fn cg_fb_button(mut CgFb fb, string path, string names) {
+    w := cg_fb_word(path)
+    if w == "" or w == "0" {
+        return
+    }
+    fb.codes.add(int(w))
+    fb.names.add(names)
+}
+
+fn Game.cg_fb_open(mut self) -> bool {
+    path := cg_env("CORFLI_FB")
+    if path == "" {
+        path = "/dev/fb0"
+    }
+    name := cg_cstr(path)
+    // O_RDWR | O_CLOEXEC
+    fd := unsafe sys(2, unsafe memory(name), 0x80002, 0)
+    if fd < 0 {
+        self.error = "there's no X display (DISPLAY isn't set) and no framebuffer ({path} doesn't open)"
+        return false
+    }
+    // FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO
+    byte[] v := [0].repeat(160)
+    byte[] f := [0].repeat(96)
+    if unsafe sys(16, fd, 0x4600, unsafe memory(v)) < 0 or unsafe sys(16, fd, 0x4602, unsafe memory(f)) < 0 {
+        unsafe sys(3, fd)
+        self.error = "{path} isn't a framebuffer"
+        return false
+    }
+    fb := CgFb(fd = fd)
+    fb.sw = int(cg_get32(v, 0))
+    fb.sh = int(cg_get32(v, 4))
+    bits := int(cg_get32(v, 24))
+    fb.r_at = int(cg_get32(v, 32))
+    fb.r_bits = int(cg_get32(v, 36))
+    fb.g_at = int(cg_get32(v, 44))
+    fb.g_bits = int(cg_get32(v, 48))
+    fb.b_at = int(cg_get32(v, 56))
+    fb.b_bits = int(cg_get32(v, 60))
+    // fb_fix_screeninfo's line_length comes after a pointer-sized field
+    if cg_ptr() == 8 {
+        fb.stride = int(cg_get32(f, 48))
+    } else {
+        fb.stride = int(cg_get32(f, 44))
+    }
+    if bits != 16 and bits != 24 and bits != 32 {
+        unsafe sys(3, fd)
+        self.error = "the framebuffer has {bits} bits a pixel (16, 24 or 32 work)"
+        return false
+    }
+    fb.bytes = bits / 8
+    if fb.stride < fb.sw * fb.bytes {
+        fb.stride = fb.sw * fb.bytes
+    }
+    // (what's shown may start further in: xoffset, yoffset)
+    fb.start = int.long(cg_get32(v, 20)) * fb.stride + int.long(cg_get32(v, 16)) * fb.bytes
+    gw := max(self.width, 1)
+    gh := max(self.height, 1)
+    if fb.sw * gh <= fb.sh * gw {
+        fb.dw = fb.sw
+        fb.dh = max(1, gh * fb.sw / gw)
+    } else {
+        fb.dh = fb.sh
+        fb.dw = max(1, gw * fb.sh / gh)
+    }
+    fb.x0 = (fb.sw - fb.dw) / 2
+    fb.y0 = (fb.sh - fb.dh) / 2
+    for i in 0..fb.dw {
+        fb.xmap.add(i * gw / fb.dw)
+    }
+    fb.line = [0].repeat(fb.dw * fb.bytes)
+    fb.vinfo = v
+    vh := int(cg_get32(v, 12))
+    // room for three pages (smem_len, after the id and a pointer)? Then
+    // ask for them: FBIOPUT_VSCREENINFO with a taller yres_virtual
+    room := int.long(cg_get32(f, 16 + cg_ptr()))
+    // (only when CORFLI_FB_PAGES=3 asks: changing the framebuffer's size is
+    // untested on real handhelds, and the first try on an RG35XX Pro ended
+    // with the device unreachable)
+    if cg_env("CORFLI_FB_PAGES") == "3" and fb.sh > 0 and vh >= 2 * fb.sh and vh < 3 * fb.sh and cg_get32(v, 16) == 0 and room >= int.long(3) * fb.stride * fb.sh {
+        byte[] taller := []
+        for b in v {
+            taller.add(b)
+            fb.vinfo_was.add(b)
+        }
+        tall := 3 * fb.sh
+        taller[12] = byte(tall & 255)
+        taller[13] = byte(tall >> 8 & 255)
+        taller[14] = byte(tall >> 16 & 255)
+        taller[15] = 0
+        // (activate: now)
+        for k in 84..88 {
+            taller[k] = 0
+        }
+        if unsafe sys(16, fd, 0x4601, unsafe memory(taller)) >= 0 and unsafe sys(16, fd, 0x4600, unsafe memory(taller)) >= 0 and int(cg_get32(taller, 12)) >= tall {
+            fb.vinfo = taller
+            vh = int(cg_get32(taller, 12))
+        } else {
+            fb.vinfo_was.clear()
+        }
+    }
+    if fb.sh > 0 and vh >= 2 * fb.sh and cg_get32(v, 16) == 0 {
+        fb.pages = min(3, vh / fb.sh)
+        fb.page = int(cg_get32(v, 20)) / fb.sh
+        if fb.page >= fb.pages {
+            fb.page = 0
+        }
+        fb.start = 0
+        // pixclock (picoseconds a pixel) times the pixels of a whole
+        // refresh, the blanking around the picture included
+        int.long across := 0
+        int.long down := 0
+        for k in [0, 104, 108, 120] {
+            across += int.long(cg_get32(v, k))
+        }
+        for k in [4, 112, 116, 124] {
+            down += int.long(cg_get32(v, k))
+        }
+        ns := int.long(cg_get32(v, 100)) * across * down / 1000
+        if ns > 5000000 and ns < 50000000 {
+            fb.period = ns
+        }
+        ph := cg_env("CORFLI_FB_PHASE")
+        if ph != "" {
+            fb.phase = int(ph)
+        }
+    }
+    fb.wide = [0].repeat(fb.dw)
+    fb.wide2 = [0].repeat(fb.dw)
+    fb.mix = [0].repeat(fb.dw)
+    fb.plain = fb.bytes == 4 and fb.r_at == 16 and fb.g_at == 8 and fb.b_at == 0 and fb.r_bits == 8 and fb.g_bits == 8 and fb.b_bits == 8
+    // the console's text mustn't write over the picture (KDSETMODE,
+    // KD_GRAPHICS; back to KD_TEXT when the game closes)
+    tty_name := cg_cstr("/dev/tty0")
+    tty := unsafe sys(2, unsafe memory(tty_name), 0x80002, 0)
+    if tty >= 0 {
+        if unsafe sys(16, tty, 0x4B3A, 1) < 0 {
+            unsafe sys(3, tty)
+            tty = -1
+        }
+    }
+    fb.tty = tty
+    // input_event: a timeval (two longs), then type, code (16 bits) and
+    // value (32)
+    fb.ev_size = 8 + 2 * cg_ptr()
+    // muOS says which device the buttons are and what each one's code is
+    only := ""
+    mu := "/opt/muos/device/config/input/"
+    if file_exists(mu + "code/button/a") {
+        only = cg_fb_word(mu + "general")
+        cg_fb_button(fb, mu + "code/button/a", "a,space")
+        cg_fb_button(fb, mu + "code/button/b", "b")
+        cg_fb_button(fb, mu + "code/button/x", "x")
+        cg_fb_button(fb, mu + "code/button/y", "y")
+        cg_fb_button(fb, mu + "code/button/l1", "l")
+        cg_fb_button(fb, mu + "code/button/r1", "r")
+        cg_fb_button(fb, mu + "code/button/l2", "l2")
+        cg_fb_button(fb, mu + "code/button/r2", "r2")
+        cg_fb_button(fb, mu + "code/button/select", "select,tab")
+        cg_fb_button(fb, mu + "code/button/start", "start,enter")
+        cg_fb_button(fb, mu + "code/button/menu_short", "menu,escape")
+        cg_fb_button(fb, mu + "code/button/menu_long", "quit")
+        ax := cg_fb_word(mu + "code/analog/left/left")
+        ay := cg_fb_word(mu + "code/analog/left/up")
+        if ax != "" and ay != "" {
+            fb.axis_x = int(ax)
+            fb.axis_y = int(ay)
+        }
+    }
+    for i in 0..32 {
+        if only != "" and only != "/dev/input/event{i}" {
+            continue
+        }
+        dev := cg_cstr("/dev/input/event{i}")
+        // O_RDONLY | O_NONBLOCK | O_CLOEXEC
+        e := unsafe sys(2, unsafe memory(dev), 0x80800, 0)
+        if e < 0 {
+            continue
+        }
+        fb.inputs.add(e)
+        // the stick's range: EVIOCGABS of its two axes
+        for k in 0..2 {
+            axis := fb.axis_x
+            if k == 1 {
+                axis = fb.axis_y
+            }
+            byte[] info := [0].repeat(24)
+            if unsafe sys(16, e, 0x80184540 + axis, unsafe memory(info)) >= 0 {
+                lo := cg_get32s(info, 4)
+                hi := cg_get32s(info, 8)
+                fb.sticks.add((lo + hi) / 2)
+                fb.sticks.add(max(0, (hi - lo) / 2))
+            } else {
+                fb.sticks.add(0)
+                fb.sticks.add(0)
+            }
+        }
+    }
+    self.fb = fb
+    self.on_fb = true
+    return true
+}
+
+// What a key or button code is called (more than one name: it's each).
+fn cg_ev_names(int code) -> string[] {
+    string[] none := []
+    if code >= 2 and code <= 11 {
+        return ["{(code - 1) % 10}"]
+    }
+    rows := ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
+    firsts := [16, 30, 44]
+    for k, row in rows {
+        if code >= firsts[k] and code < firsts[k] + row.len {
+            return [row.slice(code - firsts[k], code - firsts[k] + 1)]
+        }
+    }
+    switch code {
+        case 1:
+            return ["escape"]
+        case 14:
+            return ["backspace"]
+        case 15:
+            return ["tab"]
+        case 28, 96:
+            return ["enter"]
+        case 29, 97:
+            return ["ctrl"]
+        case 42, 54:
+            return ["shift"]
+        case 57:
+            return ["space"]
+        case 103, 544:
+            return ["up"]
+        case 108, 545:
+            return ["down"]
+        case 105, 546:
+            return ["left"]
+        case 106, 547:
+            return ["right"]
+        // BTN_EAST BTN_SOUTH BTN_NORTH BTN_WEST, by a Nintendo pad's labels
+        case 305:
+            return ["a", "space"]
+        case 304:
+            return ["b"]
+        case 307:
+            return ["x"]
+        case 308:
+            return ["y"]
+        case 310:
+            return ["l"]
+        case 311:
+            return ["r"]
+        case 312:
+            return ["l2"]
+        case 313:
+            return ["r2"]
+        case 314:
+            return ["select", "tab"]
+        case 315:
+            return ["start", "enter"]
+        case 316:
+            return ["menu", "escape"]
+        default:
+    }
+    return none
+}
+
+// One input event from device dev (the input code calls this; a test can
+// too): EV_KEY (1) and EV_ABS (3) are taken, the rest skipped.
+fn Game.cg_fb_event(mut self, int dev, int kind, int code, int value) {
+    if kind == 1 {
+        // (2: the key repeating)
+        if value == 2 {
+            return
+        }
+        names := cg_ev_names(code)
+        if self.fb.codes.len > 0 {
+            // this device's own table (the keyboard's keys stay as they are)
+            if code >= 256 {
+                names = []
+            }
+            for k in 0..self.fb.codes.len {
+                if self.fb.codes[k] == code {
+                    names = self.fb.names[k].split(",")
+                }
+            }
+        }
+        for name in names {
+            if name == "quit" {
+                if value != 0 {
+                    self.close()
+                }
+                return
+            }
+            if name == "select" {
+                self.fb.sel = value != 0
+            } else if name == "start" {
+                self.fb.start_held = value != 0
+            }
+            self.press(name, value != 0)
+        }
+        // Select and Start together: out of the game
+        if self.fb.sel and self.fb.start_held {
+            self.close()
+        }
+        return
+    }
+    if kind != 3 {
+        return
+    }
+    if code == 16 {
+        self.fb.hat_x = max(-1, min(1, value))
+    } else if code == 17 {
+        self.fb.hat_y = max(-1, min(1, value))
+    } else if code == self.fb.axis_x or code == self.fb.axis_y {
+        which := 0
+        if code == self.fb.axis_y {
+            which = 1
+        }
+        at := 4 * dev + 2 * which
+        if at + 1 >= self.fb.sticks.len or self.fb.sticks[at + 1] <= 0 {
+            return
+        }
+        // past half way out: that way
+        d := value - self.fb.sticks[at]
+        half := self.fb.sticks[at + 1] / 2
+        way := 0
+        if d < -half {
+            way = -1
+        } else if d > half {
+            way = 1
+        }
+        if which == 0 {
+            self.fb.stick_x = way
+        } else {
+            self.fb.stick_y = way
+        }
+    } else {
+        return
+    }
+    self.press("left", self.fb.hat_x < 0 or self.fb.stick_x < 0)
+    self.press("right", self.fb.hat_x > 0 or self.fb.stick_x > 0)
+    self.press("up", self.fb.hat_y < 0 or self.fb.stick_y < 0)
+    self.press("down", self.fb.hat_y > 0 or self.fb.stick_y > 0)
+}
+
+fn Game.cg_fb_events(mut self) {
+    es := self.fb.ev_size
+    byte[] buf := [0].repeat(es * 64)
+    for i in 0..self.fb.inputs.len {
+        if self.closed {
+            break
+        }
+        fd := self.fb.inputs[i]
+        while true {
+            n := int(unsafe sys(0, fd, unsafe memory(buf), buf.len))
+            if n <= 0 {
+                break
+            }
+            for k in 0..n / es {
+                at := k * es + es - 8
+                kind := int(buf[at]) | int(buf[at + 1]) << 8
+                code := int(buf[at + 2]) | int(buf[at + 3]) << 8
+                self.cg_fb_event(i, kind, code, cg_get32s(buf, at + 4))
+                if self.closed {
+                    return
+                }
+            }
+            if n < buf.len {
+                break
+            }
+        }
+    }
+}
+
+// A color as the framebuffer takes it.
+fn CgFb.color(self, int c) -> int {
+    r := c >> 16 & 255
+    g := c >> 8 & 255
+    b := c & 255
+    return (r >> (8 - min(self.r_bits, 8))) << self.r_at | (g >> (8 - min(self.g_bits, 8))) << self.g_at | (b >> (8 - min(self.b_bits, 8))) << self.b_at
+}
+
+// total bytes from `from` to the framebuffer, from where it is now.
+fn cg_fb_write(int.long fd, int.long from, int.long total) {
+    int.long done := 0
+    while done < total {
+        n := unsafe sys(1, fd, from + done, total - done)
+        if n == -4 {
+            continue
+        }
+        if n <= 0 {
+            break
+        }
+        done += n
+    }
+}
+
+// Row sy of the picture, as wide as it's shown, into one of the two row
+// buffers (not the one holding row `keep`). Gives back 1 or 2: which.
+fn Game.cg_fb_row(mut self, int sy, int keep) -> int {
+    if self.fb.row1 == sy {
+        return 1
+    }
+    if self.fb.row2 == sy {
+        return 2
+    }
+    base := sy * self.width
+    if self.fb.row1 != keep {
+        for dx in 0..self.fb.dw {
+            self.fb.wide[dx] = self.pixels[base + self.fb.xmap[dx]] | -16777216
+        }
+        self.fb.row1 = sy
+        return 1
+    }
+    for dx in 0..self.fb.dw {
+        self.fb.wide2[dx] = self.pixels[base + self.fb.xmap[dx]] | -16777216
+    }
+    self.fb.row2 = sy
+    return 2
+}
+
+// The picture's rows to the screen when a pixel is the screen's four bytes
+// already. A screen row that lies inside one row of the picture is that
+// row; one that lies across two is the two mixed by how much of each it
+// covers. (Just repeating rows would make some 2 tall and some 3 when the
+// picture is stretched 2.4 times: things change thickness as they move.)
+fn Game.cg_fb_rows(mut self, int.long fd, int.long first, bool whole) {
+    dw := self.fb.dw
+    dh := self.fb.dh
+    h := self.height
+    self.fb.row1 = -1
+    self.fb.row2 = -1
+    for dy in 0..dh {
+        sy := dy * h / dh
+        // how much of this screen row is past row sy, in 128ths
+        over := (dy + 1) * h - (sy + 1) * dh
+        w := 0
+        if over > 0 and sy + 1 < h {
+            w = over * 128 / h
+        }
+        if !whole {
+            unsafe sys(8, fd, first + int.long(dy) * self.fb.stride, 0)
+        }
+        if w < 8 {
+            if self.cg_fb_row(sy, -1) == 1 {
+                cg_fb_write(fd, unsafe memory(self.fb.wide), int.long(dw) * 4)
+            } else {
+                cg_fb_write(fd, unsafe memory(self.fb.wide2), int.long(dw) * 4)
+            }
+            continue
+        }
+        a := self.cg_fb_row(sy, sy + 1)
+        self.cg_fb_row(sy + 1, sy)
+        u := 128 - w
+        if a == 1 {
+            for dx in 0..dw {
+                p := self.fb.wide[dx]
+                q := self.fb.wide2[dx]
+                if p == q {
+                    self.fb.mix[dx] = p
+                } else {
+                    rb := ((p & 0xFF00FF) * u + (q & 0xFF00FF) * w) >> 7 & 0xFF00FF
+                    g := ((p & 0xFF00) * u + (q & 0xFF00) * w) >> 7 & 0xFF00
+                    self.fb.mix[dx] = rb | g | -16777216
+                }
+            }
+        } else {
+            for dx in 0..dw {
+                p := self.fb.wide2[dx]
+                q := self.fb.wide[dx]
+                if p == q {
+                    self.fb.mix[dx] = p
+                } else {
+                    rb := ((p & 0xFF00FF) * u + (q & 0xFF00FF) * w) >> 7 & 0xFF00FF
+                    g := ((p & 0xFF00) * u + (q & 0xFF00) * w) >> 7 & 0xFF00
+                    self.fb.mix[dx] = rb | g | -16777216
+                }
+            }
+        }
+        cg_fb_write(fd, unsafe memory(self.fb.mix), int.long(dw) * 4)
+    }
+}
+
+fn Game.cg_fb_show(mut self) {
+    bp := self.fb.bytes
+    stride := self.fb.stride
+    dw := self.fb.dw
+    dh := self.fb.dh
+    fd := self.fb.fd
+    if !self.fb.cleared {
+        // black around the picture, once
+        byte[] blank := [0].repeat(stride * self.fb.sh)
+        unsafe sys(8, fd, self.fb.start, 0)
+        for k in 0..self.fb.pages {
+            cg_fb_write(fd, unsafe memory(blank), blank.len)
+        }
+        self.fb.cleared = true
+    }
+    // with two pages: onto the hidden one. With one: after the screen's
+    // refresh where the driver can wait for it (FBIO_WAITFORVSYNC)
+    target := self.fb.page
+    if self.fb.pages > 1 {
+        target = (self.fb.page + 1) % self.fb.pages
+    } else {
+        byte[] zero := [0].repeat(4)
+        unsafe sys(16, fd, 0x40044620, unsafe memory(zero))
+    }
+    // one screen row is made from each row of the picture, then written
+    // for every screen row that shows it (rows that follow each other in
+    // the framebuffer need no seek)
+    whole := self.fb.x0 == 0 and dw * bp == stride
+    first := self.fb.start + int.long(target * self.fb.sh + self.fb.y0) * stride + self.fb.x0 * bp
+    unsafe sys(8, fd, first, 0)
+    if self.fb.plain {
+        self.cg_fb_rows(fd, first, whole)
+    } else {
+        last := -1
+        for dy in 0..dh {
+            sy := dy * self.height / dh
+            if sy != last {
+                last = sy
+                base := sy * self.width
+                at := 0
+                for dx in 0..dw {
+                    v := self.fb.color(self.pixels[base + self.fb.xmap[dx]])
+                    self.fb.line[at] = byte(v & 255)
+                    self.fb.line[at + 1] = byte(v >> 8 & 255)
+                    if bp > 2 {
+                        self.fb.line[at + 2] = byte(v >> 16 & 255)
+                    }
+                    if bp > 3 {
+                        self.fb.line[at + 3] = byte(v >> 24 & 255)
+                    }
+                    at += bp
+                }
+            }
+            if !whole {
+                unsafe sys(8, fd, first + int.long(dy) * stride, 0)
+            }
+            cg_fb_write(fd, unsafe memory(self.fb.line), self.fb.line.len)
+        }
+    }
+    if self.fb.pages > 1 {
+        // (optionally at a set point of the refresh: see phase)
+        if self.fb.flipped != 0 and self.fb.phase > 0 {
+            due := self.fb.flipped + self.fb.period * self.fb.phase / 100
+            left := due - clock()
+            if left > 0 and left < self.fb.period {
+                wait(double(left) / 1000000.0)
+            }
+        }
+        // the screen switches to the new page (FBIOPAN_DISPLAY: yoffset)
+        y := target * self.fb.sh
+        self.fb.vinfo[20] = byte(y & 255)
+        self.fb.vinfo[21] = byte(y >> 8 & 255)
+        self.fb.vinfo[22] = byte(y >> 16 & 255)
+        self.fb.vinfo[23] = 0
+        if unsafe sys(16, fd, 0x4606, unsafe memory(self.fb.vinfo)) >= 0 {
+            self.fb.page = target
+            self.fb.flipped = clock()
+        } else {
+            // this driver can't switch: draw where it shows from now on
+            self.fb.pages = 1
+            self.fb.start = int.long(self.fb.page * self.fb.sh) * stride
+            self.fb.cleared = false
+        }
+    }
+}
+
+fn Game.cg_fb_close(mut self) {
+    if self.fb.fd >= 0 and self.fb.vinfo_was.len > 0 {
+        // the framebuffer as tall as it was
+        unsafe sys(16, self.fb.fd, 0x4601, unsafe memory(self.fb.vinfo_was))
+        self.fb.vinfo_was.clear()
+    }
+    if self.fb.tty >= 0 {
+        unsafe sys(16, self.fb.tty, 0x4B3A, 0)
+        unsafe sys(3, self.fb.tty)
+        self.fb.tty = -1
+    }
+    for fd in self.fb.inputs {
+        unsafe sys(3, fd)
+    }
+    self.fb.inputs.clear()
+    if self.fb.fd >= 0 {
+        unsafe sys(3, self.fb.fd)
+        self.fb.fd = -1
+    }
+}

@@ -1,0 +1,283 @@
+// The syntax tree: what the parser makes of a file.
+include diag.cfl
+include lexer.cfl
+
+// A name and where it's written.
+struct Name {
+    string name
+    int.long span
+}
+
+struct TypeSyn {
+    bool is_unsigned
+    string name
+    // int.long: "long" ("": nothing after a dot)
+    string sub
+    // `int[]`: a list of the type (1), `int[][]` a list of those (2)...
+    int lists
+    // `int?`: maybe one, or none (after the lists: `int[]?`, a list or
+    // none); `item_optional` before them: `int?[]`, a list of `int?`
+    bool optional
+    bool item_optional
+    // `thread int[]`: a list of threads that give back the type
+    bool thread
+    // `int[string]`: a map from keys of this type to the type before it
+    TypeSyn? key
+    // `(int, string)`: several values together; empty for other types
+    TypeSyn[] tuple
+    int.long span
+}
+
+fn TypeSyn.text(self) -> string {
+    if self.tuple.len > 0 {
+        return "({[t.text() for t in self.tuple].join(", ")})"
+    }
+    s := ""
+    if self.thread {
+        s += "thread "
+    }
+    if self.is_unsigned {
+        s += "unsigned "
+    }
+    s += self.name
+    if self.sub != "" {
+        s += ".{self.sub}"
+    }
+    if self.item_optional {
+        s += "?"
+    }
+    for k in 0..self.lists {
+        s += "[]"
+    }
+    if self.key != none {
+        s += "[{self.key.value.text()}]"
+    }
+    if self.optional {
+        s += "?"
+    }
+    return s
+}
+
+enum Vis { Glob, Priv }
+
+enum UnOp { Neg, Not, BitNot }
+
+enum BinOp { Add, Sub, Mul, Div, Rem, Shl, Shr, BitAnd, BitOr, BitXor, Eq, Ne, Lt, Le, Gt, Ge, And, Or }
+
+fn binop_text(BinOp op) -> string {
+    switch op {
+        case BinOp.Add: return "+"
+        case BinOp.Sub: return "-"
+        case BinOp.Mul: return "*"
+        case BinOp.Div: return "/"
+        case BinOp.Rem: return "%"
+        case BinOp.Shl: return "<<"
+        case BinOp.Shr: return ">>"
+        case BinOp.BitAnd: return "&"
+        case BinOp.BitOr: return "|"
+        case BinOp.BitXor: return "^"
+        case BinOp.Eq: return "=="
+        case BinOp.Ne: return "!="
+        case BinOp.Lt: return "<"
+        case BinOp.Le: return "<="
+        case BinOp.Gt: return ">"
+        case BinOp.Ge: return ">="
+        case BinOp.And: return "and"
+        default: return "or"
+    }
+}
+
+fn binop_is_compare(BinOp op) -> bool {
+    return op == BinOp.Eq or op == BinOp.Ne or op == BinOp.Lt or op == BinOp.Le or op == BinOp.Gt or op == BinOp.Ge
+}
+
+struct Expr {
+    ExprKind kind
+    int.long span
+}
+
+// A piece of a string: text, or a value with how it's laid out.
+enum StrPart {
+    Lit(string)
+    Val(Expr, Fmt?)
+}
+
+enum ExprKind {
+    Int(unsigned int.long)
+    Float(string)
+    Char(int)
+    Bool(bool)
+    Str(StrPart[])
+    Ident(string)
+    Unary(UnOp, Expr)
+    Binary(BinOp, Expr, Expr)
+    Call(Expr, Arg[])
+    // base, the field's name, where the name is
+    Field(Expr, string, int.long)
+    Await(Expr)
+    // `try expr`: the value, or none if working it out stops with an error
+    Try(Expr)
+    // `thread f(a, b)`: f on another core (the call)
+    Thread(Expr)
+    // `unsafe sys(...)`
+    Unsafe(Expr)
+    // `[a, b, c]`
+    List(Expr[])
+    // `{"a": 1, "b": 2}`: the keys, the values
+    MapLit(Expr[], Expr[])
+    // `return a, b`: several values together
+    Tuple(Expr[])
+    // `[x * 2 for x in xs if x > 0]`
+    ListComp(Comp)
+    // `list[i]`
+    Index(Expr, Expr)
+    // `unsigned int...` written where a value was expected (for casts)
+    Type(TypeSyn)
+}
+
+// `[item for var in iter if cond]`; with an end it counts, `for i in a..b`
+// (inclusive: `a to b`, with b)
+struct Comp {
+    Expr item
+    string var
+    int.long var_span
+    Expr iter
+    Expr? end
+    bool inclusive
+    Expr? cond
+}
+
+struct Arg {
+    bool named
+    string name
+    int.long name_span
+    Expr value
+}
+
+struct Block {
+    Stmt[] stmts
+    int.long span
+}
+
+struct Stmt {
+    StmtKind kind
+    int.long span
+}
+
+struct Arm {
+    Expr cond
+    Block body
+}
+
+enum CasePat {
+    Value(Expr)
+    Range(Expr, Expr)
+}
+
+struct Case {
+    CasePat[] pats
+    Block body
+}
+
+enum StmtKind {
+    // `[type] name := value` or `type name`: type, name, where the name is, value
+    Decl(TypeSyn?, string, int.long, Expr?)
+    // `target = value` or `target op= value`
+    Assign(Expr, BinOp?, Expr)
+    // target, ++ (true) or --
+    IncDec(Expr, bool)
+    // `a, b := f()`
+    Unpack(Name[], Expr)
+    ExprStmt(Expr)
+    If(Arm[], Block?)
+    While(Expr, Block)
+    // var, where it is, start, end, with the end (`to`), body
+    For(string, int.long, Expr, Expr, bool, Block)
+    // `for x in list { }` or `for i, x in list { }`: i, x, where x is, list, body
+    ForEach(Name?, string, int.long, Expr, Block)
+    // subject, cases, default
+    Switch(Expr?, Case[], Block?)
+    Break
+    Continue
+    Fallthrough
+    Return(Expr?)
+}
+
+struct FieldDecl {
+    string name
+    int.long span
+    TypeSyn ty
+    Expr? dflt
+}
+
+struct StructDecl {
+    string name
+    int.long span
+    FieldDecl[] fields
+}
+
+// One value of an enum, and what it carries (`Num(int)`).
+struct Member {
+    string name
+    int.long span
+    TypeSyn[] carried
+}
+
+struct EnumDecl {
+    string name
+    int.long span
+    Member[] members
+}
+
+// `fn Point.move(mut self, ...)`: a method of that struct
+struct Recv {
+    string name
+    int.long span
+    bool is_mut
+}
+
+struct Param {
+    string name
+    int.long span
+    TypeSyn ty
+    bool is_mut
+    Expr? dflt
+}
+
+struct FnDecl {
+    string name
+    int.long name_span
+    Recv? recv
+    Vis vis
+    // `async fn`: calling it starts a task
+    bool is_async
+    Param[] params
+    TypeSyn? ret
+    // the body is its file's bodies[body_at]: kept apart, so the checker
+    // can be handed a function's body without copying it
+    int body_at
+}
+
+struct ConstDecl {
+    string name
+    int.long span
+    Vis vis
+    TypeSyn? ty
+    Expr value
+}
+
+enum Item {
+    Fn(FnDecl)
+    Include(string, int.long)
+    Const(ConstDecl)
+    Struct(StructDecl)
+    Enum(EnumDecl)
+}
+
+struct FileAst {
+    Item[] items
+    // code outside functions
+    Stmt[] top
+    // the functions' bodies (FnDecl.body_at)
+    Block[] bodies
+}

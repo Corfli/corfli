@@ -1,0 +1,7 @@
+total := 0
+for i in 0..1000000 {
+    x := double(i) / 7.0
+    s := "[{i:>8}] [{x:.2}] [{i:<6}]"
+    total += s.len
+}
+print(total)

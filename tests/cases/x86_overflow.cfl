@@ -1,0 +1,72 @@
+// flags: -d
+// overflow checks of 64-bit and 32-bit arithmetic in a debug build, caught with try
+fn mul(int.long a, int.long b) -> int.long {
+    return a * b
+}
+fn add(int.long a, int.long b) -> int.long {
+    return a + b
+}
+fn sub(int.long a, int.long b) -> int.long {
+    return a - b
+}
+fn dv(int.long a, int.long b) -> int.long {
+    return a / b
+}
+fn md(int.long a, int.long b) -> int.long {
+    return a % b
+}
+fn neg(int.long a) -> int.long {
+    return -a
+}
+fn mul32(int a, int b) -> int {
+    return a * b
+}
+fn umul(unsigned int.long a, unsigned int.long b) -> unsigned int.long {
+    return a * b
+}
+fn uadd(unsigned int.long a, unsigned int.long b) -> unsigned int.long {
+    return a + b
+}
+fn usub(unsigned int.long a, unsigned int.long b) -> unsigned int.long {
+    return a - b
+}
+fn sh(int.long a, int s) -> int.long {
+    return a << s
+}
+int.long mn := -9223372036854775807 - 1
+int.long mx := 9223372036854775807
+vals := [mn, mn + 1, -4294967296, -3037000500, -3037000499, -2147483648, -1, 0, 1, 2, 3037000499, 3037000500, 4294967295, 4294967296, mx]
+for a in vals {
+    line := ""
+    for b in vals {
+        line += " " + string((try mul(a, b)) != none) + "/" + string((try add(a, b)) != none) + "/" + string((try sub(a, b)) != none)
+        if b != 0 {
+            line += "/" + string((try dv(a, b)) != none) + string((try md(a, b)) != none)
+        }
+    }
+    print(line.replace("true", "t").replace("false", "f"))
+    print(a, (try neg(a)).or(12345), (try mul(a, a)).or(-1))
+}
+print(error())
+ints := [-2147483648, -46341, -46340, -1, 0, 1, 46340, 46341, 65536, 2147483647]
+for a in ints {
+    line := ""
+    for b in ints {
+        line += " {(try mul32(a, b)).or(7)}"
+    }
+    print(line)
+}
+unsigned int.long umax := 18446744073709551615
+us := [umax, 9223372036854775808, 4294967296, 4294967295, 4294967297, 2, 1, 0]
+for a in us {
+    line := ""
+    for b in us {
+        line += " " + string((try umul(a, b)) != none) + string((try uadd(a, b)) != none) + string((try usub(a, b)) != none)
+    }
+    print(line.replace("true", "t").replace("false", "f"))
+}
+for s in 0..64 {
+    print(s, (try sh(3, s)).or(-1), (try sh(-3, s)).or(-1))
+}
+print(error())
+print(mul(3037000499, 3037000499))

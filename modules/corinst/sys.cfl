@@ -1,0 +1,501 @@
+// corinst's ground floor: files, folders, paths and the environment, over
+// Linux system calls or the Windows API. Everything here is named ci_ so it
+// can't clash with the functions of your program or of other modules.
+
+// ---------- bytes the system takes ----------
+
+// UTF-8 ending with a 0 (Linux paths).
+fn ci_cstr(string s) -> byte[] {
+    b := to_bytes(s)
+    b.add(0)
+    return b
+}
+
+// UTF-16 ending with a 0 (Windows text).
+fn ci_wstr(string s) -> byte[] {
+    byte[] out := []
+    for c in s {
+        v := int(c)
+        if v >= 0x10000 {
+            v -= 0x10000
+            hi := 0xD800 + (v >> 10)
+            lo := 0xDC00 + (v & 0x3FF)
+            out.add(byte(hi & 255))
+            out.add(byte(hi >> 8))
+            out.add(byte(lo & 255))
+            out.add(byte(lo >> 8))
+        } else {
+            out.add(byte(v & 255))
+            out.add(byte(v >> 8))
+        }
+    }
+    out.add(0)
+    out.add(0)
+    return out
+}
+
+// The UTF-16 text at byte `at` of b, up to a 0 (or `units` of it).
+fn ci_from_wide(byte[] b, int at, int units) -> string {
+    s := ""
+    k := at
+    n := 0
+    while k + 1 < b.len and (units < 0 or n < units) {
+        v := int(b[k]) | int(b[k + 1]) << 8
+        if v == 0 and units < 0 {
+            break
+        }
+        k += 2
+        n += 1
+        if v >= 0xD800 and v < 0xDC00 and k + 1 < b.len {
+            lo := int(b[k]) | int(b[k + 1]) << 8
+            k += 2
+            n += 1
+            v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+        }
+        s += "{char(v)}"
+    }
+    return s
+}
+
+fn ci_zeros(int n) -> byte[] {
+    return [byte(0)].repeat(n)
+}
+
+fn ci_put16(mut byte[] b, int.long v) {
+    b.add(byte(v & 255))
+    b.add(byte(v >> 8 & 255))
+}
+
+fn ci_put32(mut byte[] b, int.long v) {
+    b.add(byte(v & 255))
+    b.add(byte(v >> 8 & 255))
+    b.add(byte(v >> 16 & 255))
+    b.add(byte(v >> 24 & 255))
+}
+
+fn ci_put64(mut byte[] b, int.long v) {
+    ci_put32(b, v & 0xFFFFFFFF)
+    ci_put32(b, v >> 32 & 0xFFFFFFFF)
+}
+
+// Writes v at byte `at` of b (which is long enough).
+fn ci_set32(mut byte[] b, int at, int.long v) {
+    b[at] = byte(v & 255)
+    b[at + 1] = byte(v >> 8 & 255)
+    b[at + 2] = byte(v >> 16 & 255)
+    b[at + 3] = byte(v >> 24 & 255)
+}
+
+fn ci_set64(mut byte[] b, int at, int.long v) {
+    ci_set32(b, at, v & 0xFFFFFFFF)
+    ci_set32(b, at + 4, v >> 32 & 0xFFFFFFFF)
+}
+
+fn ci_get32(byte[] b, int at) -> int.long {
+    return int.long(b[at]) | int.long(b[at + 1]) << 8 | int.long(b[at + 2]) << 16 | int.long(b[at + 3]) << 24
+}
+
+fn ci_get64(byte[] b, int at) -> int.long {
+    return ci_get32(b, at) | ci_get32(b, at + 4) << 32
+}
+
+// Windows' pointers and handles: 4 bytes on 32-bit x86, else 8
+fn ci_ptr() -> int {
+    if arch == "x86" {
+        return 4
+    }
+    return 8
+}
+
+fn ci_set_ptr(mut byte[] b, int at, int.long v) {
+    if ci_ptr() == 4 {
+        ci_set32(b, at, v & 0xFFFFFFFF)
+    } else {
+        ci_set64(b, at, v)
+    }
+}
+
+fn ci_get_ptr(byte[] b, int at) -> int.long {
+    if ci_ptr() == 4 {
+        return ci_get32(b, at)
+    }
+    return ci_get64(b, at)
+}
+
+// A Windows function's 32-bit answer (the top half of what comes back is
+// whatever was left in the register).
+fn ci_u32(int.long v) -> int.long {
+    return v & 0xFFFFFFFF
+}
+
+fn ci_i32(int.long v) -> int.long {
+    x := v & 0xFFFFFFFF
+    if x >= 0x80000000 {
+        return x - 0x100000000
+    }
+    return x
+}
+
+// ---------- paths ----------
+
+fn ci_sep() -> string {
+    if os == "windows" {
+        return "\\"
+    }
+    return "/"
+}
+
+fn ci_join(string a, string b) -> string {
+    if a == "" {
+        return b
+    }
+    if a.ends_with("/") or a.ends_with("\\") {
+        return a + b
+    }
+    return a + ci_sep() + b
+}
+
+// The folder a path is in ("" for a bare name).
+fn ci_parent(string p) -> string {
+    i := p.len - 1
+    while i >= 0 {
+        c := p[i]
+        if c == '/' or c == '\\' {
+            if i == 0 {
+                return "/"
+            }
+            // (C:\ stays C:\)
+            if i == 2 and p[1] == ':' {
+                return p.slice(0, 3)
+            }
+            return p.slice(0, i)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+// The last part of a path.
+fn ci_name(string p) -> string {
+    i := p.len - 1
+    while i >= 0 {
+        c := p[i]
+        if c == '/' or c == '\\' {
+            return p.slice(i + 1, p.len)
+        }
+        i -= 1
+    }
+    return p
+}
+
+// A name inside a pack written out for this system: a/b -> a\b on Windows.
+fn ci_native(string name) -> string {
+    if os == "windows" {
+        return name.replace("/", "\\")
+    }
+    return name
+}
+
+// Without a / or \ at the end (but / and C:\ stay).
+fn ci_trim_sep(string p) -> string {
+    s := p.trim()
+    while s.len > 1 and (s.ends_with("/") or s.ends_with("\\")) {
+        if s.len == 3 and s[1] == ':' {
+            break
+        }
+        s = s.slice(0, s.len - 1)
+    }
+    return s
+}
+
+// ---------- files and folders ----------
+
+// 0: nothing there, 1: a file, 2: a folder.
+fn ci_kind(string p) -> int {
+    if os == "windows" {
+        w := ci_wstr(p)
+        a := ci_u32(unsafe win("GetFileAttributesW", unsafe memory(w)))
+        if a == 0xFFFFFFFF {
+            return 0
+        }
+        if a & 0x10 != 0 {
+            return 2
+        }
+        return 1
+    }
+    c := ci_cstr(p)
+    st := ci_zeros(144)
+    // newfstatat(AT_FDCWD, path, &st, 0)
+    if unsafe sys(262, -100, unsafe memory(c), unsafe memory(st), 0, 0) != 0 {
+        return 0
+    }
+    if ci_get32(st, 24) & 0o170000 == 0o040000 {
+        return 2
+    }
+    return 1
+}
+
+// Whether a Linux file may be run (has an x bit). Always false on Windows.
+fn ci_runnable(string p) -> bool {
+    if os == "windows" {
+        return false
+    }
+    c := ci_cstr(p)
+    st := ci_zeros(144)
+    if unsafe sys(262, -100, unsafe memory(c), unsafe memory(st), 0, 0) != 0 {
+        return false
+    }
+    return ci_get32(st, 24) & 0o111 != 0
+}
+
+fn ci_make_dir(string p) -> bool {
+    if os == "windows" {
+        w := ci_wstr(p)
+        return ci_u32(unsafe win("CreateDirectoryW", unsafe memory(w), 0)) != 0 or ci_kind(p) == 2
+    }
+    c := ci_cstr(p)
+    r := unsafe sys(83, unsafe memory(c), 0o755, 0, 0, 0)
+    return r == 0 or (r == -17 and ci_kind(p) == 2)
+}
+
+// Makes the folder and the ones it's in, as needed.
+fn ci_make_dirs(string p) -> bool {
+    if p == "" or ci_kind(p) == 2 {
+        return true
+    }
+    up := ci_parent(p)
+    if up != "" and up != p and ci_kind(up) != 2 {
+        if !ci_make_dirs(up) {
+            return false
+        }
+    }
+    return ci_make_dir(p)
+}
+
+// The names in a folder (not . and ..), in order.
+fn ci_list(string p) -> string[] {
+    string[] names := []
+    if os == "windows" {
+        w := ci_wstr(ci_join(p, "*"))
+        fd := ci_zeros(600)
+        h := unsafe win("FindFirstFileW", unsafe memory(w), unsafe memory(fd))
+        if h == -1 or h == 0xFFFFFFFF {
+            return names
+        }
+        while true {
+            name := ci_from_wide(fd, 44, -1)
+            if name != "." and name != ".." {
+                names.add(name)
+            }
+            if ci_u32(unsafe win("FindNextFileW", h, unsafe memory(fd))) == 0 {
+                break
+            }
+        }
+        unsafe win("FindClose", h)
+        names.sort()
+        return names
+    }
+    c := ci_cstr(p)
+    // open(path, O_RDONLY | O_DIRECTORY)
+    fd := unsafe sys(2, unsafe memory(c), 0o200000, 0, 0, 0)
+    if fd < 0 {
+        return names
+    }
+    buf := ci_zeros(32768)
+    while true {
+        n := unsafe sys(217, fd, unsafe memory(buf), 32768, 0, 0)
+        if n <= 0 {
+            break
+        }
+        at := 0
+        while at < int(n) {
+            reclen := int(buf[at + 16]) | int(buf[at + 17]) << 8
+            e := at + 19
+            while buf[e] != 0 {
+                e += 1
+            }
+            name := from_bytes(buf, at + 19, e)
+            if name != "." and name != ".." {
+                names.add(name)
+            }
+            at += reclen
+        }
+    }
+    unsafe sys(3, fd, 0, 0, 0, 0)
+    names.sort()
+    return names
+}
+
+fn ci_remove_file(string p) -> bool {
+    if os == "windows" {
+        w := ci_wstr(p)
+        if ci_u32(unsafe win("DeleteFileW", unsafe memory(w))) != 0 {
+            return true
+        }
+        // read-only files: clear that first
+        unsafe win("SetFileAttributesW", unsafe memory(w), 0x80)
+        return ci_u32(unsafe win("DeleteFileW", unsafe memory(w))) != 0
+    }
+    c := ci_cstr(p)
+    return unsafe sys(87, unsafe memory(c), 0, 0, 0, 0) == 0
+}
+
+// An empty folder.
+fn ci_remove_dir(string p) -> bool {
+    if os == "windows" {
+        w := ci_wstr(p)
+        return ci_u32(unsafe win("RemoveDirectoryW", unsafe memory(w))) != 0
+    }
+    c := ci_cstr(p)
+    return unsafe sys(84, unsafe memory(c), 0, 0, 0, 0) == 0
+}
+
+// A folder and everything in it.
+fn ci_remove_tree(string p) -> bool {
+    for n in ci_list(p) {
+        q := ci_join(p, n)
+        if ci_kind(q) == 2 {
+            if !ci_remove_tree(q) {
+                return false
+            }
+        } else if !ci_remove_file(q) {
+            return false
+        }
+    }
+    return ci_remove_dir(p)
+}
+
+fn ci_rename(string from, string dest) -> bool {
+    if os == "windows" {
+        a := ci_wstr(from)
+        b := ci_wstr(dest)
+        // MOVEFILE_REPLACE_EXISTING
+        return ci_u32(unsafe win("MoveFileExW", unsafe memory(a), unsafe memory(b), 1)) != 0
+    }
+    a := ci_cstr(from)
+    b := ci_cstr(dest)
+    return unsafe sys(82, unsafe memory(a), unsafe memory(b), 0, 0, 0) == 0
+}
+
+// Writes a file, making the folders it goes in. "" when it worked, else
+// what went wrong.
+fn ci_write(string path, byte[] data, bool runnable := false) -> string {
+    up := ci_parent(path)
+    if up != "" and !ci_make_dirs(up) {
+        return "couldn't make the folder {up}"
+    }
+    ok := try write_bytes(path, data, runnable = runnable)
+    if !ok {
+        if ci_kind(path) == 1 {
+            return "{path} is in use or can't be changed: close any program that has it open"
+        }
+        return "couldn't write {path}"
+    }
+    return ""
+}
+
+// The size of a file (-1: none), without reading it.
+fn ci_size(string p) -> int.long {
+    if os == "windows" {
+        w := ci_wstr(p)
+        data := ci_zeros(40)
+        // GetFileExInfoStandard: the size is at 28 (high) and 32 (low)
+        if ci_u32(unsafe win("GetFileAttributesExW", unsafe memory(w), 0, unsafe memory(data))) == 0 {
+            return -1
+        }
+        return ci_get32(data, 28) << 32 | ci_get32(data, 32)
+    }
+    c := ci_cstr(p)
+    st := ci_zeros(144)
+    if unsafe sys(262, -100, unsafe memory(c), unsafe memory(st), 0, 0) != 0 {
+        return -1
+    }
+    return ci_get64(st, 48)
+}
+
+// ---------- the program itself ----------
+
+// Where this program's own file is.
+fn ci_self() -> string {
+    buf := ci_zeros(8192)
+    if os == "windows" {
+        n := ci_u32(unsafe win("GetModuleFileNameW", 0, unsafe memory(buf), 4096))
+        return ci_from_wide(buf, 0, int(n))
+    }
+    link := ci_cstr("/proc/self/exe")
+    n := unsafe sys(89, unsafe memory(link), unsafe memory(buf), 8192, 0, 0)
+    if n <= 0 {
+        return ""
+    }
+    return from_bytes(buf, 0, int(n))
+}
+
+// %NAME% and the like written out (Windows; elsewhere as it is).
+fn ci_expand(string s) -> string {
+    if os != "windows" or !s.contains("%") {
+        return s
+    }
+    w := ci_wstr(s)
+    buf := ci_zeros(65536)
+    n := ci_u32(unsafe win("ExpandEnvironmentStringsW", unsafe memory(w), unsafe memory(buf), 32767))
+    if n == 0 or n > 32767 {
+        return s
+    }
+    return ci_from_wide(buf, 0, -1)
+}
+
+// A known folder on Windows (CSIDL_...), "" if Windows doesn't say.
+fn ci_known(int csidl) -> string {
+    if os != "windows" {
+        return ""
+    }
+    buf := ci_zeros(1040)
+    if ci_u32(unsafe win("shell32.SHGetFolderPathW", 0, csidl, 0, 0, unsafe memory(buf))) != 0 {
+        return ""
+    }
+    return ci_from_wide(buf, 0, -1)
+}
+
+// The home folder.
+fn ci_home() -> string {
+    if os == "windows" {
+        return env("USERPROFILE")
+    }
+    return env("HOME")
+}
+
+// Whether two paths name the same file or folder (any case on Windows, a
+// / or \ at the end or not).
+fn ci_same(string a, string b) -> bool {
+    x := ci_trim_sep(ci_expand(a))
+    y := ci_trim_sep(ci_expand(b))
+    if os == "windows" {
+        return x.lower().replace("/", "\\") == y.lower().replace("/", "\\")
+    }
+    return x == y
+}
+
+// Linux: whether the program runs as root.
+fn ci_root() -> bool {
+    return os == "linux" and unsafe sys(107, 0, 0, 0, 0, 0) == 0
+}
+
+// The time now, in seconds since 1970.
+fn ci_now() -> int.long {
+    if os == "windows" {
+        ft := ci_zeros(8)
+        unsafe win("GetSystemTimeAsFileTime", unsafe memory(ft))
+        return ci_get64(ft, 0) / 10000000 - 11644473600
+    }
+    ts := ci_zeros(16)
+    unsafe sys(228, 0, unsafe memory(ts), 0, 0, 0)
+    return ci_get64(ts, 0)
+}
+
+// Writes text straight to the terminal (no new line added). Linux only.
+fn ci_out(string s) {
+    if os == "linux" {
+        b := to_bytes(s)
+        unsafe sys(1, 1, unsafe memory(b), b.len, 0, 0)
+    }
+}

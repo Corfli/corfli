@@ -1,0 +1,33 @@
+fn pick(string[] names, int i) -> string {
+    if i < 0 {
+        fail("no negative places: {i}")
+    }
+    return names[i]
+}
+async fn slow(int n) -> int {
+    wait(5)
+    x := try 10 / n
+    if x == none { print("task {n}: {error()}") }
+    return x.or(-1)
+}
+names := ["noa", "dan"]
+print(error() == "")
+a := try pick(names, 5)
+print(a, "|", error())
+b := try pick(names, -2)
+print(b, "|", error())
+c := try pick(names, 1)
+print(c)
+t := try read_file("/no/such")
+print(t, "|", error())
+assert_ok := try assert(1 == 2, "math")
+print(assert_ok, error())
+w := try names.add("tal")
+print(w, names, try int("zz"), error())
+t1 := slow(0)
+t2 := slow(2)
+inner := try pick(names, 9)
+print(await t1, await t2, inner, error())
+big := 70000
+n := try int.short(big)
+print(n, error())

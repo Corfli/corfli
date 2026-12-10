@@ -1,0 +1,55 @@
+// `g.method()` with mut self on a global g, where the method (or what it
+// calls) changes g too: what the method does to self must stay (it was
+// done to a copy that was thrown away), unless g was replaced as a whole
+struct Player {
+    int hp
+    string name
+    int[] log
+}
+
+player := Player(hp = 2, name = "p", log = [])
+int resets := 0
+
+fn reset() {
+    player = Player(hp = 10, name = "new", log = [0])
+    resets++
+}
+
+fn note(int x) {
+    player.log.add(x)
+}
+
+fn Player.hit(mut self) {
+    self.hp -= 1
+    self.name += "!"
+    if self.hp < 0 {
+        reset()
+    }
+}
+
+fn Player.heal(mut self, int n) {
+    self.hp += n
+    self.log.add(n)
+}
+
+fn Player.rename(mut self) {
+    self.name = "renamed{self.hp}"
+}
+
+fn shows(string s) -> string {
+    player.rename()
+    junk := "J" + "{s.len}"
+    return s + junk
+}
+
+for i in 0..4 {
+    player.hit()
+    print(player.hp, player.name, player.log, resets)
+}
+player.heal(3)
+print(player.hp, player.log)
+player.hit()
+print(player.hp, player.name, player.log)
+// a global's string handed to a function that changes the global
+player.name = "a" + "{1}"
+print(shows(player.name), player.name)

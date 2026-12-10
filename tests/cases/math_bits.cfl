@@ -1,0 +1,18 @@
+// the bits of sin cos tan atan atan2 log log2 log10 exp pow: the same on every
+// target and CPU (they are worked out from exact x87 operations)
+seed(11)
+for i in 0..300 {
+    x := random() * pow(10.0, double(random(-20, 20)))
+    if i % 7 == 0 {
+        x = random() * pow(10.0, double(random(20, 300)))
+    }
+    if random(0, 1) == 1 {
+        x = -x
+    }
+    y := random() * 60.0 - 30.0
+    ax := abs(x)
+    print(float_bits(x), float_bits(y), float_bits(sin(x)), float_bits(cos(x)), float_bits(tan(x)), float_bits(atan(x)), float_bits(atan2(y, x)), float_bits(log(ax)), float_bits(log2(ax)), float_bits(log10(ax)), float_bits(exp(y)), float_bits(pow(ax, y / 3.0)), float_bits(pow(10.0, double(i % 300))))
+}
+for v in [0.0, -0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 5e-324, 1e-310, -1e-310] {
+    print(float_bits(v), 0, float_bits(sin(v)), float_bits(cos(v)), float_bits(tan(v)), float_bits(atan(v)), float_bits(atan2(v, -1.0)), float_bits(log(v)), float_bits(log2(v)), float_bits(log10(v)), float_bits(exp(v)), float_bits(pow(v, 2.0)), float_bits(pow(2.0, v)))
+}

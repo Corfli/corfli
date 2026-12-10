@@ -1,0 +1,19 @@
+struct Player {
+    string name
+    int.long score
+    int hits
+}
+fn Player.hit(mut self, int points) {
+    self.score += points
+    self.hits++
+}
+fn Player.avg(self) -> int.long {
+    return self.score / self.hits
+}
+p := Player(name = "dan")
+int.long total := 0
+for i in 0..200000000 {
+    p.hit(i % 10)
+    total += p.avg()
+}
+print(p.score, p.hits, total)

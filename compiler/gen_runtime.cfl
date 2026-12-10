@@ -1,0 +1,2628 @@
+include gen.cfl
+// The built-in routines programs call (written straight in machine code, and
+// only included when a program uses them).
+//
+// Calling convention between generated code and these routines:
+//   arguments rdi, rsi, rdx, rcx, r8, r9; results rax (+ rdx, rcx)
+//   may change rax rcx rdx rsi rdi r8-r11; keep rbx rbp r12-r15.
+//
+// Heap blocks start with an 8-byte header holding k (the block is 1<<k bytes);
+// the pointer handed out is just after it. Freed blocks go on a list per k.
+
+
+const RTM_ARENA := 1 << 20
+// Arenas after the first (Linux): one huge page each.
+const RTM_BIG_ARENA := 2 << 20
+const RTM_INBUF := 4096
+// How much printed output is collected before it's written.
+const RTM_OUT_BUF := 65536
+
+// A short text's bytes as one number (the first byte lowest).
+fn key(string s) -> int.long {
+    b := to_bytes(s)
+    int.long k := 0
+    i := b.len - 1
+    while i >= 0 {
+        k = (k << 8) | int.long(b[i])
+        i -= 1
+    }
+    return k
+}
+
+fn Gen.emit_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_WRITE {
+        self.rt_write()
+    } else if rt_kind(r) == RT_WRAPADD {
+            self.a.lea(R_RAX, mmi(R_RDI, R_RSI, 1, 0))
+            self.a.ret()
+    } else if rt_kind(r) == RT_WRAPSUB {
+            self.a.mov(R_RAX, R_RDI)
+            self.a.alu(ALU_SUB, R_RAX, R_RSI)
+            self.a.ret()
+    } else if rt_kind(r) == RT_WRAPMUL {
+            self.a.mov(R_RAX, R_RDI)
+            self.a.imul(R_RAX, R_RSI)
+            self.a.ret()
+    } else if rt_kind(r) == RT_STRHASH {
+            // (rdi, rsi) -> rax: each 8 bytes mixed in, the last 8 read
+            // over the ones before them, fewer than 8 a byte at a time;
+            // then mixed so the low bits (what a table uses) depend on
+            // all of them
+            tail := self.a.label()
+            small := self.a.label()
+            more := self.a.label()
+            done := self.a.label()
+            mix := self.a.label()
+            self.a.movi(R_RAX, -7046029254386353131)
+            self.a.imul(R_RAX, R_RSI)
+            self.a.movi(R_R9, -4658895280553007687)
+            self.a.alui(ALU_CMP, R_RSI, 8)
+            self.a.jcc(CC_B, small)
+            self.a.lea(R_R8, mmi(R_RDI, R_RSI, 1, -8))
+            top := self.a.here()
+            self.a.alu(ALU_CMP, R_RDI, R_R8)
+            self.a.jcc(CC_AE, tail)
+            self.a.alu_m(ALU_XOR, R_RAX, mm(R_RDI, 0))
+            self.a.imul(R_RAX, R_R9)
+            self.a.alui(ALU_ADD, R_RDI, 8)
+            self.a.jmp(top)
+            self.a.bind(tail)
+            self.a.alu_m(ALU_XOR, R_RAX, mm(R_R8, 0))
+            self.a.imul(R_RAX, R_R9)
+            self.a.jmp(mix)
+            self.a.bind(small)
+            self.a.movi(R_RCX, 0)
+            self.a.test(R_RSI, R_RSI)
+            self.a.jcc(CC_E, done)
+            self.a.bind(more)
+            self.a.shl_i(R_RCX, 8)
+            self.a.load_u8(R_RDX, mm(R_RDI, 0))
+            self.a.alu(ALU_OR, R_RCX, R_RDX)
+            self.a.inc(R_RDI)
+            self.a.dec(R_RSI)
+            self.a.jcc(CC_NE, more)
+            self.a.bind(done)
+            self.a.alu(ALU_XOR, R_RAX, R_RCX)
+            self.a.imul(R_RAX, R_R9)
+            self.a.bind(mix)
+            self.a.mov(R_RCX, R_RAX)
+            self.a.shr_i(R_RCX, 29)
+            self.a.alu(ALU_XOR, R_RAX, R_RCX)
+            self.a.movi(R_RCX, -7723592293110705685)
+            self.a.imul(R_RAX, R_RCX)
+            self.a.mov(R_RCX, R_RAX)
+            self.a.shr_i(R_RCX, 32)
+            self.a.alu(ALU_XOR, R_RAX, R_RCX)
+            self.a.ret()
+    } else if rt_kind(r) == RT_WRITERAW {
+        self.rt_write_raw()
+    } else if rt_kind(r) == RT_FLUSH {
+            // keeps every register (it's called where they're in use)
+            len := self.bss("out_len", 8)
+            buf := self.bss("out_buf", RTM_OUT_BUF)
+            regs := [R_RAX, R_RCX, R_RDX, R_RSI, R_RDI, R_R8, R_R9, R_R10, R_R11]
+            for r in regs {
+                self.a.push(r)
+            }
+            none := self.a.label()
+            self.a.load(R_RDX, len)
+            self.a.test(R_RDX, R_RDX)
+            self.a.jcc(CC_E, none)
+            self.a.store_imm(len, 0)
+            self.a.lea(R_RSI, buf)
+            self.a.movi(R_RDI, 1)
+            self.call_rt(rt(RT_WRITERAW))
+            self.a.bind(none)
+            for r in rev_ints(regs) {
+                self.a.pop(r)
+            }
+            self.a.ret()
+    } else if rt_kind(r) == RT_PANIC {
+            // rdi = message, rsi = length
+            if self.has_try() {
+                // inside a `try`: the message is kept for error() (its
+                // first line, without "error: "), the stack goes back
+                // to the try's record, [0] the try around it, [8]
+                // where its function gives up
+                plain := self.a.label()
+                st := self.try_state(R_RAX)
+                self.a.load(R_RCX, st)
+                self.a.test(R_RCX, R_RCX)
+                self.a.jcc(CC_E, plain)
+                self.a.lea(R_R8, mem_plus(st, 16))
+                nopre := self.a.label()
+                more := self.a.label()
+                done := self.a.label()
+                self.a.alui(ALU_CMP, R_RSI, 7)
+                self.a.jcc(CC_B, nopre)
+                self.a.alui(ALU_ADD, R_RDI, 7)
+                self.a.alui(ALU_SUB, R_RSI, 7)
+                self.a.bind(nopre)
+                self.a.movi(R_RDX, 0)
+                self.a.bind(more)
+                self.a.alu(ALU_CMP, R_RDX, R_RSI)
+                self.a.jcc(CC_AE, done)
+                self.a.alui(ALU_CMP, R_RDX, 255)
+                self.a.jcc(CC_AE, done)
+                self.a.load_u8(R_R9, mmi(R_RDI, R_RDX, 1, 0))
+                self.a.alui(ALU_CMP, R_R9, 10)
+                self.a.jcc(CC_E, done)
+                self.a.store8(mmi(R_R8, R_RDX, 1, 0), R_R9)
+                self.a.inc(R_RDX)
+                self.a.jmp(more)
+                self.a.bind(done)
+                self.a.store(mm(R_R8, -8), R_RDX)
+                self.a.mov(R_RSP, R_RCX)
+                self.a.load(R_RAX, mm(R_RSP, 0))
+                self.a.store(mm(R_R8, -16), R_RAX)
+                self.a.load(R_RAX, mm(R_RSP, 8))
+                self.a.jmp_r(R_RAX)
+                self.a.bind(plain)
+            }
+            self.a.mov(R_RDX, R_RSI)
+            self.a.mov(R_RSI, R_RDI)
+            self.a.movi(R_RDI, 2)
+            self.call_rt(rt(RT_WRITE))
+            self.exit_code(1)
+    } else if rt_kind(r) == RT_EXIT {
+            // rax = the exit code; the terminal goes back first if
+            // key() changed it
+            self.flush_out()
+            if self.uses_rt(rt(RT_KEY)) or self.prog.screen {
+                self.a.push(R_RAX)
+                if self.uses_rt(rt(RT_KEY)) {
+                    self.call_rt(rt(RT_KEYRESTORE))
+                }
+                if self.prog.screen {
+                    self.call_rt(rt(RT_SCREENRESTORE))
+                }
+                self.a.pop(R_RAX)
+            }
+            if self.os == OS_LINUX {
+                    self.a.mov(R_RDI, R_RAX)
+                    self.sys(231)
+            } else if self.os == OS_WINDOWS {
+                    self.a.mov(R_RCX, R_RAX)
+                    self.win_call("ExitProcess", [])
+            }
+    } else if rt_kind(r) == RT_SCREENRESTORE {
+            restore := "\x1b[0m\x1b[?25h"
+            done := self.a.label()
+            if self.os == OS_LINUX {
+                    tmp := self.bss("termios_tmp", 64)
+                    self.a.movi(R_RDI, 1)
+                    self.a.movi(R_RSI, 0x5401)
+                    self.a.lea(R_RDX, tmp)
+                    self.sys(16)
+                    self.a.test(R_RAX, R_RAX)
+                    self.a.jcc(CC_NE, done)
+            } else if self.os == OS_WINDOWS {
+                    handles := self.bss("handles", 24)
+                    tmp := self.bss("tmp32", 8)
+                    self.a.load(R_RCX, mem_plus(handles, 8))
+                    self.a.lea(R_RDX, tmp)
+                    self.win_call("GetConsoleMode", [])
+                    self.a.test32(R_RAX, R_RAX)
+                    self.a.jcc(CC_E, done)
+            }
+            self.a.movi(R_RDI, 1)
+            self.lea_lit(R_RSI, restore)
+            self.a.movi(R_RDX, blen(restore))
+            self.call_rt(rt(RT_WRITE))
+            self.a.bind(done)
+            self.a.ret()
+    } else if rt_kind(r) == RT_INDEXERROR {
+            // rdi = index, rsi = the list's length, rdx, rcx = the place
+            // (text): writes the error and stops
+            self.a.alui(ALU_SUB, R_RSP, 56)
+            self.a.store(mm(R_RSP, 24), R_RSI)
+            self.a.store(mm(R_RSP, 32), R_RDX)
+            self.a.store(mm(R_RSP, 40), R_RCX)
+            self.a.store(mm(R_RSP, 48), R_RDI)
+            self.a.movi(R_RAX, 0)
+            for k in 0..3 {
+                self.a.store(mm(R_RSP, 8 * k), R_RAX)
+            }
+            self.sb_lit(R_RSP, "error: index ")
+            self.a.mov(R_RDI, R_RSP)
+            self.a.load(R_RSI, mm(R_RSP, 48))
+            self.a.movi(R_RDX, 1)
+            self.call_rt(rt(RT_SBINT))
+            // "(length 5: indexes go 0 to 4)", or "(it's empty)"
+            empty := self.a.label()
+            said := self.a.label()
+            self.sb_lit(R_RSP, " is outside the list (")
+            self.a.load(R_RAX, mm(R_RSP, 24))
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, empty)
+            self.sb_lit(R_RSP, "length ")
+            self.a.mov(R_RDI, R_RSP)
+            self.a.load(R_RSI, mm(R_RSP, 24))
+            self.a.movi(R_RDX, 0)
+            self.call_rt(rt(RT_SBINT))
+            self.sb_lit(R_RSP, ": indexes go 0 to ")
+            self.a.mov(R_RDI, R_RSP)
+            self.a.load(R_RSI, mm(R_RSP, 24))
+            self.a.alui(ALU_SUB, R_RSI, 1)
+            self.a.movi(R_RDX, 0)
+            self.call_rt(rt(RT_SBINT))
+            self.a.jmp(said)
+            self.a.bind(empty)
+            self.sb_lit(R_RSP, "it's empty")
+            self.a.bind(said)
+            self.sb_lit(R_RSP, ")\n")
+            self.a.mov(R_RDI, R_RSP)
+            self.a.load(R_RSI, mm(R_RSP, 32))
+            self.a.load(R_RDX, mm(R_RSP, 40))
+            self.call_rt(rt(RT_SBAPPEND))
+            self.a.mov(R_RDI, R_RSP)
+            self.call_rt(rt(RT_SBFINISH))
+            self.a.mov(R_RDI, R_RAX)
+            self.a.mov(R_RSI, R_RDX)
+            p := self.rt_label(rt(RT_PANIC))
+            self.a.jmp(p)
+    } else if rt_kind(r) == RT_OSALLOC {
+        self.rt_os_alloc()
+    } else if rt_kind(r) == RT_ALLOC {
+        self.rt_alloc()
+    } else if rt_kind(r) == RT_GROW {
+        self.rt_grow()
+    } else if rt_kind(r) == RT_FREE {
+        self.rt_free()
+    } else if rt_kind(r) == RT_WIPEFREE {
+            done := self.a.label()
+            self.a.test(R_RDI, R_RDI)
+            self.a.jcc(CC_E, done)
+            self.a.load(R_RCX, mm(R_RDI, -8))
+            self.a.test(R_RCX, R_RCX)
+            self.a.jcc(CC_E, done)
+            self.a.push(R_RDI)
+            self.a.shr_i(R_RCX, 8)
+            self.a.alui(ALU_SUB, R_RCX, 8)
+            self.a.movi(R_RAX, 0)
+            self.a.rep_stosb()
+            self.a.pop(R_RDI)
+            free := self.rt_label(rt(RT_FREE))
+            self.a.jmp(free)
+            self.a.bind(done)
+            self.a.ret()
+    } else if rt_kind(r) == RT_LASTERROR {
+            // -> rax, rdx = the text, the caller's own (StrCopy takes
+            // the length word before it for a heap block's header)
+            st := self.try_state(R_RAX)
+            self.a.load(R_RSI, mem_plus(st, 8))
+            self.a.lea(R_RDI, mem_plus(st, 16))
+            copy := self.rt_label(rt(RT_STRCOPY))
+            self.a.jmp(copy)
+    } else if rt_kind(r) == RT_STRCOPY {
+            // rdi, rsi = string -> rax, rdx = a copy this caller owns
+            heap := self.a.label()
+            empty := self.a.label()
+            self.a.mov(R_RAX, R_RDI)
+            self.a.mov(R_RDX, R_RSI)
+            self.a.test(R_RSI, R_RSI)
+            self.a.jcc(CC_E, empty)
+            self.a.alui_m(ALU_CMP, mm(R_RDI, -8), 0)
+            self.a.jcc(CC_NE, heap)
+            self.a.ret()
+            self.a.bind(heap)
+            self.a.push(R_RDI)
+            self.a.push(R_RSI)
+            self.a.mov(R_RDI, R_RSI)
+            self.call_rt(rt(RT_ALLOC))
+            self.a.pop(R_RCX)
+            self.a.pop(R_RSI)
+            self.a.push(R_RAX)
+            self.a.push(R_RCX)
+            self.a.mov(R_RDI, R_RAX)
+            self.a.rep_movsb()
+            self.a.pop(R_RDX)
+            self.a.pop(R_RAX)
+            self.a.ret()
+            self.a.bind(empty)
+            self.lea_lit(R_RAX, "")
+            self.a.ret()
+    } else if rt_kind(r) == RT_SBAPPEND {
+        self.rt_sb_append()
+    } else if rt_kind(r) == RT_STRAPPEND {
+        self.rt_str_append()
+    } else if rt_kind(r) == RT_STRADDCHAR {
+        self.rt_str_add_char()
+    } else if rt_kind(r) == RT_SBINT {
+        self.rt_sb_int()
+    } else if rt_kind(r) == RT_SBHEX {
+        self.rt_sb_hex()
+    } else if rt_kind(r) == RT_SBCHAR {
+        self.rt_sb_char()
+    } else if rt_kind(r) == RT_SBADOPT {
+            // rdi = builder, rsi, rdx = a string its owner hands over:
+            // the builder goes on from it, with what its block can hold
+            // (0 for a literal or "", so the first append copies it)
+            done := self.a.label()
+            self.a.store(mm(R_RDI, 0), R_RSI)
+            self.a.store(mm(R_RDI, 8), R_RDX)
+            self.a.movi(R_RAX, 0)
+            self.a.test(R_RSI, R_RSI)
+            self.a.jcc(CC_E, done)
+            self.a.load(R_RAX, mm(R_RSI, -8))
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, done)
+            self.a.shr_i(R_RAX, 8)
+            self.a.alui(ALU_SUB, R_RAX, 8)
+            self.a.bind(done)
+            self.a.store(mm(R_RDI, 16), R_RAX)
+            self.a.ret()
+    } else if rt_kind(r) == RT_SBFINISH {
+            // rdi = builder -> rax, rdx
+            empty := self.a.label()
+            self.a.load(R_RDX, mm(R_RDI, 8))
+            self.a.test(R_RDX, R_RDX)
+            self.a.jcc(CC_E, empty)
+            self.a.load(R_RAX, mm(R_RDI, 0))
+            self.a.ret()
+            self.a.bind(empty)
+            self.lea_lit(R_RAX, "")
+            self.a.ret()
+    } else if rt_kind(r) == RT_STREQ {
+            // (rdi, rsi) == (rdx, rcx) -> eax; the lengths are checked
+            // first, then 16 bytes a step (the last step reading the
+            // last 16, over what's been compared already), 8 for
+            // shorter strings, bytes under 8
+            no := self.a.label()
+            yes := self.a.label()
+            small := self.a.label()
+            tiny := self.a.label()
+            wide := self.a.label()
+            last16 := self.a.label()
+            bytes := self.a.label()
+            self.a.alu(ALU_CMP, R_RSI, R_RCX)
+            self.a.jcc(CC_NE, no)
+            self.a.alu(ALU_CMP, R_RDI, R_RDX)
+            self.a.jcc(CC_E, yes)
+            self.a.alui(ALU_CMP, R_RSI, 16)
+            self.a.jcc(CC_B, small)
+            self.a.lea(R_R8, mm(R_RSI, -16))
+            self.a.movi(R_R9, 0)
+            self.a.bind(wide)
+            self.a.alu(ALU_CMP, R_R9, R_R8)
+            self.a.jcc(CC_AE, last16)
+            self.a.movdqu_load(0, mmi(R_RDI, R_R9, 1, 0))
+            self.a.movdqu_load(1, mmi(R_RDX, R_R9, 1, 0))
+            self.a.pcmpeqb(0, 1)
+            self.a.pmovmskb(R_RAX, 0)
+            self.a.alui32(ALU_CMP, R_RAX, 0xFFFF)
+            self.a.jcc(CC_NE, no)
+            self.a.alui(ALU_ADD, R_R9, 16)
+            self.a.jmp(wide)
+            self.a.bind(last16)
+            self.a.movdqu_load(0, mmi(R_RDI, R_R8, 1, 0))
+            self.a.movdqu_load(1, mmi(R_RDX, R_R8, 1, 0))
+            self.a.pcmpeqb(0, 1)
+            self.a.pmovmskb(R_RAX, 0)
+            self.a.alui32(ALU_CMP, R_RAX, 0xFFFF)
+            self.a.jcc(CC_NE, no)
+            self.a.jmp(yes)
+            self.a.bind(small)
+            self.a.alui(ALU_CMP, R_RSI, 8)
+            self.a.jcc(CC_B, tiny)
+            self.a.load(R_RAX, mm(R_RDI, 0))
+            self.a.alu_m(ALU_CMP, R_RAX, mm(R_RDX, 0))
+            self.a.jcc(CC_NE, no)
+            self.a.load(R_RAX, mmi(R_RDI, R_RSI, 1, -8))
+            self.a.alu_m(ALU_CMP, R_RAX, mmi(R_RDX, R_RSI, 1, -8))
+            self.a.jcc(CC_NE, no)
+            self.a.jmp(yes)
+            self.a.bind(tiny)
+            self.a.test(R_RSI, R_RSI)
+            self.a.jcc(CC_E, yes)
+            self.a.bind(bytes)
+            self.a.load_u8(R_RAX, mm(R_RDI, 0))
+            self.a.load_u8(R_RCX, mm(R_RDX, 0))
+            self.a.alu(ALU_CMP, R_RAX, R_RCX)
+            self.a.jcc(CC_NE, no)
+            self.a.inc(R_RDI)
+            self.a.inc(R_RDX)
+            self.a.dec(R_RSI)
+            self.a.jcc(CC_NE, bytes)
+            self.a.bind(yes)
+            self.a.movi(R_RAX, 1)
+            self.a.ret()
+            self.a.bind(no)
+            self.a.movi(R_RAX, 0)
+            self.a.ret()
+    } else if rt_kind(r) == RT_STRCHARS {
+            // rdi, rsi -> rax = number of letters (UTF-8 lead bytes)
+            // Sixteen bytes a round while there are that many: a byte
+            // starts a letter unless it's 0x80..0xBF, which as a
+            // signed byte is "not above -65". Each match adds one to
+            // its own byte counter; before those can pass 255 they're
+            // summed into rax.
+            done := self.a.label()
+            tail := self.a.label()
+            ok := self.a.label()
+            self.a.movi(R_RAX, 0)
+            self.a.movi(R_R8, 0xBF)
+            self.a.movq_xr(1, R_R8)
+            self.a.splat_byte(1)
+            self.a.pxor(3, 3)
+            outer := self.a.here()
+            self.a.alui(ALU_CMP, R_RSI, 16)
+            self.a.jcc(CC_B, tail)
+            self.a.mov(R_RCX, R_RSI)
+            self.a.shr_i(R_RCX, 4)
+            self.a.alui(ALU_CMP, R_RCX, 255)
+            self.a.jcc(CC_BE, ok)
+            self.a.movi(R_RCX, 255)
+            self.a.bind(ok)
+            self.a.pxor(2, 2)
+            inner := self.a.here()
+            self.a.movdqu_load(0, mm(R_RDI, 0))
+            self.a.pcmpgtb(0, 1)
+            self.a.psubb(2, 0)
+            self.a.alui(ALU_ADD, R_RDI, 16)
+            self.a.alui(ALU_SUB, R_RSI, 16)
+            self.a.dec(R_RCX)
+            self.a.jcc(CC_NE, inner)
+            self.a.psadbw(2, 3)
+            self.a.movq_rx(R_R8, 2)
+            self.a.alu(ALU_ADD, R_RAX, R_R8)
+            self.a.pshufd(2, 2, 0xEE)
+            self.a.movq_rx(R_R8, 2)
+            self.a.alu(ALU_ADD, R_RAX, R_R8)
+            self.a.jmp(outer)
+            // Under 16 left: 16 bytes read at once and those past the
+            // text masked off (byte k kept when rsi > k). They're read
+            // from rdi unless that would cross into the next 4 KB page;
+            // then they're the 16 that end where the text ends (what's
+            // before rdi is on the same page, or counted already) and
+            // the mask is turned around (rsi > 15 - k).
+            self.a.bind(tail)
+            self.a.test(R_RSI, R_RSI)
+            self.a.jcc(CC_E, done)
+            low := self.a.label()
+            self.lea_lit(R_RCX, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x0F\x0E\x0D\x0C\x0B\x0A\x09\x08\x07\x06\x05\x04\x03\x02\x01\x00")
+            self.a.mov32(R_RDX, R_RDI)
+            self.a.alui32(ALU_AND, R_RDX, 4095)
+            self.a.alui32(ALU_CMP, R_RDX, 4080)
+            self.a.jcc(CC_BE, low)
+            self.a.lea(R_RDI, mmi(R_RDI, R_RSI, 1, -16))
+            self.a.alui(ALU_ADD, R_RCX, 16)
+            self.a.bind(low)
+            self.a.movdqu_load(0, mm(R_RDI, 0))
+            self.a.pcmpgtb(0, 1)
+            self.a.movq_xr(2, R_RSI)
+            self.a.splat_byte(2)
+            self.a.movdqu_load(4, mm(R_RCX, 0))
+            self.a.pcmpgtb(2, 4)
+            self.a.pand(0, 2)
+            self.a.pxor(2, 2)
+            self.a.psubb(2, 0)
+            self.a.psadbw(2, 3)
+            self.a.movq_rx(R_R8, 2)
+            self.a.alu(ALU_ADD, R_RAX, R_R8)
+            self.a.pshufd(2, 2, 0xEE)
+            self.a.movq_rx(R_R8, 2)
+            self.a.alu(ALU_ADD, R_RAX, R_R8)
+            self.a.bind(done)
+            self.a.ret()
+    } else if rt_kind(r) == RT_REFILL {
+        self.rt_refill()
+    } else if rt_kind(r) == RT_READLINE {
+        self.rt_read_line()
+    } else if rt_kind(r) == RT_PARSEINT {
+        self.rt_parse_int()
+    } else if rt_kind(r) == RT_INPUT {
+        self.rt_input()
+    } else if rt_kind(r) == RT_ECHOOFF {
+        self.rt_echo_off()
+    } else if rt_kind(r) == RT_ECHOON {
+        self.rt_echo_on()
+    } else if rt_kind(r) == RT_SIGINT {
+            // Ctrl+C during input.secret or after key(): give the
+            // terminal back the way it was
+            if self.uses_rt(rt(RT_KEY)) {
+                self.call_rt(rt(RT_KEYRESTORE))
+            }
+            if self.prog.screen {
+                self.call_rt(rt(RT_SCREENRESTORE))
+            }
+            flag := self.bss("echo_off", 8)
+            skip := self.a.label()
+            self.a.alui_m(ALU_CMP, flag, 0)
+            self.a.jcc(CC_E, skip)
+            self.restore_termios()
+            self.a.bind(skip)
+            self.flush_out()
+            self.a.movi(R_RDI, 1)
+            self.lea_lit(R_RSI, "\n")
+            self.a.movi(R_RDX, 1)
+            self.sys(1)
+            self.a.movi(R_RDI, 130)
+            self.sys(231)
+    } else if rt_kind(r) == RT_SIGRETURN {
+        self.sys(15)
+    } else if rt_kind(r) == RT_STACKOVERFLOW {
+            text := self.overflow
+            if self.os == OS_WINDOWS {
+                // (rcx = EXCEPTION_POINTERS: only a stack overflow,
+                // 0xC00000FD; anything else goes on to the next handler)
+                pass := self.a.label()
+                self.a.load(R_RAX, mm(R_RCX, 0))
+                self.a.load32(R_RAX, mm(R_RAX, 0))
+                self.a.movi(R_RDX, 0xC00000FD)
+                self.a.alu(ALU_CMP, R_RAX, R_RDX)
+                self.a.jcc(CC_NE, pass)
+                if self.has_try() {
+                    // (not something a try can come back from)
+                    st := self.try_state(R_RAX)
+                    self.a.store_imm(st, 0)
+                }
+                self.lea_lit(R_RDI, text)
+                self.a.movi(R_RSI, blen(text))
+                p := self.rt_label(rt(RT_PANIC))
+                self.a.jmp(p)
+                self.a.bind(pass)
+                self.a.movi(R_RAX, 0)
+                self.a.ret()
+            } else {
+                if self.has_try() {
+                    // (not something a try can come back from)
+                    st := self.try_state(R_RAX)
+                    self.a.store_imm(st, 0)
+                }
+                self.lea_lit(R_RDI, text)
+                self.a.movi(R_RSI, blen(text))
+                p := self.rt_label(rt(RT_PANIC))
+                self.a.jmp(p)
+            }
+    } else if rt_kind(r) == RT_CTRLHANDLER {
+            if self.uses_rt(rt(RT_KEY)) {
+                self.call_rt(rt(RT_KEYRESTORE))
+            }
+            if self.prog.screen {
+                self.call_rt(rt(RT_SCREENRESTORE))
+            }
+            handles := self.bss("handles", 24)
+            mode := self.bss("cmode", 8)
+            flag := self.bss("echo_off", 8)
+            skip := self.a.label()
+            self.a.alui_m(ALU_CMP, flag, 0)
+            self.a.jcc(CC_E, skip)
+            self.a.load(R_RCX, handles)
+            self.a.load32(R_RDX, mode)
+            self.win_call("SetConsoleMode", [])
+            self.a.bind(skip)
+            self.flush_out()
+            self.a.movi(R_RCX, 130)
+            self.win_call("ExitProcess", [])
+    } else if rt_kind(r) == RT_STRUPPER or rt_kind(r) == RT_STRLOWER or rt_kind(r) == RT_STRCASE or rt_kind(r) == RT_STRDUP or rt_kind(r) == RT_STRTRIM or rt_kind(r) == RT_STRFINDBYTE or rt_kind(r) == RT_STRCONTAINS or rt_kind(r) == RT_STRFIND or rt_kind(r) == RT_STRSTARTS or rt_kind(r) == RT_STRENDS or rt_kind(r) == RT_STRREPEAT or rt_kind(r) == RT_STRREPLACE or rt_kind(r) == RT_STRSPLIT or rt_kind(r) == RT_STRWORDS or rt_kind(r) == RT_STRLINES or rt_kind(r) == RT_STRTOCHARS or rt_kind(r) == RT_STRISINT or rt_kind(r) == RT_STRSKIP or rt_kind(r) == RT_STRSLICE or rt_kind(r) == RT_STRAT or rt_kind(r) == RT_STRDECODE or rt_kind(r) == RT_STRNEXT or rt_kind(r) == RT_STRPAD or rt_kind(r) == RT_ARGSINIT {
+        self.emit_str_rt(r)
+    } else if rt_kind(r) == RT_LISTNEW or rt_kind(r) == RT_LISTADD or rt_kind(r) == RT_LISTFREE or rt_kind(r) == RT_LISTCOPY or rt_kind(r) == RT_LISTCLEAR or rt_kind(r) == RT_SBLIST or rt_kind(r) == RT_LISTINSERT or rt_kind(r) == RT_LISTREMOVE or rt_kind(r) == RT_LISTJOIN or rt_kind(r) == RT_LISTFINDINT or rt_kind(r) == RT_LISTFINDSTR or rt_kind(r) == RT_LISTSORT or rt_kind(r) == RT_LISTRADIX or rt_kind(r) == RT_LISTSORTS or rt_kind(r) == RT_LISTSORTF or rt_kind(r) == RT_STRCMP or rt_kind(r) == RT_LISTSLICE or rt_kind(r) == RT_LISTREPEAT or rt_kind(r) == RT_LISTREVERSE {
+        self.emit_list_rt(r)
+    } else if rt_kind(r) == RT_STRUCTFREE or rt_kind(r) == RT_STRUCTCOPY or rt_kind(r) == RT_SBSTRUCT or rt_kind(r) == RT_SBENUM or rt_kind(r) == RT_SBENUMLIST or rt_kind(r) == RT_STRUCTLISTFREE or rt_kind(r) == RT_STRUCTLISTCOPY or rt_kind(r) == RT_STRUCTLISTCLEAR or rt_kind(r) == RT_SBSTRUCTLIST or rt_kind(r) == RT_NESTEDFREE or rt_kind(r) == RT_NESTEDCLEAR or rt_kind(r) == RT_NESTEDCOPY or rt_kind(r) == RT_SBNESTED or rt_kind(r) == RT_LISTFINDNESTED or rt_kind(r) == RT_SBOPT or rt_kind(r) == RT_LISTEQ or rt_kind(r) == RT_STRUCTEQ or rt_kind(r) == RT_LISTFINDSTRUCT or rt_kind(r) == RT_LISTSORTBY {
+        self.emit_struct_rt(r)
+    } else if rt_kind(r) == RT_RANDNEXT or rt_kind(r) == RT_RANDRANGE or rt_kind(r) == RT_RANDDOUBLE or rt_kind(r) == RT_RANDSEED or rt_kind(r) == RT_LISTSHUFFLE {
+        self.emit_random_rt(r)
+    } else if rt_kind(r) == RT_KEY or rt_kind(r) == RT_KEYBYTE or rt_kind(r) == RT_KEYWAIT or rt_kind(r) == RT_KEYRAW or rt_kind(r) == RT_KEYRESTORE {
+        self.emit_key_rt(r)
+    } else if rt_kind(r) == RT_TERMEXEC or rt_kind(r) == RT_TERMRUN or rt_kind(r) == RT_TERMCAPTURE or rt_kind(r) == RT_TERMCODE {
+        self.emit_term_rt(r)
+    } else if rt_kind(r) == RT_FILEPATH or rt_kind(r) == RT_FILEOPEN or rt_kind(r) == RT_FILEERR or rt_kind(r) == RT_FILEREAD or rt_kind(r) == RT_FILEWRITE or rt_kind(r) == RT_FILEEXISTS or rt_kind(r) == RT_FILEDELETE {
+        self.emit_file_rt(r)
+    } else if rt_kind(r) == RT_SBDOUBLE or rt_kind(r) == RT_FMTFIXED or rt_kind(r) == RT_WAITMSF or rt_kind(r) == RT_U64TOF64 or rt_kind(r) == RT_F64TOU64 or rt_kind(r) == RT_PARSEDOUBLE or rt_kind(r) == RT_STRISDOUBLE or rt_kind(r) == RT_SCALE10 or rt_kind(r) == RT_FMOD or rt_kind(r) == RT_MSQRT or rt_kind(r) == RT_MFLOOR or rt_kind(r) == RT_MCEIL or rt_kind(r) == RT_MROUND or rt_kind(r) == RT_MABSF or rt_kind(r) == RT_MABSI or rt_kind(r) == RT_MMINF or rt_kind(r) == RT_MMAXF or rt_kind(r) == RT_MMINI or rt_kind(r) == RT_MMAXI or rt_kind(r) == RT_MMINU or rt_kind(r) == RT_MMAXU or rt_kind(r) == RT_MSIN or rt_kind(r) == RT_MCOS or rt_kind(r) == RT_MTAN or rt_kind(r) == RT_MATAN or rt_kind(r) == RT_MATAN2 or rt_kind(r) == RT_MEXP or rt_kind(r) == RT_MLOG or rt_kind(r) == RT_MLOG2 or rt_kind(r) == RT_MLOG10 or rt_kind(r) == RT_MPOW {
+        self.emit_double_rt(r)
+    } else if rt_kind(r) == RT_THREADSTART or rt_kind(r) == RT_THREADENTRY or rt_kind(r) == RT_THREADJOIN or rt_kind(r) == RT_THREADADOPT or rt_kind(r) == RT_THREADDONE or rt_kind(r) == RT_THREADDROP or rt_kind(r) == RT_THREADLISTDROP or rt_kind(r) == RT_THREADAWAITALL or rt_kind(r) == RT_THREADFREE or rt_kind(r) == RT_CORES {
+        self.emit_thread_rt(r)
+    } else if rt_kind(r) == RT_SYS or rt_kind(r) == RT_WIN or rt_kind(r) == RT_WINFN or rt_kind(r) == RT_MEMORY or rt_kind(r) == RT_SAME {
+        self.emit_system_rt(r)
+    } else {
+        self.emit_task_rt(r)
+    }
+}
+
+// Does the program use `try`? (Its hidden functions are \u{1}tryH...)
+fn Gen.has_try(mut self) -> bool {
+    for f in self.prog.funcs {
+        if f.name.starts_with("\x01tryH") {
+            return true
+        }
+    }
+    return false
+}
+
+// Where the innermost try's record is noted (0: no try is running);
+// after it the last caught error: its length, then 256 bytes of text.
+// Each thread has its own (in its block: `r` is used to find it).
+fn Gen.try_state(mut self, int r) -> Mem {
+    if self.threads {
+        self.thread_block(r)
+        return mm(r, TH_TRY)
+    }
+    return self.bss("try_state", 272)
+}
+
+fn Gen.exit_code(mut self, int.long code) {
+    self.flush_out()
+    if self.uses_rt(rt(RT_KEY)) {
+        self.call_rt(rt(RT_KEYRESTORE))
+    }
+    if self.prog.screen {
+        self.call_rt(rt(RT_SCREENRESTORE))
+    }
+    if self.os == OS_LINUX {
+            self.a.movi(R_RDI, code)
+            self.sys(231)
+    } else if self.os == OS_WINDOWS {
+            self.a.movi(R_RCX, code)
+            self.win_call("ExitProcess", [])
+    }
+}
+
+fn Gen.panic_here(mut self, string msg) {
+    text := "error: {msg}\n"
+    self.lea_lit(R_RDI, text)
+    self.a.movi(R_RSI, blen(text))
+    p := self.rt_label(rt(RT_PANIC))
+    self.a.jmp(p)
+}
+
+// ---------- output ----------
+
+// print's way out. What goes to standard output is collected in a
+// buffer when that isn't a terminal (out_on, set at the start) and
+// written when the buffer fills, and before the program reads, waits,
+// runs a command, writes an error or ends: a million printed lines
+// are a few dozen system calls, not a million. To a terminal every
+// print still shows at once.
+fn Gen.rt_write(mut self) {
+    // edi = 1 or 2, rsi = bytes, rdx = length
+    if !self.out_buffered() {
+        raw := self.rt_label(rt(RT_WRITERAW))
+        self.a.jmp(raw)
+        return
+    }
+    on := self.bss("out_on", 8)
+    len := self.bss("out_len", 8)
+    buf := self.bss("out_buf", RTM_OUT_BUF)
+    raw := self.rt_label(rt(RT_WRITERAW))
+    other := self.a.label()
+    room := self.a.label()
+    self.a.alui32(ALU_CMP, R_RDI, 1)
+    self.a.jcc(CC_NE, other)
+    self.a.alui_m(ALU_CMP, on, 0)
+    self.a.jcc(CC_E, raw)
+    self.a.load(R_RAX, len)
+    self.a.lea(R_RCX, mmi(R_RAX, R_RDX, 1, 0))
+    self.a.alui(ALU_CMP, R_RCX, RTM_OUT_BUF)
+    self.a.jcc(CC_BE, room)
+    // no room: what's there goes out; something bigger than the
+    // whole buffer is written as it is
+    self.call_rt(rt(RT_FLUSH))
+    self.a.alui(ALU_CMP, R_RDX, RTM_OUT_BUF)
+    self.a.jcc(CC_A, raw)
+    self.a.movi(R_RAX, 0)
+    self.a.bind(room)
+    self.a.push(R_RDI)
+    self.a.push(R_RSI)
+    self.a.lea(R_RDI, buf)
+    self.a.alu(ALU_ADD, R_RDI, R_RAX)
+    self.a.mov(R_RCX, R_RDX)
+    self.a.rep_movsb()
+    self.a.alu(ALU_ADD, R_RAX, R_RDX)
+    self.a.store(len, R_RAX)
+    self.a.pop(R_RSI)
+    self.a.pop(R_RDI)
+    self.a.ret()
+    // an error message: after everything printed so far
+    self.a.bind(other)
+    self.call_rt(rt(RT_FLUSH))
+    self.a.jmp(raw)
+}
+
+fn Gen.rt_write_raw(mut self) {
+    // edi = 1 or 2, rsi = bytes, rdx = length
+    if self.os == OS_LINUX {
+            done := self.a.label()
+            err := self.a.label()
+            top := self.a.here()
+            self.a.test(R_RDX, R_RDX)
+            self.a.jcc(CC_E, done)
+            self.sys(1)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_S, err)
+            self.a.alu(ALU_ADD, R_RSI, R_RAX)
+            self.a.alu(ALU_SUB, R_RDX, R_RAX)
+            self.a.jmp(top)
+            self.a.bind(err)
+            self.a.alui(ALU_CMP, R_RAX, -4)
+            self.a.jcc(CC_E, top)
+            self.a.bind(done)
+            self.a.ret()
+    } else if self.os == OS_WINDOWS {
+            handles := self.bss("handles", 24)
+            done := self.a.label()
+            for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+                self.a.push(r)
+            }
+            // how much got written: on the stack (threads write at once)
+            self.a.push(R_RAX)
+            written := mm(R_RSP, 0)
+            self.a.mov(R_R12, R_RSI)
+            self.a.mov(R_R13, R_RDX)
+            self.a.mov32(R_RAX, R_RDI)
+            self.a.lea(R_RCX, handles)
+            self.a.load(R_R14, mmi(R_RCX, R_RAX, 8, 0))
+            if self.unicode {
+                console := self.bss("console", 24)
+                wide := self.a.label()
+                self.a.lea(R_RCX, console)
+                self.a.alui_m(ALU_CMP, mmi(R_RCX, R_RAX, 8, 0), 0)
+                self.a.jcc(CC_NE, wide)
+                self.write_file_loop(done, written)
+                // console + non-ASCII: convert to UTF-16 and use WriteConsoleW
+                self.a.bind(wide)
+                self.a.movi(R_RCX, 65001)
+                self.a.movi(R_RDX, 0)
+                self.a.mov(R_R8, R_R12)
+                self.a.mov32(R_R9, R_R13)
+                self.a.movi(R_R10, 0)
+                self.a.movi(R_R11, 0)
+                self.win_call("MultiByteToWideChar", [R_R10, R_R11])
+                self.a.test32(R_RAX, R_RAX)
+                self.a.jcc(CC_E, done)
+                self.a.mov32(R_R15, R_RAX)
+                self.a.lea(R_RDI, mmi(R_R15, R_R15, 1, 0))
+                self.call_rt(rt(RT_ALLOC))
+                self.a.mov(R_RBX, R_RAX)
+                self.a.movi(R_RCX, 65001)
+                self.a.movi(R_RDX, 0)
+                self.a.mov(R_R8, R_R12)
+                self.a.mov32(R_R9, R_R13)
+                self.a.mov(R_R10, R_RBX)
+                self.a.mov(R_R11, R_R15)
+                self.win_call("MultiByteToWideChar", [R_R10, R_R11])
+                self.a.mov(R_RCX, R_R14)
+                self.a.mov(R_RDX, R_RBX)
+                self.a.mov32(R_R8, R_R15)
+                self.a.lea(R_R9, written)
+                self.a.movi(R_R10, 0)
+                self.win_call("WriteConsoleW", [R_R10])
+                self.a.mov(R_RDI, R_RBX)
+                self.call_rt(rt(RT_FREE))
+                self.a.jmp(done)
+            } else {
+                self.write_file_loop(done, written)
+            }
+            self.a.bind(done)
+            self.a.pop(R_RCX)
+            for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+                self.a.pop(r)
+            }
+            self.a.ret()
+    }
+}
+
+// WriteFile(r14, r12, r13) until everything is written, then jump to done.
+fn Gen.write_file_loop(mut self, int done, Mem written) {
+    top := self.a.here()
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_E, done)
+    self.a.mov(R_RCX, R_R14)
+    self.a.mov(R_RDX, R_R12)
+    self.a.mov32(R_R8, R_R13)
+    self.a.lea(R_R9, written)
+    self.a.movi(R_R10, 0)
+    self.win_call("WriteFile", [R_R10])
+    self.a.test32(R_RAX, R_RAX)
+    self.a.jcc(CC_E, done)
+    self.a.load32(R_RAX, written)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, done)
+    self.a.alu(ALU_ADD, R_R12, R_RAX)
+    self.a.alu(ALU_SUB, R_R13, R_RAX)
+    self.a.jmp(top)
+}
+
+// ---------- memory ----------
+
+fn Gen.rt_os_alloc(mut self) {
+    // rdi = bytes -> rax = fresh zeroed memory
+    oom := self.a.label()
+    if self.os == OS_LINUX {
+            self.a.mov(R_RSI, R_RDI)
+            self.a.movi(R_RDI, 0)
+            self.a.movi(R_RDX, 3)
+            self.a.movi(R_R10, 0x22)
+            self.a.movi(R_R8, -1)
+            self.a.movi(R_R9, 0)
+            self.sys(9)
+            self.a.alui(ALU_CMP, R_RAX, -4096)
+            self.a.jcc(CC_A, oom)
+    } else if self.os == OS_WINDOWS {
+            self.a.mov(R_RDX, R_RDI)
+            self.a.movi(R_RCX, 0)
+            self.a.movi(R_R8, 0x3000)
+            self.a.movi(R_R9, 4)
+            self.win_call("VirtualAlloc", [])
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, oom)
+    }
+    self.a.ret()
+    self.a.bind(oom)
+    self.panic_here("out of memory")
+}
+
+// Heap blocks: an 8-byte header, then what the caller asked for. The
+// header holds the block's size in bytes (above the low byte) and its
+// size class (the low byte): class 2k is 2^k bytes, class 2k-1 is
+// 3 * 2^(k-2) bytes (24, 48, 96...: a 32-byte struct and its header
+// take 48, not 64). From 1 MB up a block is pages of its own from the
+// OS, always 2^k bytes, so it can grow in place (see Grow). Literals
+// have a header of 0 and are never freed.
+fn Gen.rt_alloc(mut self) {
+    // rdi = bytes wanted -> rax
+    // (with threads: in the running thread's block, r11 = that block)
+    threads := self.threads
+    cur := Mem()
+    end := Mem()
+    if threads {
+        cur = mm(R_R11, TH_CUR)
+        end = mm(R_R11, TH_END)
+    } else {
+        cur = self.bss("arena_cur", 8)
+        end = self.bss("arena_end", 8)
+    }
+    has_limit := false
+    limit := Mem()
+    if self.os == OS_WINDOWS {
+        has_limit = true
+        if threads {
+            limit = mm(R_R11, TH_LIMIT)
+        } else {
+            limit = self.bss("arena_limit", 8)
+        }
+    }
+    small := self.a.label()
+    have := self.a.label()
+    carve := self.a.label()
+    fresh := self.a.label()
+    big := self.a.label()
+    done := self.a.label()
+    huge := self.a.label()
+    // one block is under 2 GB, so a string's or list's length fits an int
+    self.a.mov(R_RAX, R_RDI)
+    self.a.shr_i(R_RAX, 31)
+    self.a.jcc(CC_NE, huge)
+    // rax = n - 1, n = the bytes with the header; r8 = size, r9 = class
+    self.a.lea(R_RAX, mm(R_RDI, 7))
+    self.a.alui(ALU_CMP, R_RAX, 15)
+    self.a.jcc(CC_BE, small)
+    self.a.bsr(R_RCX, R_RAX)
+    self.a.inc(R_RCX)
+    self.a.movi(R_R8, 1)
+    self.a.shl_cl(R_R8)
+    self.a.lea(R_R9, mmi(R_RCX, R_RCX, 1, 0))
+    self.a.alui(ALU_CMP, R_RCX, 20)
+    self.a.jcc(CC_AE, have)
+    // three quarters of 2^k is enough: class 2k-1
+    self.a.mov(R_R10, R_R8)
+    self.a.shr_i(R_R10, 2)
+    self.a.lea(R_R10, mmi(R_R10, R_R10, 2, 0))
+    self.a.alu(ALU_CMP, R_RAX, R_R10)
+    self.a.jcc(CC_AE, have)
+    self.a.mov(R_R8, R_R10)
+    self.a.dec(R_R9)
+    self.a.jmp(have)
+    self.a.bind(small)
+    self.a.movi(R_R8, 16)
+    self.a.movi(R_R9, 8)
+    self.a.bind(have)
+    self.heads(R_RDX)
+    self.a.load(R_RAX, mmi(R_RDX, R_R9, 8, 0))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, carve)
+    self.a.load(R_R10, mm(R_RAX, 0))
+    self.a.store(mmi(R_RDX, R_R9, 8, 0), R_R10)
+    if threads {
+        // this thread uses this list (it keeps it when it starts one)
+        self.a.store_imm(mmi(R_RDX, R_R9, 8, TH_USED - TH_HEADS), 1)
+    }
+    self.a.jmp(done)
+    self.a.bind(carve)
+    self.a.alui(ALU_CMP, R_R9, 40)
+    self.a.jcc(CC_AE, big)
+    if threads {
+        self.thread_block(R_R11)
+    }
+    self.a.load(R_RAX, cur)
+    // blocks of 1 KB and up are carved 64 bytes apart more than their
+    // size: rows of a table carved one after another then sit in
+    // different sets of the CPU's cache, where 2048 or 3072 bytes apart
+    // they'd all crowd into a few (going down a column, every row
+    // would push the last one out)
+    tight := self.a.label()
+    self.a.mov(R_RCX, R_R8)
+    self.a.alui(ALU_CMP, R_R8, 1024)
+    self.a.jcc(CC_B, tight)
+    self.a.alui(ALU_ADD, R_RCX, 64)
+    self.a.bind(tight)
+    fits := self.a.label()
+    self.a.lea(R_R10, mmi(R_RAX, R_RCX, 1, 0))
+    self.a.alu_m(ALU_CMP, R_R10, end)
+    self.a.jcc(CC_BE, fits)
+    // (no room for the gap: without it, if that fits; the arena only
+    // grows when the block itself doesn't fit, as the code below expects)
+    self.a.lea(R_R10, mmi(R_RAX, R_R8, 1, 0))
+    self.a.alu_m(ALU_CMP, R_R10, end)
+    self.a.jcc(CC_A, fresh)
+    self.a.bind(fits)
+    self.a.store(cur, R_R10)
+    self.a.jmp(done)
+    self.a.bind(fresh)
+    self.a.push(R_R8)
+    self.a.push(R_R9)
+    if threads {
+        // memory of threads this one awaited comes first
+        self.call_rt(rt(RT_THREADADOPT))
+        self.a.pop(R_R9)
+        self.a.pop(R_R8)
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_NE, have)
+        self.a.push(R_R8)
+        self.a.push(R_R9)
+    }
+    if has_limit {
+        // Windows: an arena's pages are reserved, then committed 64 KB
+        // at a time as it fills, so memory that's never used isn't
+        // committed either (r8 and r9 are on the stack)
+        new := self.a.label()
+        if threads {
+            self.thread_block(R_R11)
+        }
+        self.a.load(R_RCX, cur)
+        self.a.alu_m(ALU_ADD, R_RCX, mm(R_RSP, 8))
+        self.a.alu_m(ALU_CMP, R_RCX, limit)
+        self.a.jcc(CC_A, new)
+        self.a.alui(ALU_ADD, R_RCX, 0xFFFF)
+        self.a.alui(ALU_AND, R_RCX, -0x10000)
+        self.a.push(R_RCX)
+        self.a.mov(R_RDX, R_RCX)
+        self.a.load(R_RCX, end)
+        self.a.alu(ALU_SUB, R_RDX, R_RCX)
+        self.a.movi(R_R8, 0x1000)
+        self.a.movi(R_R9, 4)
+        self.win_call("VirtualAlloc", [])
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_E, huge)
+        self.a.pop(R_R10)
+        self.a.pop(R_R9)
+        self.a.pop(R_R8)
+        if threads {
+            self.thread_block(R_R11)
+        }
+        self.a.store(end, R_R10)
+        self.a.load(R_RAX, cur)
+        self.a.lea(R_R10, mmi(R_RAX, R_R8, 1, 0))
+        self.a.store(cur, R_R10)
+        self.a.jmp(done)
+        // a new arena: reserved whole, committed as far as needed
+        self.a.bind(new)
+        self.a.movi(R_RCX, 0)
+        self.a.movi(R_RDX, RTM_ARENA)
+        self.a.movi(R_R8, 0x2000)
+        self.a.movi(R_R9, 4)
+        self.win_call("VirtualAlloc", [])
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_E, huge)
+        self.a.load(R_RDX, mm(R_RSP, 8))
+        self.a.alui(ALU_ADD, R_RDX, 0xFFFF)
+        self.a.alui(ALU_AND, R_RDX, -0x10000)
+        self.a.push(R_RAX)
+        self.a.push(R_RDX)
+        self.a.mov(R_RCX, R_RAX)
+        self.a.movi(R_R8, 0x1000)
+        self.a.movi(R_R9, 4)
+        self.win_call("VirtualAlloc", [])
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_E, huge)
+        self.a.pop(R_R10)
+        self.a.pop(R_RAX)
+        self.a.pop(R_R9)
+        self.a.pop(R_R8)
+        if threads {
+            self.thread_block(R_R11)
+        }
+        self.a.lea(R_RCX, mmi(R_RAX, R_R10, 1, 0))
+        self.a.store(end, R_RCX)
+        self.a.lea(R_RCX, mm(R_RAX, RTM_ARENA))
+        self.a.store(limit, R_RCX)
+    } else {
+        // the first arena is 1 MB of plain pages; a program that fills
+        // it gets 2 MB ones on a 2 MB boundary, which the kernel can
+        // give as one huge page: one page fault where 512 would be
+        first := self.a.label()
+        got := self.a.label()
+        if threads {
+            self.thread_block(R_R11)
+        }
+        self.a.alui_m(ALU_CMP, end, 0)
+        self.a.jcc(CC_E, first)
+        self.a.movi(R_RDI, 2 * RTM_BIG_ARENA)
+        self.call_rt(rt(RT_OSALLOC))
+        self.a.alui(ALU_ADD, R_RAX, (RTM_BIG_ARENA - 1))
+        self.a.alui(ALU_AND, R_RAX, -RTM_BIG_ARENA)
+        // (asking for a huge page can make the kernel stop to tidy
+        // memory first, some milliseconds: only worth it for a program
+        // that has filled 16 MB and goes on. A count that two threads
+        // may both add to is good enough for that.)
+        plain := self.a.label()
+        count := self.bss("arena_count", 8)
+        self.a.load(R_RCX, count)
+        self.a.inc(R_RCX)
+        self.a.store(count, R_RCX)
+        self.a.alui(ALU_CMP, R_RCX, 8)
+        self.a.jcc(CC_B, plain)
+        self.a.push(R_RAX)
+        self.a.mov(R_RDI, R_RAX)
+        self.a.movi(R_RSI, RTM_BIG_ARENA)
+        self.a.movi(R_RDX, 14)  // MADV_HUGEPAGE
+        self.sys(28)  // madvise
+        self.a.pop(R_RAX)
+        self.a.bind(plain)
+        self.a.movi(R_R10, RTM_BIG_ARENA)
+        self.a.jmp(got)
+        self.a.bind(first)
+        self.a.movi(R_RDI, RTM_ARENA)
+        self.call_rt(rt(RT_OSALLOC))
+        self.a.movi(R_R10, RTM_ARENA)
+        self.a.bind(got)
+        self.a.alu(ALU_ADD, R_R10, R_RAX)
+        self.a.pop(R_R9)
+        self.a.pop(R_R8)
+        if threads {
+            self.thread_block(R_R11)
+        }
+        self.a.store(end, R_R10)
+    }
+    self.a.lea(R_R10, mmi(R_RAX, R_R8, 1, 0))
+    self.a.store(cur, R_R10)
+    self.a.jmp(done)
+    self.a.bind(big)
+    self.a.push(R_R8)
+    self.a.push(R_R9)
+    self.a.mov(R_RDI, R_R8)
+    self.call_rt(rt(RT_OSALLOC))
+    self.a.pop(R_R9)
+    self.a.pop(R_R8)
+    self.a.bind(done)
+    self.a.shl_i(R_R8, 8)
+    self.a.alu(ALU_OR, R_R8, R_R9)
+    self.a.store(mm(R_RAX, 0), R_R8)
+    self.a.alui(ALU_ADD, R_RAX, 8)
+    self.a.ret()
+    // over 2 GB: ask the OS for an impossible size, which reports
+    // "out of memory" (cheaper than a message of its own)
+    self.a.bind(huge)
+    self.a.movi(R_RDI, -1)
+    os := self.rt_label(rt(RT_OSALLOC))
+    self.a.jmp(os)
+}
+
+// The header of a 2^k-byte block of class r8 (= 2k), into `at`.
+// Uses rcx and r10.
+fn Gen.big_header(mut self, Mem at) {
+    self.a.mov(R_RCX, R_R8)
+    self.a.shr_i(R_RCX, 1)
+    self.a.movi(R_R10, 1)
+    self.a.shl_cl(R_R10)
+    self.a.shl_i(R_R10, 8)
+    self.a.alu(ALU_OR, R_R10, R_R8)
+    self.a.store(at, R_R10)
+}
+
+fn Gen.rt_grow(mut self) {
+    // rdi = block from alloc, rsi = bytes in use, rdx = bytes wanted ->
+    // rax = a block that big starting with those bytes; the old one is
+    // freed or grown where it is. A big block (1 MB and up) is pages of
+    // its own from the OS: Linux moves them (mremap), Windows tries to
+    // add the pages right after it; no copying either way.
+    copy := self.a.label()
+    undo := self.a.label()
+    have := self.a.label()
+    // no block yet (a new string builder): a fresh one
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, copy)
+    self.a.load(R_RCX, mm(R_RDI, -8))
+    if self.check_mem {
+        // a checked build: growing a freed block stops the program, and
+        // a block is never grown where it is (the old one is freed, so a
+        // pointer still into it is caught)
+        ok := self.a.label()
+        self.a.movi(R_RAX, FREED_HEADER)
+        self.a.alu(ALU_CMP, R_RCX, R_RAX)
+        self.a.jcc(CC_NE, ok)
+        self.panic_here("memory used after it was freed (a bug in corfli: please report it)")
+        self.a.bind(ok)
+        self.a.jmp(copy)
+    }
+    self.a.movzx8(R_RCX, R_RCX)
+    self.a.alui(ALU_CMP, R_RCX, 40)
+    self.a.jcc(CC_B, copy)
+    self.a.mov(R_RAX, R_RDX)
+    self.a.shr_i(R_RAX, 31)
+    self.a.jcc(CC_NE, copy)
+    // the class wanted: 2^k bytes, class 2k
+    self.a.lea(R_RAX, mm(R_RDX, 7))
+    self.a.bsr(R_R8, R_RAX)
+    self.a.inc(R_R8)
+    self.a.alu(ALU_ADD, R_R8, R_R8)
+    self.a.mov(R_RAX, R_RDI)
+    self.a.alu(ALU_CMP, R_R8, R_RCX)
+    self.a.jcc(CC_BE, have)
+    for r in [R_RSI, R_RDX, R_RDI, R_R8] {
+        self.a.push(r)
+    }
+    // r10 = the size now, r11 = the size wanted
+    self.a.load(R_R10, mm(R_RDI, -8))
+    self.a.shr_i(R_R10, 8)
+    self.a.mov(R_RCX, R_R8)
+    self.a.shr_i(R_RCX, 1)
+    self.a.movi(R_R11, 1)
+    self.a.shl_cl(R_R11)
+    if self.os == OS_LINUX {
+            self.a.lea(R_RDI, mm(R_RDI, -8))
+            self.a.mov(R_RSI, R_R10)
+            self.a.mov(R_RDX, R_R11)
+            self.a.movi(R_R10, 1)  // MREMAP_MAYMOVE
+            self.sys(25)
+            self.a.alui(ALU_CMP, R_RAX, -4096)
+            self.a.jcc(CC_A, undo)
+            self.a.pop(R_R8)
+            self.big_header(mm(R_RAX, 0))
+            self.a.alui(ALU_ADD, R_RAX, 8)
+            self.a.alui(ALU_ADD, R_RSP, 24)
+    } else if self.os == OS_WINDOWS {
+            // reserve and commit the range right after; taken = no
+            self.a.lea(R_RCX, mmi(R_RDI, R_R10, 1, -8))
+            self.a.mov(R_RDX, R_R11)
+            self.a.alu(ALU_SUB, R_RDX, R_R10)
+            self.a.movi(R_R8, 0x3000)
+            self.a.movi(R_R9, 4)
+            self.win_call("VirtualAlloc", [])
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, undo)
+            self.a.pop(R_R8)
+            self.a.pop(R_RAX)
+            self.big_header(mm(R_RAX, -8))
+            self.a.alui(ALU_ADD, R_RSP, 16)
+    }
+    self.a.bind(have)
+    self.a.ret()
+    self.a.bind(undo)
+    for r in [R_R8, R_RDI, R_RDX, R_RSI] {
+        self.a.pop(r)
+    }
+    // anything else: a new block, the bytes copied over, the old freed
+    self.a.bind(copy)
+    self.a.push(R_RDI)
+    self.a.push(R_RSI)
+    self.a.mov(R_RDI, R_RDX)
+    self.call_rt(rt(RT_ALLOC))
+    self.a.pop(R_RCX)
+    self.a.pop(R_RSI)
+    self.a.push(R_RAX)
+    self.a.push(R_RSI)
+    self.a.mov(R_RDI, R_RAX)
+    // (rep movsb takes a while to start, even for nothing)
+    empty := self.a.label()
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, empty)
+    self.a.rep_movsb()
+    self.a.bind(empty)
+    self.a.pop(R_RDI)
+    self.call_rt(rt(RT_FREE))
+    self.a.pop(R_RAX)
+    self.a.ret()
+}
+
+// r = the free lists (the running thread's, with threads).
+fn Gen.heads(mut self, int r) {
+    if self.threads {
+        self.thread_block(r)
+        self.a.lea(r, mm(r, TH_HEADS))
+    } else {
+        heads := self.bss("heads", 64 * 8)
+        self.a.lea(r, heads)
+    }
+}
+
+// The header a freed block gets in a checked build (CORFLI_CHECK_MEMORY):
+// no real header looks like it (its low byte, the class, is far above
+// any class there is)
+const FREED_HEADER := 0x46524545444D454D
+
+// What a freed block is filled with in a checked build: a length or
+// count read from it is huge (a bounds check or a crash, not a quiet
+// wrong answer), text reads as ^^^^, a pointer goes nowhere
+const POISON := 0x5E5E5E5E5E5E5E5E
+
+fn Gen.rt_free(mut self) {
+    // rdi = pointer from alloc (or a literal / null: nothing to do)
+    done := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, done)
+    self.a.load(R_RCX, mm(R_RDI, -8))
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, done)
+    if self.check_mem {
+        self.checked_free(done)
+        return
+    }
+    self.a.movzx8(R_RCX, R_RCX)
+    self.a.lea(R_RAX, mm(R_RDI, -8))
+    self.heads(R_RDX)
+    self.a.load(R_R8, mmi(R_RDX, R_RCX, 8, 0))
+    // a big block (1 MB and up) is kept when it's the only one of its
+    // size, for the next one; another goes back to the system
+    keep := self.a.label()
+    self.a.alui(ALU_CMP, R_RCX, 40)
+    self.a.jcc(CC_B, keep)
+    self.a.test(R_R8, R_R8)
+    self.a.jcc(CC_E, keep)
+    self.release_big()
+    self.a.jmp(done)
+    self.a.bind(keep)
+    self.a.store(mm(R_RAX, 0), R_R8)
+    self.a.store(mmi(R_RDX, R_RCX, 8, 0), R_RAX)
+    if self.threads {
+        // the first block of an empty list is its last too (threads
+        // hand whole lists over, see threads.rs)
+        self.a.test(R_R8, R_R8)
+        self.a.jcc(CC_NE, done)
+        self.a.store(mmi(R_RDX, R_RCX, 8, TH_TAILS - TH_HEADS), R_RAX)
+    }
+    self.a.bind(done)
+    self.a.ret()
+}
+
+// Free in a checked build (rcx = the block's header, not 0): a block
+// freed before stops the program; a big one goes back to the system (so
+// using it after crashes); another is filled with POISON, marked freed
+// and never handed out again. Changes rax, rcx, rdx and r8 only.
+fn Gen.checked_free(mut self, int done) {
+    twice := self.a.label()
+    big := self.a.label()
+    fill := self.a.label()
+    marked := self.a.label()
+    self.a.movi(R_RAX, FREED_HEADER)
+    self.a.alu(ALU_CMP, R_RCX, R_RAX)
+    self.a.jcc(CC_E, twice)
+    self.a.mov(R_RAX, R_RCX)
+    self.a.movzx8(R_RAX, R_RAX)
+    self.a.alui(ALU_CMP, R_RAX, 40)
+    self.a.jcc(CC_AE, big)
+    // the words after the header: (size - 8) / 8
+    self.a.shr_i(R_RCX, 8)
+    self.a.alui(ALU_SUB, R_RCX, 8)
+    self.a.shr_i(R_RCX, 3)
+    self.a.movi(R_RDX, POISON)
+    self.a.bind(fill)
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, marked)
+    self.a.store(mmi(R_RDI, R_RCX, 8, -8), R_RDX)
+    self.a.alui(ALU_SUB, R_RCX, 1)
+    self.a.jmp(fill)
+    self.a.bind(marked)
+    self.a.movi(R_RAX, FREED_HEADER)
+    self.a.store(mm(R_RDI, -8), R_RAX)
+    self.a.jmp(done)
+    self.a.bind(big)
+    self.a.lea(R_RAX, mm(R_RDI, -8))
+    self.release_big()
+    self.a.jmp(done)
+    self.a.bind(twice)
+    self.panic_here("memory freed twice (a bug in corfli: please report it)")
+    self.a.bind(done)
+    self.a.ret()
+}
+
+// Gives big block rax (its header, the size above the low byte) back
+// to the system. Changes rax, rcx, rdx and r8 only, like the rest of
+// Free.
+fn Gen.release_big(mut self) {
+    saved := [R_RSI, R_RDI, R_R9, R_R10, R_R11]
+    for r in saved {
+        self.a.push(r)
+    }
+    self.a.load(R_RSI, mm(R_RAX, 0))
+    self.a.shr_i(R_RSI, 8)
+    if self.os == OS_LINUX {
+            // munmap
+            self.a.mov(R_RDI, R_RAX)
+            self.sys(11)
+    } else if self.os == OS_WINDOWS {
+            // a block grown in place is several reservations: each one
+            // released (VirtualQuery says where each ends)
+            top := self.a.label()
+            out := self.a.label()
+            self.a.push(R_RBX)
+            self.a.push(R_R12)
+            self.a.mov(R_RBX, R_RAX)
+            self.a.lea(R_R12, mmi(R_RAX, R_RSI, 1, 0))
+            self.a.alui(ALU_SUB, R_RSP, 48)
+            self.a.bind(top)
+            self.a.alu(ALU_CMP, R_RBX, R_R12)
+            self.a.jcc(CC_AE, out)
+            self.a.mov(R_RCX, R_RBX)
+            self.a.mov(R_RDX, R_RSP)
+            self.a.movi(R_R8, 48)
+            self.win_call("VirtualQuery", [])
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, out)
+            // the next region starts where this one ends
+            if self.a.m32 {
+                // (PE32's MEMORY_BASIC_INFORMATION: 4-byte fields)
+                self.a.load32(R_RBX, mm(R_RSP, 0))
+                self.a.load32(R_RCX, mm(R_RSP, 12))
+                self.a.alu(ALU_ADD, R_RBX, R_RCX)
+                self.a.load32(R_RCX, mm(R_RSP, 4))
+            } else {
+                self.a.load(R_RBX, mm(R_RSP, 0))
+                self.a.alu_m(ALU_ADD, R_RBX, mm(R_RSP, 24))
+                self.a.load(R_RCX, mm(R_RSP, 8))
+            }
+            self.a.movi(R_RDX, 0)
+            self.a.movi(R_R8, 0x8000)
+            self.win_call("VirtualFree", [])
+            self.a.jmp(top)
+            self.a.bind(out)
+            self.a.alui(ALU_ADD, R_RSP, 48)
+            self.a.pop(R_R12)
+            self.a.pop(R_RBX)
+    }
+    for r in rev_ints(saved) {
+        self.a.pop(r)
+    }
+}
+
+// ---------- string builders: [ptr, len, capacity] ----------
+
+fn Gen.rt_sb_append(mut self) {
+    // rdi = builder, rsi = bytes, rdx = length
+    done := self.a.label()
+    fits := self.a.label()
+    if self.a.m32 {
+        // (32-bit x86: the usual case in real registers)
+        slow := self.a.label()
+        self.a.m32_sb_append_fast(slow)
+        self.a.bind(slow)
+    }
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_E, done)
+    self.a.load(R_RAX, mm(R_RDI, 8))
+    self.a.alu(ALU_ADD, R_RAX, R_RDX)
+    self.a.alu_m(ALU_CMP, R_RAX, mm(R_RDI, 16))
+    self.a.jcc(CC_BE, fits)
+    self.sb_real_room(R_RAX, R_RCX, fits)
+    self.a.push(R_RDI)
+    self.a.push(R_RSI)
+    self.a.push(R_RDX)
+    self.a.load(R_RCX, mm(R_RDI, 16))
+    self.a.alu(ALU_ADD, R_RCX, R_RCX)
+    self.a.alu(ALU_CMP, R_RCX, R_RAX)
+    self.a.cmov(CC_B, R_RCX, R_RAX)
+    self.a.movi(R_R8, 32)
+    self.a.alu(ALU_CMP, R_RCX, R_R8)
+    self.a.cmov(CC_B, R_RCX, R_R8)
+    // a bigger block with the text so far (a big one grows in place)
+    self.a.mov(R_RDX, R_RCX)
+    self.a.load(R_RSI, mm(R_RDI, 8))
+    self.a.load(R_RDI, mm(R_RDI, 0))
+    self.call_rt(rt(RT_GROW))
+    self.a.load(R_R8, mm(R_RSP, 16))
+    // the bytes to add may be the builder's own text (`p += g` where the
+    // mut parameter p is the global g): they moved with it, and the old
+    // block is freed (a big one unmapped)
+    own := self.a.label()
+    self.a.load(R_R9, mm(R_RSP, 8))
+    self.a.alu_m(ALU_SUB, R_R9, mm(R_R8, 0))
+    self.a.alu_m(ALU_CMP, R_R9, mm(R_R8, 8))
+    self.a.jcc(CC_AE, own)
+    self.a.alu(ALU_ADD, R_R9, R_RAX)
+    self.a.store(mm(R_RSP, 8), R_R9)
+    self.a.bind(own)
+    self.a.store(mm(R_R8, 0), R_RAX)
+    self.a.load(R_R10, mm(R_RAX, -8))
+    self.a.shr_i(R_R10, 8)
+    self.a.alui(ALU_SUB, R_R10, 8)
+    self.a.store(mm(R_R8, 16), R_R10)
+    self.a.pop(R_RDX)
+    self.a.pop(R_RSI)
+    self.a.pop(R_RDI)
+    self.a.bind(fits)
+    self.a.mov(R_R8, R_RDI)
+    self.a.load(R_RDI, mm(R_R8, 0))
+    self.a.alu_m(ALU_ADD, R_RDI, mm(R_R8, 8))
+    self.a.alu_mr(ALU_ADD, mm(R_R8, 8), R_RDX)
+    self.copy_out(-1)
+    self.a.bind(done)
+    self.a.ret()
+}
+
+// The builder at rdi has less room than `need` says: a builder that took
+// over a string (`s += ...`) starts with the string's length as its room,
+// and what the string's block really holds is looked up here, the first
+// time it matters (a literal's header is 0: no room). Goes to `fits` if
+// that's enough; `tmp` is changed.
+fn Gen.sb_real_room(mut self, int need, int tmp, int fits) {
+    grow := self.a.label()
+    self.a.load(tmp, mm(R_RDI, 0))
+    self.a.test(tmp, tmp)
+    self.a.jcc(CC_E, grow)
+    self.a.load(tmp, mm(tmp, -8))
+    self.a.test(tmp, tmp)
+    self.a.jcc(CC_E, grow)
+    self.a.shr_i(tmp, 8)
+    self.a.alui(ALU_SUB, tmp, 8)
+    self.a.store(mm(R_RDI, 16), tmp)
+    self.a.alu(ALU_CMP, need, tmp)
+    self.a.jcc(CC_BE, fits)
+    self.a.bind(grow)
+}
+
+// Copies rdx bytes from rsi to rdi (rdx > 0; uses rax, rcx, xmm0-3), then
+// returns, or goes to `exit` if that's a label.
+fn Gen.copy_out(mut self, int exit) {
+    // up to 64 bytes, two (or four) moves of the widest size that fits,
+    // overlapping in the middle; rep movsb takes a while to get going
+    long := self.a.label()
+    two16 := self.a.label()
+    lt16 := self.a.label()
+    lt8 := self.a.label()
+    bytes := self.a.label()
+    self.a.alui(ALU_CMP, R_RDX, 4)
+    self.a.jcc(CC_B, bytes)
+    self.a.alui(ALU_CMP, R_RDX, 16)
+    self.a.jcc(CC_B, lt16)
+    self.a.alui(ALU_CMP, R_RDX, 64)
+    self.a.jcc(CC_A, long)
+    self.a.movdqu_load(0, mm(R_RSI, 0))
+    self.a.movdqu_load(1, mmi(R_RSI, R_RDX, 1, -16))
+    self.a.alui(ALU_CMP, R_RDX, 32)
+    self.a.jcc(CC_BE, two16)
+    self.a.movdqu_load(2, mm(R_RSI, 16))
+    self.a.movdqu_load(3, mmi(R_RSI, R_RDX, 1, -32))
+    self.a.movdqu_store(mm(R_RDI, 16), 2)
+    self.a.movdqu_store(mmi(R_RDI, R_RDX, 1, -32), 3)
+    self.a.bind(two16)
+    self.a.movdqu_store(mm(R_RDI, 0), 0)
+    self.a.movdqu_store(mmi(R_RDI, R_RDX, 1, -16), 1)
+    self.ret_or(exit)
+    self.a.bind(lt16)
+    self.a.alui(ALU_CMP, R_RDX, 8)
+    self.a.jcc(CC_B, lt8)
+    self.a.load(R_RAX, mm(R_RSI, 0))
+    self.a.load(R_RCX, mmi(R_RSI, R_RDX, 1, -8))
+    self.a.store(mm(R_RDI, 0), R_RAX)
+    self.a.store(mmi(R_RDI, R_RDX, 1, -8), R_RCX)
+    self.ret_or(exit)
+    self.a.bind(lt8)
+    self.a.load32(R_RAX, mm(R_RSI, 0))
+    self.a.load32(R_RCX, mmi(R_RSI, R_RDX, 1, -4))
+    self.a.store32(mm(R_RDI, 0), R_RAX)
+    self.a.store32(mmi(R_RDI, R_RDX, 1, -4), R_RCX)
+    self.ret_or(exit)
+    self.a.bind(bytes)
+    // 1 to 3 bytes without a loop: the first, the middle and the last
+    // (some of them the same byte)
+    self.a.mov(R_RCX, R_RDX)
+    self.a.shr_i(R_RCX, 1)
+    self.a.load_u8(R_RAX, mm(R_RSI, 0))
+    self.a.store8(mm(R_RDI, 0), R_RAX)
+    self.a.load_u8(R_RAX, mmi(R_RSI, R_RCX, 1, 0))
+    self.a.store8(mmi(R_RDI, R_RCX, 1, 0), R_RAX)
+    self.a.load_u8(R_RAX, mmi(R_RSI, R_RDX, 1, -1))
+    self.a.store8(mmi(R_RDI, R_RDX, 1, -1), R_RAX)
+    self.ret_or(exit)
+    self.a.bind(long)
+    self.a.mov(R_RCX, R_RDX)
+    self.a.rep_movsb()
+    self.ret_or(exit)
+}
+
+fn Gen.ret_or(mut self, int exit) {
+    if exit < 0 {
+        self.a.ret()
+    } else {
+        self.a.jmp(exit)
+    }
+}
+
+fn Gen.rt_str_append(mut self) {
+    // rdi, rsi = a string its owner hands over, rdx, rcx = bytes to add ->
+    // rax, rdx = the string with them. `s += t` in one call: with room in
+    // the string's block they go straight in, else through a builder.
+    out := self.a.label()
+    slow := self.a.label()
+    self.a.mov(R_R8, R_RDI)
+    self.a.lea(R_R11, mmi(R_RSI, R_RCX, 1, 0))
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, out)
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, slow)
+    self.a.load(R_RAX, mm(R_RDI, -8))
+    self.a.shr_i(R_RAX, 8)
+    self.a.alui(ALU_SUB, R_RAX, 8)
+    // (a literal's header is 0: -8 here, so never room)
+    self.a.alu(ALU_CMP, R_R11, R_RAX)
+    self.a.jcc(CC_G, slow)
+    self.a.alu(ALU_ADD, R_RDI, R_RSI)
+    self.a.mov(R_RSI, R_RDX)
+    self.a.mov(R_RDX, R_RCX)
+    self.copy_out(out)
+    self.a.bind(out)
+    self.a.mov(R_RAX, R_R8)
+    self.a.mov(R_RDX, R_R11)
+    self.a.ret()
+    self.a.bind(slow)
+    // a builder on the stack: [ptr, len, room = len (SbAppend looks it up)]
+    self.a.alui(ALU_SUB, R_RSP, 24)
+    self.a.store(mm(R_RSP, 0), R_RDI)
+    self.a.store(mm(R_RSP, 8), R_RSI)
+    self.a.store(mm(R_RSP, 16), R_RSI)
+    self.a.mov(R_RSI, R_RDX)
+    self.a.mov(R_RDX, R_RCX)
+    self.a.mov(R_RDI, R_RSP)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.load(R_RAX, mm(R_RSP, 0))
+    self.a.load(R_RDX, mm(R_RSP, 8))
+    self.a.alui(ALU_ADD, R_RSP, 24)
+    self.a.ret()
+}
+
+fn Gen.rt_str_add_char(mut self) {
+    // rdi, rsi = a string its owner hands over, edx = a char -> rax, rdx =
+    // the string with the char's UTF-8 bytes (`s += "{c}"`): one below 128
+    // goes straight in when there's room, the rest through SbChar
+    slow := self.a.label()
+    self.a.lea(R_R11, mm(R_RSI, 1))
+    self.a.alui32(ALU_CMP, R_RDX, 0x80)
+    self.a.jcc(CC_AE, slow)
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, slow)
+    self.a.load(R_RAX, mm(R_RDI, -8))
+    self.a.shr_i(R_RAX, 8)
+    self.a.alui(ALU_SUB, R_RAX, 8)
+    self.a.alu(ALU_CMP, R_R11, R_RAX)
+    self.a.jcc(CC_G, slow)
+    self.a.store8(mmi(R_RDI, R_RSI, 1, 0), R_RDX)
+    self.a.mov(R_RAX, R_RDI)
+    self.a.mov(R_RDX, R_R11)
+    self.a.ret()
+    self.a.bind(slow)
+    self.a.alui(ALU_SUB, R_RSP, 24)
+    self.a.store(mm(R_RSP, 0), R_RDI)
+    self.a.store(mm(R_RSP, 8), R_RSI)
+    self.a.store(mm(R_RSP, 16), R_RSI)
+    self.a.mov(R_RSI, R_RDX)
+    self.a.mov(R_RDI, R_RSP)
+    self.call_rt(rt(RT_SBCHAR))
+    self.a.load(R_RAX, mm(R_RSP, 0))
+    self.a.load(R_RDX, mm(R_RSP, 8))
+    self.a.alui(ALU_ADD, R_RSP, 24)
+    self.a.ret()
+}
+
+fn Gen.rt_sb_int(mut self) {
+    // rdi = builder, rsi = value, rdx = 1 if signed
+    pos := self.a.label()
+    counted := self.a.label()
+    slow := self.a.label()
+    go := self.a.label()
+    no_sign := self.a.label()
+    pairs := self.a.label()
+    one := self.a.label()
+    written := self.a.label()
+    done := self.a.label()
+    if self.a.m32 {
+        // (32-bit x86: numbers that fit 32 bits done in real registers)
+        generic := self.a.label()
+        t2 := ""
+        for k in 0..100 {
+            t2 += "{k / 10}{k % 10}"
+        }
+        byte[] p32 := []
+        int.long p10 := 1
+        for k in 0..10 {
+            for j in 0..4 {
+                p32.add(byte(int((p10 >> (8 * j)) & 255)))
+            }
+            p10 *= 10
+        }
+        self.a.m32_sb_int_fast(generic, self.lit(t2), self.a.data_aligned(p32, 4))
+        self.a.bind(generic)
+    }
+    self.a.alui(ALU_SUB, R_RSP, 40)
+    self.a.mov(R_RAX, R_RSI)
+    self.a.movi(R_R10, 0)
+    self.a.test32(R_RDX, R_RDX)
+    self.a.jcc(CC_E, pos)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NS, pos)
+    self.a.neg(R_RAX)
+    self.a.movi(R_R10, 1)
+    self.a.bind(pos)
+    // how many digits: with b bits, (b * 1233) >> 12 is that or one less,
+    // and a compare with that power of ten says which (x | 1: 0 has one)
+    byte[] tb := []
+    int.long p := 1
+    for k in 0..19 {
+        tb.extend(le8(p))
+        if k < 18 {
+            p *= 10
+        }
+    }
+    // (10^19, past int.long's top)
+    tb.extend(le8(-8446744073709551616))
+    pow := self.a.data_aligned(tb, 8)
+    self.a.mov(R_RCX, R_RAX)
+    self.a.alui(ALU_OR, R_RCX, 1)
+    self.a.bsr(R_RDX, R_RCX)
+    self.a.imul_i(R_RDX, R_RDX, 1233)
+    self.a.alui(ALU_ADD, R_RDX, 1233)
+    self.a.shr_i(R_RDX, 12)
+    self.a.lea(R_R8, ripd(TG_DATA, int.long(pow), 0))
+    self.a.alu_m(ALU_CMP, R_RCX, mmi(R_R8, R_RDX, 8, 0))
+    self.a.jcc(CC_B, counted)
+    self.a.inc(R_RDX)
+    self.a.bind(counted)
+    self.a.alu(ALU_ADD, R_RDX, R_R10)
+    // rdx = the length. With room in the builder the text goes straight
+    // into it (r9 = its end; rdi = 0 says so); else onto the stack, then
+    // through SbAppend. (Digits put on the stack and read back 16 bytes at
+    // once would wait for the narrow stores before them.)
+    self.a.load(R_R9, mm(R_RDI, 8))
+    self.a.lea(R_R11, mmi(R_R9, R_RDX, 1, 0))
+    room := self.a.label()
+    self.a.alu_m(ALU_CMP, R_R11, mm(R_RDI, 16))
+    self.a.jcc(CC_BE, room)
+    self.sb_real_room(R_R11, R_RSI, room)
+    self.a.jmp(slow)
+    self.a.bind(room)
+    self.a.store(mm(R_RDI, 8), R_R11)
+    self.a.alu_m(ALU_ADD, R_R9, mm(R_RDI, 0))
+    self.a.alu(ALU_ADD, R_R9, R_RDX)
+    self.a.movi(R_RDI, 0)
+    self.a.jmp(go)
+    self.a.bind(slow)
+    self.a.lea(R_R9, mm(R_RSP, 32))
+    self.a.bind(go)
+    self.a.test32(R_R10, R_R10)
+    self.a.jcc(CC_E, no_sign)
+    self.a.mov(R_RCX, R_R9)
+    self.a.alu(ALU_SUB, R_RCX, R_RDX)
+    self.a.store8_imm(mm(R_RCX, 0), 45)
+    self.a.bind(no_sign)
+    // then the digits from the last, two a step, from a table of "00" to
+    // "99": x / 100 as a multiply, the high half of (x >> 2) *
+    // 0x28F5...C3, >> 2 (exact for every 64-bit x); div would be many
+    // times slower
+    table := ""
+    for k in 0..100 {
+        table += "{k / 10}{k % 10}"
+    }
+    self.lea_lit(R_RSI, table)
+    self.a.movi(R_R11, 0x28F5C28F5C28F5C3)
+    self.a.alui(ALU_CMP, R_RAX, 100)
+    self.a.jcc(CC_B, pairs)
+    top := self.a.here()
+    self.a.mov(R_R8, R_RAX)
+    self.a.shr_i(R_RAX, 2)
+    self.a.mul(R_R11)
+    self.a.shr_i(R_RDX, 2)
+    self.a.imul_i(R_RAX, R_RDX, 100)
+    self.a.alu(ALU_SUB, R_R8, R_RAX)
+    self.a.load_u16(R_RCX, mmi(R_RSI, R_R8, 2, 0))
+    self.a.alui(ALU_SUB, R_R9, 2)
+    self.a.store16(mm(R_R9, 0), R_RCX)
+    self.a.mov(R_RAX, R_RDX)
+    self.a.alui(ALU_CMP, R_RAX, 100)
+    self.a.jcc(CC_AE, top)
+    // under 100 left: two digits or one
+    self.a.bind(pairs)
+    self.a.alui(ALU_CMP, R_RAX, 10)
+    self.a.jcc(CC_B, one)
+    self.a.load_u16(R_RCX, mmi(R_RSI, R_RAX, 2, 0))
+    self.a.alui(ALU_SUB, R_R9, 2)
+    self.a.store16(mm(R_R9, 0), R_RCX)
+    self.a.jmp(written)
+    self.a.bind(one)
+    self.a.alui32(ALU_ADD, R_RAX, 48)
+    self.a.dec(R_R9)
+    self.a.store8(mm(R_R9, 0), R_RAX)
+    self.a.bind(written)
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, done)
+    // the stack way: [r9 - sign .. rsp+32) appended
+    self.a.alu(ALU_SUB, R_R9, R_R10)
+    self.a.mov(R_RSI, R_R9)
+    self.a.lea(R_RDX, mm(R_RSP, 32))
+    self.a.alu(ALU_SUB, R_RDX, R_R9)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.bind(done)
+    self.a.alui(ALU_ADD, R_RSP, 40)
+    self.a.ret()
+}
+
+// Appends [r9 .. rsp+32) to the builder saved at [rsp+32], pops 40 bytes.
+fn Gen.sb_append_tail(mut self) {
+    self.a.load(R_RDI, mm(R_RSP, 32))
+    self.a.mov(R_RSI, R_R9)
+    self.a.lea(R_RDX, mm(R_RSP, 32))
+    self.a.alu(ALU_SUB, R_RDX, R_R9)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.alui(ALU_ADD, R_RSP, 40)
+    self.a.ret()
+}
+
+fn Gen.rt_sb_hex(mut self) {
+    // rdi = builder, rsi = value -> "0x..."
+    self.a.alui(ALU_SUB, R_RSP, 40)
+    self.a.store(mm(R_RSP, 32), R_RDI)
+    self.a.mov(R_RAX, R_RSI)
+    self.a.lea(R_R9, mm(R_RSP, 32))
+    top := self.a.here()
+    digit := self.a.label()
+    self.a.mov32(R_RDX, R_RAX)
+    self.a.alui32(ALU_AND, R_RDX, 15)
+    self.a.alui32(ALU_ADD, R_RDX, 48)
+    self.a.alui32(ALU_CMP, R_RDX, 57 + 1)
+    self.a.jcc(CC_B, digit)
+    self.a.alui32(ALU_ADD, R_RDX, (97 - 57 - 1))
+    self.a.bind(digit)
+    self.a.dec(R_R9)
+    self.a.store8(mm(R_R9, 0), R_RDX)
+    self.a.shr_i(R_RAX, 4)
+    self.a.jcc(CC_NE, top)
+    self.a.dec(R_R9)
+    self.a.store8_imm(mm(R_R9, 0), 120)
+    self.a.dec(R_R9)
+    self.a.store8_imm(mm(R_R9, 0), 48)
+    self.sb_append_tail()
+}
+
+fn Gen.rt_sb_char(mut self) {
+    // rdi = builder, esi = char -> its UTF-8 bytes
+    two := self.a.label()
+    three := self.a.label()
+    four := self.a.label()
+    go := self.a.label()
+    self.a.alui(ALU_SUB, R_RSP, 8)
+    self.a.mov32(R_RAX, R_RSI)
+    self.a.alui32(ALU_CMP, R_RAX, 0x80)
+    self.a.jcc(CC_AE, two)
+    self.a.store8(mm(R_RSP, 0), R_RAX)
+    self.a.movi(R_RDX, 1)
+    self.a.jmp(go)
+    self.a.bind(two)
+    self.a.alui32(ALU_CMP, R_RAX, 0x800)
+    self.a.jcc(CC_AE, three)
+    self.utf8_lead(6, 0xC0)
+    self.utf8_cont(0, 1)
+    self.a.movi(R_RDX, 2)
+    self.a.jmp(go)
+    self.a.bind(three)
+    self.a.alui32(ALU_CMP, R_RAX, 0x10000)
+    self.a.jcc(CC_AE, four)
+    self.utf8_lead(12, 0xE0)
+    self.utf8_cont(6, 1)
+    self.utf8_cont(0, 2)
+    self.a.movi(R_RDX, 3)
+    self.a.jmp(go)
+    self.a.bind(four)
+    self.utf8_lead(18, 0xF0)
+    self.utf8_cont(12, 1)
+    self.utf8_cont(6, 2)
+    self.utf8_cont(0, 3)
+    self.a.movi(R_RDX, 4)
+    self.a.bind(go)
+    self.a.mov(R_RSI, R_RSP)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.alui(ALU_ADD, R_RSP, 8)
+    self.a.ret()
+}
+
+fn Gen.utf8_lead(mut self, int shift, int mark) {
+    self.a.mov32(R_RCX, R_RAX)
+    self.a.shr32_i(R_RCX, shift)
+    self.a.alui32(ALU_OR, R_RCX, mark)
+    self.a.store8(mm(R_RSP, 0), R_RCX)
+}
+
+fn Gen.utf8_cont(mut self, int shift, int at) {
+    self.a.mov32(R_RCX, R_RAX)
+    if shift > 0 {
+        self.a.shr32_i(R_RCX, shift)
+    }
+    self.a.alui32(ALU_AND, R_RCX, 0x3F)
+    self.a.alui32(ALU_OR, R_RCX, 0x80)
+    self.a.store8(mm(R_RSP, at), R_RCX)
+}
+
+// ---------- input ----------
+
+fn Gen.rt_refill(mut self) {
+    // fills the input buffer -> rax = bytes read (0 or less = end of input)
+    self.flush_out()
+    inbuf := self.bss("inbuf", RTM_INBUF)
+    if self.os == OS_LINUX {
+            top := self.a.here()
+            self.a.movi(R_RDI, 0)
+            self.a.lea(R_RSI, inbuf)
+            self.a.movi(R_RDX, RTM_INBUF)
+            self.sys(0)
+            self.a.alui(ALU_CMP, R_RAX, -4)
+            self.a.jcc(CC_E, top)
+            self.a.ret()
+    } else if self.os == OS_WINDOWS {
+            handles := self.bss("handles", 24)
+            nread := self.bss("nread", 8)
+            fail := self.a.label()
+            if self.unicode {
+                console := self.bss("console", 24)
+                wbuf := self.bss("wbuf", 2048)
+                plain := self.a.label()
+                self.a.alui_m(ALU_CMP, console, 0)
+                self.a.jcc(CC_E, plain)
+                // console: read UTF-16 and turn it into UTF-8
+                self.a.load(R_RCX, handles)
+                self.a.lea(R_RDX, wbuf)
+                self.a.movi(R_R8, 1024)
+                self.a.lea(R_R9, nread)
+                self.a.movi(R_R10, 0)
+                self.win_call("ReadConsoleW", [R_R10])
+                self.a.test32(R_RAX, R_RAX)
+                self.a.jcc(CC_E, fail)
+                self.a.load32(R_R9, nread)
+                self.a.test(R_R9, R_R9)
+                self.a.jcc(CC_E, fail)
+                self.a.movi(R_RCX, 65001)
+                self.a.movi(R_RDX, 0)
+                self.a.lea(R_R8, wbuf)
+                self.a.lea(R_R10, inbuf)
+                self.a.movi(R_R11, RTM_INBUF)
+                self.a.movi(R_RAX, 0)
+                self.win_call("WideCharToMultiByte", [R_R10, R_R11, R_RAX, R_RAX])
+                self.a.mov32(R_RAX, R_RAX)
+                self.a.ret()
+                self.a.bind(plain)
+            }
+            self.a.load(R_RCX, handles)
+            self.a.lea(R_RDX, inbuf)
+            self.a.movi(R_R8, RTM_INBUF)
+            self.a.lea(R_R9, nread)
+            self.a.movi(R_R10, 0)
+            self.win_call("ReadFile", [R_R10])
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_E, fail)
+            self.a.load32(R_RAX, nread)
+            self.a.ret()
+            self.a.bind(fail)
+            self.a.movi(R_RAX, 0)
+            self.a.ret()
+    }
+}
+
+fn Gen.rt_read_line(mut self) {
+    // edi = 1 to hide typing -> rax, rdx = the line without its newline
+    // (a heap string), or rax = 0 at the end of input. After key(), the
+    // terminal shows typing again for the line (the next key() undoes it).
+    if self.uses_rt(rt(RT_KEY)) {
+        self.a.push(R_RDI)
+        self.call_rt(rt(RT_KEYRESTORE))
+        self.a.pop(R_RDI)
+    }
+    inbuf := self.bss("inbuf", RTM_INBUF)
+    pos := self.bss("in_pos", 8)
+    end := self.bss("in_end", 8)
+    eof := self.bss("in_eof", 8)
+    top := self.a.label()
+    have := self.a.label()
+    set_eof := self.a.label()
+    at_eof := self.a.label()
+    got := self.a.label()
+    not_found := self.a.label()
+    fin := self.a.label()
+    out := self.a.label()
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    self.a.alui(ALU_SUB, R_RSP, 32)
+    self.a.mov32(R_R12, R_RDI)
+    self.a.movi(R_RAX, 0)
+    for k in 0..3 {
+        self.a.store(mm(R_RSP, 8 * k), R_RAX)
+    }
+    no_secret := self.a.label()
+    self.a.test32(R_R12, R_R12)
+    self.a.jcc(CC_E, no_secret)
+    self.call_rt(rt(RT_ECHOOFF))
+    self.a.bind(no_secret)
+    self.a.bind(top)
+    self.a.load(R_RAX, pos)
+    self.a.alu_m(ALU_CMP, R_RAX, end)
+    self.a.jcc(CC_B, have)
+    self.a.alui_m(ALU_CMP, eof, 0)
+    self.a.jcc(CC_NE, at_eof)
+    self.call_rt(rt(RT_REFILL))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_LE, set_eof)
+    self.a.store_imm(pos, 0)
+    self.a.store(end, R_RAX)
+    self.a.jmp(top)
+    self.a.bind(set_eof)
+    self.a.store_imm(eof, 1)
+    self.a.bind(at_eof)
+    // a last line without a newline still counts
+    self.a.alui_m(ALU_CMP, mm(R_RSP, 8), 0)
+    self.a.jcc(CC_NE, got)
+    no_echo := self.a.label()
+    self.a.test32(R_R12, R_R12)
+    self.a.jcc(CC_E, no_echo)
+    self.call_rt(rt(RT_ECHOON))
+    self.a.bind(no_echo)
+    self.a.movi(R_RAX, 0)
+    self.a.movi(R_RDX, 0)
+    self.a.jmp(out)
+    self.a.bind(have)
+    self.a.lea(R_RSI, inbuf)
+    self.a.alu(ALU_ADD, R_RSI, R_RAX)
+    self.a.load(R_RCX, end)
+    self.a.alu(ALU_SUB, R_RCX, R_RAX)
+    self.a.mov(R_RBX, R_RSI)
+    self.a.mov(R_RDI, R_RSI)
+    self.a.movi(R_RAX, 10)
+    self.a.repne_scasb()
+    self.a.jcc(CC_NE, not_found)
+    self.a.mov(R_RDX, R_RDI)
+    self.a.alu(ALU_SUB, R_RDX, R_RBX)
+    self.a.mov(R_R13, R_RDX)
+    self.a.dec(R_RDX)
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.a.mov(R_RSI, R_RBX)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.alu_mr(ALU_ADD, pos, R_R13)
+    self.a.jmp(got)
+    self.a.bind(not_found)
+    self.a.load(R_RDX, end)
+    self.a.alu_m(ALU_SUB, R_RDX, pos)
+    self.a.mov(R_R13, R_RDX)
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.a.mov(R_RSI, R_RBX)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.alu_mr(ALU_ADD, pos, R_R13)
+    self.a.jmp(top)
+    self.a.bind(got)
+    self.a.test32(R_R12, R_R12)
+    self.a.jcc(CC_E, fin)
+    self.call_rt(rt(RT_ECHOON))
+    self.a.bind(fin)
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.call_rt(rt(RT_SBFINISH))
+    no_cr := self.a.label()
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_E, no_cr)
+    self.a.cmp8_mi(mmi(R_RAX, R_RDX, 1, -1), 13)
+    self.a.jcc(CC_NE, no_cr)
+    self.a.dec(R_RDX)
+    self.a.bind(no_cr)
+    if self.os == OS_WINDOWS {
+        // Ctrl+Z at the start of a line means end of input on Windows
+        self.a.test(R_RDX, R_RDX)
+        self.a.jcc(CC_E, out)
+        self.a.cmp8_mi(mm(R_RAX, 0), 0x1A)
+        self.a.jcc(CC_NE, out)
+        self.a.mov(R_RDI, R_RAX)
+        self.call_rt(rt(RT_FREE))
+        self.a.store_imm(eof, 1)
+        self.a.movi(R_RAX, 0)
+        self.a.movi(R_RDX, 0)
+    }
+    self.a.bind(out)
+    self.a.alui(ALU_ADD, R_RSP, 32)
+    for r in [R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+// Skips spaces and tabs at both ends of (rsi, rdi); jumps to `empty` if
+// nothing is left.
+fn Gen.trim(mut self, int empty) {
+    lead := self.a.here()
+    skip := self.a.label()
+    trail := self.a.label()
+    done := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, empty)
+    self.a.load_u8(R_RCX, mm(R_RSI, 0))
+    self.a.alui32(ALU_CMP, R_RCX, 32)
+    self.a.jcc(CC_E, skip)
+    self.a.alui32(ALU_CMP, R_RCX, 9)
+    self.a.jcc(CC_NE, trail)
+    self.a.bind(skip)
+    self.a.inc(R_RSI)
+    self.a.dec(R_RDI)
+    self.a.jmp(lead)
+    self.a.bind(trail)
+    cut := self.a.label()
+    self.a.load_u8(R_RCX, mmi(R_RSI, R_RDI, 1, -1))
+    self.a.alui32(ALU_CMP, R_RCX, 32)
+    self.a.jcc(CC_E, cut)
+    self.a.alui32(ALU_CMP, R_RCX, 9)
+    self.a.jcc(CC_NE, done)
+    self.a.bind(cut)
+    self.a.dec(R_RDI)
+    self.a.jmp(trail)
+    self.a.bind(done)
+}
+
+fn Gen.rt_parse_int(mut self) {
+    // rdi, rsi = text, edx = 1 if signed -> rax = value, rdx = 1 if ok
+    fail := self.a.label()
+    digits := self.a.label()
+    plus_sign := self.a.label()
+    ok := self.a.label()
+    self.a.mov32(R_R8, R_RDX)
+    self.a.mov(R_RAX, R_RSI)
+    self.a.mov(R_RSI, R_RDI)
+    self.a.mov(R_RDI, R_RAX)
+    self.trim(fail)
+    self.a.movi(R_R9, 0)
+    self.a.load_u8(R_RCX, mm(R_RSI, 0))
+    self.a.alui32(ALU_CMP, R_RCX, 43)
+    self.a.jcc(CC_E, plus_sign)
+    self.a.alui32(ALU_CMP, R_RCX, 45)
+    self.a.jcc(CC_NE, digits)
+    self.a.test32(R_R8, R_R8)
+    self.a.jcc(CC_E, fail)
+    self.a.movi(R_R9, 1)
+    self.a.bind(plus_sign)
+    self.a.inc(R_RSI)
+    self.a.dec(R_RDI)
+    self.a.jcc(CC_E, fail)
+    self.a.bind(digits)
+    self.a.movi(R_RAX, 0)
+    // the first 18 digits can't overflow (10^18 < 2^63): x * 10 + d as two
+    // leas; the rest (if any) through mul, which notices an overflow
+    checked := self.a.label()
+    self.a.mov(R_R11, R_RDI)
+    self.a.movi(R_R10, 18)
+    self.a.alu(ALU_CMP, R_R11, R_R10)
+    self.a.cmov(CC_A, R_R11, R_R10)
+    self.a.alu(ALU_SUB, R_RDI, R_R11)
+    quick := self.a.here()
+    self.a.load_u8(R_RCX, mm(R_RSI, 0))
+    self.a.alui32(ALU_SUB, R_RCX, 48)
+    self.a.alui32(ALU_CMP, R_RCX, 9)
+    self.a.jcc(CC_A, fail)
+    self.a.lea(R_RAX, mmi(R_RAX, R_RAX, 4, 0))
+    self.a.lea(R_RAX, mmi(R_RCX, R_RAX, 2, 0))
+    self.a.inc(R_RSI)
+    self.a.dec(R_R11)
+    self.a.jcc(CC_NE, quick)
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, checked)
+    self.a.movi(R_R10, 10)
+    top := self.a.here()
+    self.a.load_u8(R_RCX, mm(R_RSI, 0))
+    self.a.alui32(ALU_SUB, R_RCX, 48)
+    self.a.alui32(ALU_CMP, R_RCX, 9)
+    self.a.jcc(CC_A, fail)
+    self.a.mul(R_R10)
+    self.a.jcc(CC_O, fail)
+    self.a.alu(ALU_ADD, R_RAX, R_RCX)
+    self.a.jcc(CC_B, fail)
+    self.a.inc(R_RSI)
+    self.a.dec(R_RDI)
+    self.a.jcc(CC_NE, top)
+    self.a.bind(checked)
+    self.a.test32(R_R8, R_R8)
+    self.a.jcc(CC_E, ok)
+    positive := self.a.label()
+    self.a.test32(R_R9, R_R9)
+    self.a.jcc(CC_E, positive)
+    self.a.movi(R_RCX, (-9223372036854775807 - 1))
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_A, fail)
+    self.a.neg(R_RAX)
+    self.a.jmp(ok)
+    self.a.bind(positive)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_S, fail)
+    self.a.bind(ok)
+    self.a.movi(R_RDX, 1)
+    self.a.ret()
+    self.a.bind(fail)
+    self.a.movi(R_RAX, 0)
+    self.a.movi(R_RDX, 0)
+    self.a.ret()
+}
+
+fn Gen.rt_input(mut self) {
+    // rdi, rsi = prompt, edx = secret, ecx = kind (0 string, 1 signed,
+    // 2 unsigned, 3 char, 4 bool), r8, r9 = smallest and largest number
+    // -> rax = 1 if a value was read, rdx = value (or text), rcx = length
+    again := self.a.label()
+    eof := self.a.label()
+    out := self.a.label()
+    k_str := self.a.label()
+    k_char := self.a.label()
+    k_bool := self.a.label()
+    bad_int := self.a.label()
+    bad_char := self.a.label()
+    bad_bool := self.a.label()
+    ok_val := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    // [rsp] kind, [rsp+8] line, [rsp+16] length/ok, [rsp+24] value, [rsp+32..56) builder
+    self.a.alui(ALU_SUB, R_RSP, 64)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.mov32(R_R13, R_RDX)
+    self.a.store(mm(R_RSP, 0), R_RCX)
+    self.a.mov(R_R14, R_R8)
+    self.a.mov(R_R15, R_R9)
+    self.a.bind(again)
+    self.a.movi(R_RDI, 1)
+    self.a.mov(R_RSI, R_RBX)
+    self.a.mov(R_RDX, R_R12)
+    self.call_rt(rt(RT_WRITE))
+    self.a.mov32(R_RDI, R_R13)
+    self.call_rt(rt(RT_READLINE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, eof)
+    self.a.store(mm(R_RSP, 8), R_RAX)
+    self.a.store(mm(R_RSP, 16), R_RDX)
+    self.a.load(R_RCX, mm(R_RSP, 0))
+    self.a.alui32(ALU_CMP, R_RCX, 0)
+    self.a.jcc(CC_E, k_str)
+    k_double := self.a.label()
+    bad_double := self.a.label()
+    doubles := self.uses_rt(rt(RT_PARSEDOUBLE))
+    if doubles {
+        self.a.alui32(ALU_CMP, R_RCX, 5)
+        self.a.jcc(CC_E, k_double)
+    }
+    self.a.alui32(ALU_CMP, R_RCX, 3)
+    self.a.jcc(CC_E, k_char)
+    self.a.alui32(ALU_CMP, R_RCX, 4)
+    self.a.jcc(CC_E, k_bool)
+
+    // whole numbers
+    self.a.mov(R_RDI, R_RAX)
+    self.a.mov(R_RSI, R_RDX)
+    self.a.alui32(ALU_CMP, R_RCX, 1)
+    self.a.setcc(CC_E, R_RDX)
+    self.a.movzx8(R_RDX, R_RDX)
+    self.call_rt(rt(RT_PARSEINT))
+    self.a.store(mm(R_RSP, 24), R_RAX)
+    self.a.store(mm(R_RSP, 16), R_RDX)
+    self.a.load(R_RDI, mm(R_RSP, 8))
+    self.call_rt(rt(RT_FREE))
+    self.a.alui_m(ALU_CMP, mm(R_RSP, 16), 0)
+    self.a.jcc(CC_E, bad_int)
+    self.a.load(R_RAX, mm(R_RSP, 24))
+    unsigned_l := self.a.label()
+    self.a.alui_m(ALU_CMP, mm(R_RSP, 0), 1)
+    self.a.jcc(CC_NE, unsigned_l)
+    self.a.alu(ALU_CMP, R_RAX, R_R14)
+    self.a.jcc(CC_L, bad_int)
+    self.a.alu(ALU_CMP, R_RAX, R_R15)
+    self.a.jcc(CC_G, bad_int)
+    self.a.jmp(ok_val)
+    self.a.bind(unsigned_l)
+    self.a.alu(ALU_CMP, R_RAX, R_R14)
+    self.a.jcc(CC_B, bad_int)
+    self.a.alu(ALU_CMP, R_RAX, R_R15)
+    self.a.jcc(CC_A, bad_int)
+    self.a.bind(ok_val)
+    self.a.mov(R_RDX, R_RAX)
+    self.a.movi(R_RAX, 1)
+    self.a.jmp(out)
+
+    self.a.bind(k_str)
+    self.a.mov(R_RCX, R_RDX)
+    self.a.mov(R_RDX, R_RAX)
+    self.a.movi(R_RAX, 1)
+    self.a.jmp(out)
+
+    // a double
+    if doubles {
+        self.a.bind(k_double)
+        self.a.mov(R_RDI, R_RAX)
+        self.a.mov(R_RSI, R_RDX)
+        self.call_rt(rt(RT_PARSEDOUBLE))
+        self.a.store(mm(R_RSP, 24), R_RAX)
+        self.a.store(mm(R_RSP, 16), R_RDX)
+        self.a.load(R_RDI, mm(R_RSP, 8))
+        self.call_rt(rt(RT_FREE))
+        self.a.alui_m(ALU_CMP, mm(R_RSP, 16), 0)
+        self.a.jcc(CC_E, bad_double)
+        self.a.load(R_RDX, mm(R_RSP, 24))
+        self.a.movi(R_RAX, 1)
+        self.a.jmp(out)
+    }
+
+    // exactly one letter
+    self.a.bind(k_char)
+    if true {
+        c2 := self.a.label()
+        c3 := self.a.label()
+        c4 := self.a.label()
+        have_need := self.a.label()
+        bad := self.a.label()
+        done := self.a.label()
+        self.a.mov(R_RSI, R_RAX)
+        self.a.mov(R_RDI, R_RDX)
+        self.a.test(R_RDI, R_RDI)
+        self.a.jcc(CC_E, bad)
+        self.a.load_u8(R_RAX, mm(R_RSI, 0))
+        self.a.alui32(ALU_CMP, R_RAX, 0x80)
+        self.a.jcc(CC_AE, c2)
+        self.a.movi(R_R8, 1)
+        self.a.jmp(have_need)
+        self.a.bind(c2)
+        self.a.alui32(ALU_CMP, R_RAX, 0xC0)
+        self.a.jcc(CC_B, bad)
+        self.a.alui32(ALU_CMP, R_RAX, 0xE0)
+        self.a.jcc(CC_AE, c3)
+        self.a.alui32(ALU_AND, R_RAX, 0x1F)
+        self.a.movi(R_R8, 2)
+        self.a.jmp(have_need)
+        self.a.bind(c3)
+        self.a.alui32(ALU_CMP, R_RAX, 0xF0)
+        self.a.jcc(CC_AE, c4)
+        self.a.alui32(ALU_AND, R_RAX, 0x0F)
+        self.a.movi(R_R8, 3)
+        self.a.jmp(have_need)
+        self.a.bind(c4)
+        self.a.alui32(ALU_CMP, R_RAX, 0xF8)
+        self.a.jcc(CC_AE, bad)
+        self.a.alui32(ALU_AND, R_RAX, 0x07)
+        self.a.movi(R_R8, 4)
+        self.a.bind(have_need)
+        self.a.alu(ALU_CMP, R_RDI, R_R8)
+        self.a.jcc(CC_NE, bad)
+        self.a.movi(R_R9, 1)
+        lp := self.a.here()
+        self.a.alu(ALU_CMP, R_R9, R_R8)
+        self.a.jcc(CC_AE, done)
+        self.a.load_u8(R_RCX, mmi(R_RSI, R_R9, 1, 0))
+        self.a.mov32(R_RDX, R_RCX)
+        self.a.alui32(ALU_AND, R_RDX, 0xC0)
+        self.a.alui32(ALU_CMP, R_RDX, 0x80)
+        self.a.jcc(CC_NE, bad)
+        self.a.shl_i(R_RAX, 6)
+        self.a.alui32(ALU_AND, R_RCX, 0x3F)
+        self.a.alu(ALU_OR, R_RAX, R_RCX)
+        self.a.inc(R_R9)
+        self.a.jmp(lp)
+        self.a.bind(done)
+        self.a.store(mm(R_RSP, 24), R_RAX)
+        self.a.load(R_RDI, mm(R_RSP, 8))
+        self.call_rt(rt(RT_FREE))
+        self.a.load(R_RDX, mm(R_RSP, 24))
+        self.a.movi(R_RAX, 1)
+        self.a.jmp(out)
+        self.a.bind(bad)
+        self.a.load(R_RDI, mm(R_RSP, 8))
+        self.call_rt(rt(RT_FREE))
+        self.a.jmp(bad_char)
+    }
+
+    // yes / no
+    self.a.bind(k_bool)
+    if true {
+        bad := self.a.label()
+        yes := self.a.label()
+        no := self.a.label()
+        self.a.mov(R_RSI, R_RAX)
+        self.a.mov(R_RDI, R_RDX)
+        self.trim(bad)
+        self.a.alui(ALU_CMP, R_RDI, 5)
+        self.a.jcc(CC_A, bad)
+        self.a.movi(R_RAX, 0)
+        self.a.mov(R_RCX, R_RDI)
+        pk := self.a.here()
+        lower_done := self.a.label()
+        self.a.dec(R_RCX)
+        self.a.load_u8(R_RDX, mmi(R_RSI, R_RCX, 1, 0))
+        self.a.alui32(ALU_CMP, R_RDX, 65)
+        self.a.jcc(CC_B, lower_done)
+        self.a.alui32(ALU_CMP, R_RDX, 90)
+        self.a.jcc(CC_A, lower_done)
+        self.a.alui32(ALU_OR, R_RDX, 0x20)
+        self.a.bind(lower_done)
+        self.a.shl_i(R_RAX, 8)
+        self.a.alu(ALU_OR, R_RAX, R_RDX)
+        self.a.test(R_RCX, R_RCX)
+        self.a.jcc(CC_NE, pk)
+        for w in ["y", "yes", "true", "1"] {
+            self.cmp_key(w)
+            self.a.jcc(CC_E, yes)
+        }
+        for w in ["n", "no", "false", "0"] {
+            self.cmp_key(w)
+            self.a.jcc(CC_E, no)
+        }
+        self.a.bind(bad)
+        self.a.load(R_RDI, mm(R_RSP, 8))
+        self.call_rt(rt(RT_FREE))
+        self.a.jmp(bad_bool)
+        l_all := [yes, no]
+        v_all := [1, 0]
+        for l_k in 0..l_all.len {
+            l := l_all[l_k]
+            v := v_all[l_k]
+            self.a.bind(l)
+            self.a.load(R_RDI, mm(R_RSP, 8))
+            self.call_rt(rt(RT_FREE))
+            self.a.movi(R_RDX, v)
+            self.a.movi(R_RAX, 1)
+            self.a.jmp(out)
+        }
+    }
+
+    // asking again
+    self.a.bind(bad_int)
+    if true {
+        b := mm(R_RSP, 32)
+        self.a.movi(R_RAX, 0)
+        for k in 0..3 {
+            self.a.store(mem_plus(b, 8 * k), R_RAX)
+        }
+        self.sb_text(b, "please enter a whole number from ")
+        self.a.lea(R_RDI, b)
+        self.a.mov(R_RSI, R_R14)
+        self.a.load(R_RDX, mm(R_RSP, 0))
+        self.a.alui32(ALU_CMP, R_RDX, 1)
+        self.a.setcc(CC_E, R_RDX)
+        self.a.movzx8(R_RDX, R_RDX)
+        self.call_rt(rt(RT_SBINT))
+        self.sb_text(b, " to ")
+        self.a.lea(R_RDI, b)
+        self.a.mov(R_RSI, R_R15)
+        self.a.load(R_RDX, mm(R_RSP, 0))
+        self.a.alui32(ALU_CMP, R_RDX, 1)
+        self.a.setcc(CC_E, R_RDX)
+        self.a.movzx8(R_RDX, R_RDX)
+        self.call_rt(rt(RT_SBINT))
+        self.sb_text(b, "\n")
+        self.a.lea(R_RDI, b)
+        self.call_rt(rt(RT_SBFINISH))
+        self.a.store(mm(R_RSP, 8), R_RAX)
+        self.a.mov(R_RSI, R_RAX)
+        self.a.movi(R_RDI, 1)
+        self.call_rt(rt(RT_WRITE))
+        self.a.load(R_RDI, mm(R_RSP, 8))
+        self.call_rt(rt(RT_FREE))
+        self.a.jmp(again)
+    }
+    int[] ask_l := [bad_char, bad_bool]
+    string[] ask_m := ["please enter exactly one letter\n", "please answer yes or no\n"]
+    if doubles {
+        ask_l.add(bad_double)
+        ask_m.add("please enter a number\n")
+    }
+    for ask_k in 0..ask_l.len {
+        l := ask_l[ask_k]
+        msg := ask_m[ask_k]
+        self.a.bind(l)
+        self.a.movi(R_RDI, 1)
+        self.lea_lit(R_RSI, msg)
+        self.a.movi(R_RDX, blen(msg))
+        self.call_rt(rt(RT_WRITE))
+        self.a.jmp(again)
+    }
+
+    // the end of input: nothing read (as text: "")
+    self.a.bind(eof)
+    self.lea_lit(R_RDX, "")
+    self.a.movi(R_RCX, 0)
+    self.a.movi(R_RAX, 0)
+    self.a.bind(out)
+    self.a.alui(ALU_ADD, R_RSP, 64)
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.cmp_key(mut self, string w) {
+    self.a.movi(R_RCX, key(w))
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+}
+
+fn Gen.sb_text(mut self, Mem b, string s) {
+    self.a.lea(R_RDI, b)
+    self.lea_lit(R_RSI, s)
+    self.a.movi(R_RDX, blen(s))
+    self.call_rt(rt(RT_SBAPPEND))
+}
+
+// ---------- hidden typing for input.secret ----------
+
+fn Gen.restore_termios(mut self) {
+    saved := self.bss("termios", 64)
+    self.a.movi(R_RDI, 0)
+    self.a.movi(R_RSI, 0x5402)
+    self.a.lea(R_RDX, saved)
+    self.sys(16)
+}
+
+// Makes Ctrl+C put the terminal back before the program stops.
+// Running out of stack says so, instead of a bare crash. Linux: a
+// SIGSEGV handler on a stack of its own (sigaltstack: the program's own
+// one is used up by then; each thread sets one up too); Windows: a
+// vectored exception handler, with stack set aside for it
+// (SetThreadStackGuarantee, per thread).
+fn Gen.catch_overflow(mut self) {
+    if self.os == OS_LINUX {
+            alt := self.bss("sig_stack", 32768)
+            ss := self.bss("sig_ss", 24)
+            self.a.lea(R_RAX, alt)
+            self.a.store(ss, R_RAX)
+            self.a.store_imm(mem_plus(ss, 8), 0)
+            self.a.movi(R_RAX, 32768)
+            self.a.store(mem_plus(ss, 16), R_RAX)
+            self.a.lea(R_RDI, ss)
+            self.a.movi(R_RSI, 0)
+            self.sys(131)
+            act := self.bss("segv_act", 32)
+            h := self.rt_label(rt(RT_STACKOVERFLOW))
+            ret := self.rt_label(rt(RT_SIGRETURN))
+            self.a.lea(R_RAX, rip_label(h))
+            self.a.store(act, R_RAX)
+            // SA_ONSTACK | SA_RESTORER | SA_SIGINFO
+            self.a.movi(R_RAX, 201326596)
+            self.a.store(mem_plus(act, 8), R_RAX)
+            self.a.lea(R_RAX, rip_label(ret))
+            self.a.store(mem_plus(act, 16), R_RAX)
+            self.a.store_imm(mem_plus(act, 24), 0)
+            self.a.movi(R_RDI, 11)
+            self.a.lea(R_RSI, act)
+            self.a.movi(R_RDX, 0)
+            self.a.movi(R_R10, 8)
+            self.sys(13)
+    } else if self.os == OS_WINDOWS {
+            h := self.rt_label(rt(RT_STACKOVERFLOW))
+            self.a.movi(R_RCX, 1)
+            self.a.lea(R_RDX, rip_label(self.a.win_callback(h)))
+            self.win_call("AddVectoredExceptionHandler", [])
+            self.stack_guarantee()
+    }
+}
+
+// Windows: room kept on this thread's stack for the overflow handler.
+fn Gen.stack_guarantee(mut self) {
+    self.a.push(R_RAX)
+    self.a.push(R_RAX)
+    self.a.movi(R_RAX, 65536)
+    self.a.store(mm(R_RSP, 0), R_RAX)
+    self.a.mov(R_RCX, R_RSP)
+    self.win_call("SetThreadStackGuarantee", [])
+    self.a.pop(R_RAX)
+    self.a.pop(R_RAX)
+}
+
+fn Gen.on_ctrl_c(mut self) {
+    if self.os == OS_LINUX {
+            act := self.bss("sigaction", 32)
+            h := self.rt_label(rt(RT_SIGINT))
+            ret := self.rt_label(rt(RT_SIGRETURN))
+            self.a.lea(R_RAX, rip_label(h))
+            self.a.store(act, R_RAX)
+            self.a.movi(R_RAX, 0x04000000)
+            self.a.store(mem_plus(act, 8), R_RAX)
+            self.a.lea(R_RAX, rip_label(ret))
+            self.a.store(mem_plus(act, 16), R_RAX)
+            self.a.store_imm(mem_plus(act, 24), 0)
+            self.a.movi(R_RDI, 2)
+            self.a.lea(R_RSI, act)
+            self.a.movi(R_RDX, 0)
+            self.a.movi(R_R10, 8)
+            self.sys(13)
+    } else if self.os == OS_WINDOWS {
+            h := self.rt_label(rt(RT_CTRLHANDLER))
+            self.a.lea(R_RCX, rip_label(self.a.win_callback(h)))
+            self.a.movi(R_RDX, 1)
+            self.win_call("SetConsoleCtrlHandler", [])
+    }
+}
+
+fn Gen.rt_echo_off(mut self) {
+    flag := self.bss("echo_off", 8)
+    done := self.a.label()
+    if self.os == OS_LINUX {
+            saved := self.bss("termios", 64)
+            tmp := self.bss("termios_tmp", 64)
+            self.a.movi(R_RDI, 0)
+            self.a.movi(R_RSI, 0x5401)
+            self.a.lea(R_RDX, saved)
+            self.sys(16)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, done)
+            self.a.store_imm(flag, 1)
+            self.a.lea(R_RSI, saved)
+            self.a.lea(R_RDI, tmp)
+            self.a.movi(R_RCX, 64)
+            self.a.rep_movsb()
+            self.a.load32(R_RAX, mem_plus(saved, 12))
+            self.a.alui32(ALU_AND, R_RAX, ~8)
+            self.a.store32(mem_plus(tmp, 12), R_RAX)
+            self.a.movi(R_RDI, 0)
+            self.a.movi(R_RSI, 0x5402)
+            self.a.lea(R_RDX, tmp)
+            self.sys(16)
+            self.on_ctrl_c()
+    } else if self.os == OS_WINDOWS {
+            handles := self.bss("handles", 24)
+            mode := self.bss("cmode", 8)
+            self.a.load(R_RCX, handles)
+            self.a.lea(R_RDX, mode)
+            self.win_call("GetConsoleMode", [])
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_E, done)
+            self.a.store_imm(flag, 1)
+            self.a.load(R_RCX, handles)
+            self.a.load32(R_RDX, mode)
+            self.a.alui32(ALU_AND, R_RDX, ~4)
+            self.win_call("SetConsoleMode", [])
+            self.on_ctrl_c()
+    }
+    self.a.bind(done)
+    self.a.ret()
+}
+
+fn Gen.rt_echo_on(mut self) {
+    // only if echo really was turned off; the Enter key wasn't shown,
+    // so move to the next line too
+    flag := self.bss("echo_off", 8)
+    done := self.a.label()
+    self.a.alui_m(ALU_CMP, flag, 0)
+    self.a.jcc(CC_E, done)
+    self.a.store_imm(flag, 0)
+    self.a.movi(R_RDI, 1)
+    self.lea_lit(R_RSI, "\n")
+    self.a.movi(R_RDX, 1)
+    self.call_rt(rt(RT_WRITE))
+    if self.os == OS_LINUX {
+            act := self.bss("sigaction", 32)
+            self.restore_termios()
+            if !self.uses_rt(rt(RT_KEY)) {
+                self.a.store_imm(act, 0)
+                self.a.movi(R_RDI, 2)
+                self.a.lea(R_RSI, act)
+                self.a.movi(R_RDX, 0)
+                self.a.movi(R_R10, 8)
+                self.sys(13)
+            }
+    } else if self.os == OS_WINDOWS {
+            handles := self.bss("handles", 24)
+            mode := self.bss("cmode", 8)
+            self.a.load(R_RCX, handles)
+            self.a.load32(R_RDX, mode)
+            self.win_call("SetConsoleMode", [])
+            if !self.uses_rt(rt(RT_KEY)) {
+                h := self.rt_label(rt(RT_CTRLHANDLER))
+                self.a.lea(R_RCX, rip_label(self.a.win_callback(h)))
+                self.a.movi(R_RDX, 0)
+                self.win_call("SetConsoleCtrlHandler", [])
+            }
+    }
+    self.a.bind(done)
+    self.a.ret()
+}
+

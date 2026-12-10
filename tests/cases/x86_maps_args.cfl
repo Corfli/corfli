@@ -1,0 +1,100 @@
+// maps keyed by int.long values that differ only in their high or low half,
+// many-argument calls, list element updates, parsing and printing extremes
+string[int.long] m := {}
+for hi in 0..63 {
+    int.long k := int.long(1) << hi
+    m[k] = "h{hi}"
+    m[k + 1] = "h{hi}+1"
+    m[-k] = "-h{hi}"
+}
+print(m.len)
+int.long probe := 0
+for hi in 0..63 {
+    int.long k := int.long(1) << hi
+    if m[k] != "h{hi}" or m[-k] != "-h{hi}" or m[k + 1] != "h{hi}+1" {
+        print("bad", hi)
+    }
+}
+print(m.has(4294967296), m.has(4294967297), m.has(4294967298), m.has(-9223372036854775807 - 1), m.has(8589934593))
+m.remove(4294967296)
+print(m.has(4294967296), m.has(4294967297), m.len, m.find(4294967297))
+int[unsigned int.long] um := {}
+unsigned int.long base := 9223372032559808512
+for i in 0..1000 {
+    um[base + unsigned int.long(i)] = i
+    um[unsigned int.long(i) << 32] = -i
+}
+int.long tot := 0
+for k in um.keys {
+    tot += um[k]
+}
+print(um.len, tot, um[9223372032559808512 + 999], um[999 << 32])
+// many args mixing sizes
+fn many(int a, int.long b, double c, byte d, int.long e, unsigned int f, int.long g, double h, int.short i, int.long j, unsigned int.long k, bool l) -> string {
+    return "{a} {b} {c} {d} {e} {f} {g} {h} {i} {j} {k} {l} {b + e + g + j} {c * h}"
+}
+print(many(-2147483648, -9223372036854775807, 1.5, 255, 4294967296, 4294967295, -1, -2.25, -32768, 9223372036854775807, 18446744073709551615, true))
+fn many_d(double a, double b, double c, double d, double e, double f, double g, double h, double i, double j) -> double {
+    return a - b * c + d / e - f + g * h - i + j
+}
+print(many_d(1, 2, 3, 4, 5, 6, 7, 8, 9, 10.5))
+// element updates
+xs := [int.long(0), 0, 0, 0]
+for i in 0..100 {
+    xs[i % 4] += 4294967295
+    xs[(i + 1) % 4] -= 4294967297
+    xs[3] ^= int.long(i) << 40
+    xs[2]++
+}
+print(xs)
+struct P {
+    int.long a
+    int b
+    double c
+    unsigned int.long d
+}
+ps := [P(1, 2, 3.0, 4)]
+for i in 0..50 {
+    ps[0].a = wrap_mul(ps[0].a, -3) + 1
+    ps[0].b = wrap_mul(ps[0].b, 7) - 1
+    ps[0].c *= -1.5
+    ps[0].d = wrap_mul(ps[0].d, 5) + 1
+    ps.add(P(ps[0].a >> 3, ps[0].b >> 2, ps[0].c / 3, ps[0].d >> 60))
+}
+print(ps[0].a, ps[0].b, ps[0].c, ps[0].d, ps.len, ps[49].a, ps[49].d)
+// parse / print extremes
+strs := ["-9223372036854775808", "9223372036854775807", "  -4294967296 ", "+4294967295", "0", "-0", "00012345678901"]
+for s in strs {
+    int.long v := int.long(s)
+    print(v, "{v}", string(v).len, int.long(string(v)) == v)
+}
+print((try int.long("9223372036854775808")).or(-1), (try int.long("-9223372036854775809")).or(-2), (try int("2147483648")).or(-3), (try int("-2147483648")).or(-4))
+print(unsigned int.long("18446744073709551615"), (try unsigned int.long("18446744073709551616")).or(7), (try unsigned int.long("-1")).or(8))
+// sort extremes and big lists
+int.long[] big := []
+int.long r := 88172645463325252
+for i in 0..50000 {
+    r = r ^ (r << 13)
+    r = r ^ ((r >> 7) & 0x1FFFFFFFFFFFFFF)
+    r = r ^ (r << 17)
+    big.add(r)
+}
+big.add(-9223372036854775807 - 1)
+big.add(9223372036854775807)
+big.sort()
+bool ok := true
+for i in 1..big.len {
+    if big[i - 1] > big[i] {
+        ok = false
+    }
+}
+print(ok, big[0], big[1], big[big.len - 1], big[25000], big.reversed()[0] == big[big.len - 1])
+unsigned int.long[] ub := []
+for x in big {
+    ub.add(unsigned int.long(x & 0x7FFFFFFFFFFFFFFF) * 2 + unsigned int.long(x & 1))
+}
+ub.sort()
+print(ub[0], ub[ub.len - 1], ub[10000], ub.min(), ub.max())
+words := "zeta alpha Beta gamma alpha delta épsilon 4294967296 -1 10".words()
+words.sort()
+print(words, words.join("|").len)

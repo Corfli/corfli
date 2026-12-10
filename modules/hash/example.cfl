@@ -1,0 +1,37 @@
+include modules/hash
+
+// hashes: the same input always gives the same, and any change gives
+// another
+print(digest_text("sha256", "hello"))
+print(digest_text("md5", "hello"))
+print(crc32(to_bytes("hello")))
+
+// data that comes in pieces
+s := sha2_new(256)
+s.add(to_bytes("hel"))
+s.add(to_bytes("lo"))
+print(bytes_hex(s.finish()))
+
+// a check only someone with the key can make
+tag := hmac(256, to_bytes("secret key"), to_bytes("pay 10 to Dana"))
+print(base64(tag))
+
+// a key from a password (slow on purpose), then AES-GCM with it
+salt := to_bytes("a salt per user")
+key := pbkdf2(256, to_bytes("correct horse"), salt, 10000, 32)
+nonce := hex_bytes("000102030405060708090a0b")
+sealed := aes_gcm_seal(key, nonce, [], to_bytes("meet at noon"))
+print(sealed.len, "bytes sealed")
+ok := false
+back := aes_gcm_open(key, nonce, [], sealed, ok)
+print(ok, from_bytes(back))
+
+// one changed byte and it won't open
+sealed[0] = sealed[0] ^ 1
+aes_gcm_open(key, nonce, [], sealed, ok)
+print(ok)
+
+// ChaCha20-Poly1305 works the same way
+k2 := sha256(to_bytes("another key"))
+box := chacha_seal(k2, nonce, to_bytes("header"), to_bytes("hi there"))
+print(from_bytes(chacha_open(k2, nonce, to_bytes("header"), box, ok)), ok)

@@ -1,0 +1,1451 @@
+// The ARM64 (AArch64 Linux) target: every Asm method keeps its x86-64
+// meaning, carried out with A64 instructions (the same scheme as
+// x86_32.cfl).
+//
+// x86-64 registers map to ARM ones: rax=x0 rcx=x1 rdx=x2 rbx=x3 rsp=x28
+// rbp=x5 rsi=x6 rdi=x7 r8..r15=x8..x15; xmm0..15 = v0..v15. x28 is an
+// ordinary register used as the stack pointer (the real sp is never used).
+// Scratch: x4 (values), x16 (addresses), x17 (offsets), x19 x20, v16 v17.
+//
+// A call pushes the return address on the x28 stack (8 bytes) and ret pops
+// it, so every stack offset is what it is on x86-64.
+//
+// Flags: real NZCV. After a subtract (cmp, sub, neg) ARM's C is the inverse
+// of x86's CF, after an add it's the same, after logic ops C = V = 0 as on
+// x86. `fk` says which kind of instruction set them; a condition that
+// can't be mapped stops the build.
+include x86.cfl
+
+const AK_NONE := 0
+const AK_SUB := 1
+const AK_ADD := 2
+const AK_LOGIC := 3
+// inc/dec: C isn't x86's (x86 leaves CF alone)
+const AK_INC := 4
+// imul: Z set when the product fits (no overflow)
+const AK_MUL := 5
+const AK_SHIFT := 7
+// fcmp after ucomisd
+const AK_FP := 6
+
+const FX_B26 := 10
+const FX_B19 := 11
+// adr xd, 0; movz x17, lo; movk x17, hi, lsl 16 (patched: target - adr)
+const FX_A64REL := 12
+
+// ARM conditions
+const AC_EQ := 0
+const AC_NE := 1
+const AC_HS := 2
+const AC_LO := 3
+const AC_MI := 4
+const AC_PL := 5
+const AC_VS := 6
+const AC_VC := 7
+const AC_HI := 8
+const AC_LS := 9
+const AC_GE := 10
+const AC_LT := 11
+const AC_GT := 12
+const AC_LE := 13
+// (x86 conditions that a logic op made constant: CF is 0)
+const AC_ALWAYS := 14
+const AC_NEVER := 16
+
+const XS := 16
+const XO := 17
+const XV := 4
+const XA := 19
+const XI := 20
+
+fn Asm.a_bad(mut self, string what) {
+    eprintln("error: the ARM64 backend can't do this yet: " + what)
+    exit(70)
+}
+
+// one instruction word
+fn Asm.a_w(mut self, int.long word) {
+    self.code.add(byte(int(word & 255)))
+    self.code.add(byte(int((word >> 8) & 255)))
+    self.code.add(byte(int((word >> 16) & 255)))
+    self.code.add(byte(int((word >> 24) & 255)))
+}
+
+fn Asm.a_patchw(mut self, int at, int.long word) {
+    for k in 0..4 {
+        self.code[at + k] = byte(int((word >> (8 * k)) & 255))
+    }
+}
+
+fn Asm.a_getw(self, int at) -> int.long {
+    int.long w := 0
+    for k in 0..4 {
+        w = w | (int.long(int(self.code[at + k]) & 255) << (8 * k))
+    }
+    return w
+}
+
+// x86-64 register -> ARM register
+fn ar(int r) -> int.long {
+    if r == 4 {
+        return 28
+    }
+    return int.long(r)
+}
+
+// mov (64-bit constant) into ARM register reg
+fn Asm.a_movi(mut self, int reg, int.long imm) {
+    rd := int.long(reg)
+    if imm >= 0 and imm < 65536 {
+        self.a_w(0xD2800000 | (imm << 5) | rd)
+        return
+    }
+    if imm < 0 and imm >= -65536 {
+        self.a_w(0x92800000 | (((-imm - 1) & 0xFFFF) << 5) | rd)
+        return
+    }
+    neg := imm < 0
+    first := true
+    for k in 0..4 {
+        h := (imm >> (16 * k)) & 0xFFFF
+        if neg {
+            if h == 0xFFFF {
+                continue
+            }
+        } else if h == 0 {
+            continue
+        }
+        hw := int.long(k) << 21
+        if first {
+            if neg {
+                self.a_w(0x92800000 | hw | (((~h) & 0xFFFF) << 5) | rd)
+            } else {
+                self.a_w(0xD2800000 | hw | (h << 5) | rd)
+            }
+            first = false
+        } else {
+            self.a_w(0xF2800000 | hw | (h << 5) | rd)
+        }
+    }
+    if first {
+        // all halves skipped: -1
+        self.a_w(0x92800000 | rd)
+    }
+}
+
+// a load/store with an ARM base register and byte offset. op is the
+// scaled unsigned-offset form (e.g. 0xF9400000 = ldr x), sc its size.
+fn Asm.a_ldst(mut self, int.long op, int sc, int rt, int rn, int off) {
+    t := int.long(rt)
+    n := int.long(rn) << 5
+    if off >= 0 and off % sc == 0 and off / sc < 4096 {
+        self.a_w(op | (int.long(off / sc) << 10) | n | t)
+        return
+    }
+    u := op & ~int.long(0x01000000)
+    if off >= -256 and off <= 255 {
+        self.a_w(u | ((int.long(off) & 0x1FF) << 12) | n | t)
+        return
+    }
+    self.a_movi(XO, int.long(off))
+    self.a_w(u | 0x00206800 | (int.long(XO) << 16) | n | t)
+}
+
+fn Asm.a_ldr(mut self, int reg, int base, int off) {
+    self.a_ldst(0xF9400000, 8, reg, base, off)
+}
+
+fn Asm.a_str(mut self, int reg, int base, int off) {
+    self.a_ldst(0xF9000000, 8, reg, base, off)
+}
+
+// adr rd, <target + addend> (rd = ARM register; uses x17)
+fn Asm.a_adr(mut self, int rd, int tk, int.long tv, int addend) {
+    at := self.pos()
+    self.a_w(0x10000000 | int.long(rd))
+    self.a_w(0xD2800000 | int.long(XO))
+    self.a_w(0xF2A00000 | int.long(XO))
+    // add rd, rd, w17, sxtw
+    self.a_w(0x8B20C000 | (int.long(XO) << 16) | (int.long(rd) << 5) | int.long(rd))
+    self.fixup(at, at, tk, tv, addend, FX_A64REL, 0)
+}
+
+// add rd, rn, #imm (any imm; ARM registers; uses x17 for big ones)
+fn Asm.a_addi(mut self, int rd, int rn, int.long imm) {
+    d := int.long(rd)
+    n := int.long(rn) << 5
+    if imm == 0 {
+        if rd != rn {
+            self.a_w(0x91000000 | n | d)
+        }
+        return
+    }
+    if imm > 0 and imm < 4096 {
+        self.a_w(0x91000000 | (imm << 10) | n | d)
+        return
+    }
+    if imm < 0 and imm > -4096 {
+        self.a_w(0xD1000000 | ((-imm) << 10) | n | d)
+        return
+    }
+    self.a_movi(XO, imm)
+    self.a_w(0x8B000000 | (int.long(XO) << 16) | n | d)
+}
+
+// a memory operand -> (base ARM register, offset); may use x16/x17
+fn Asm.a_mem(mut self, Mem m) -> int[] {
+    if m.base == MB_RIP {
+        self.a_adr(XS, m.tk, m.tv, m.disp)
+        return [XS, 0]
+    }
+    b := int(ar(m.r))
+    if m.idx >= 0 {
+        s := 0
+        if m.scale == 2 {
+            s = 1
+        } else if m.scale == 4 {
+            s = 2
+        } else if m.scale == 8 {
+            s = 3
+        }
+        self.a_w(0x8B000000 | (ar(m.idx) << 16) | (int.long(s) << 10) | (int.long(b) << 5) | int.long(XS))
+        b = XS
+    }
+    return [b, m.disp]
+}
+
+fn Asm.a_ld(mut self, int.long op, int sc, int rt, Mem m) {
+    bo := self.a_mem(m)
+    self.a_ldst(op, sc, rt, bo[0], bo[1])
+}
+
+// effective address into ARM register rd
+fn Asm.a_lea(mut self, int rd, Mem m) {
+    if m.base == MB_RIP {
+        self.a_adr(rd, m.tk, m.tv, m.disp)
+        return
+    }
+    bo := self.a_mem(m)
+    self.a_addi(rd, bo[0], int.long(bo[1]))
+}
+
+// ---------- moves ----------
+
+fn Asm.a_mov(mut self, int dst, int src) {
+    if dst != src {
+        self.a_w(0xAA0003E0 | (ar(src) << 16) | ar(dst))
+    }
+}
+
+fn Asm.a_mov32(mut self, int dst, int src) {
+    self.a_w(0x2A0003E0 | (ar(src) << 16) | ar(dst))
+}
+
+fn Asm.a_load(mut self, int dst, Mem m) {
+    self.a_ld(0xF9400000, 8, int(ar(dst)), m)
+}
+
+fn Asm.a_load32(mut self, int dst, Mem m) {
+    self.a_ld(0xB9400000, 4, int(ar(dst)), m)
+}
+
+fn Asm.a_load_u8(mut self, int dst, Mem m) {
+    self.a_ld(0x39400000, 1, int(ar(dst)), m)
+}
+
+fn Asm.a_load_u16(mut self, int dst, Mem m) {
+    self.a_ld(0x79400000, 2, int(ar(dst)), m)
+}
+
+fn Asm.a_store(mut self, Mem m, int src) {
+    self.a_ld(0xF9000000, 8, int(ar(src)), m)
+}
+
+fn Asm.a_store32(mut self, Mem m, int src) {
+    self.a_ld(0xB9000000, 4, int(ar(src)), m)
+}
+
+fn Asm.a_store16(mut self, Mem m, int src) {
+    self.a_ld(0x79000000, 2, int(ar(src)), m)
+}
+
+fn Asm.a_store8(mut self, Mem m, int src) {
+    self.a_ld(0x39000000, 1, int(ar(src)), m)
+}
+
+fn Asm.a_store_imm(mut self, Mem m, int imm) {
+    self.a_movi(XV, int.long(imm))
+    self.a_ld(0xF9000000, 8, XV, m)
+}
+
+fn Asm.a_store32_imm(mut self, Mem m, int imm) {
+    self.a_movi(XV, int.long(imm))
+    self.a_ld(0xB9000000, 4, XV, m)
+}
+
+fn Asm.a_store8_imm(mut self, Mem m, int imm) {
+    self.a_movi(XV, int.long(imm & 255))
+    self.a_ld(0x39000000, 1, XV, m)
+}
+
+fn Asm.a_movi_r(mut self, int dst, int.long imm) {
+    self.a_movi(int(ar(dst)), imm)
+}
+
+fn Asm.a_lea_r(mut self, int dst, Mem m) {
+    self.a_lea(int(ar(dst)), m)
+}
+
+fn Asm.a_bfm(mut self, int.long op, int dst, int src) {
+    self.a_w(op | (ar(src) << 5) | ar(dst))
+}
+
+fn Asm.a_movsx16(mut self, int dst, int src) {
+    self.a_bfm(0x93403C00, dst, src)
+}
+
+fn Asm.a_movsxd(mut self, int dst, int src) {
+    self.a_bfm(0x93407C00, dst, src)
+}
+
+fn Asm.a_movsxd_m(mut self, int dst, Mem m) {
+    self.a_ld(0xB9800000, 4, int(ar(dst)), m)
+}
+
+fn Asm.a_movzx8(mut self, int dst, int src) {
+    self.a_bfm(0xD3401C00, dst, src)
+}
+
+fn Asm.a_movzx16(mut self, int dst, int src) {
+    self.a_bfm(0xD3403C00, dst, src)
+}
+
+// ---------- ALU ----------
+
+// op on ARM registers: rd = rn op rm (cmp: flags only); w = 64-bit
+fn Asm.a_alu_arm(mut self, int op, int rd, int rn, int rm, bool w) {
+    int.long o := 0
+    d := int.long(rd)
+    if op == ALU_ADD {
+        o = 0x2B000000
+        self.fk = AK_ADD
+    } else if op == ALU_SUB {
+        o = 0x6B000000
+        self.fk = AK_SUB
+    } else if op == ALU_CMP {
+        o = 0x6B000000
+        d = 31
+        self.fk = AK_SUB
+    } else if op == ALU_AND {
+        o = 0x6A000000
+        self.fk = AK_LOGIC
+    } else if op == ALU_OR {
+        o = 0x2A000000
+    } else if op == ALU_XOR {
+        o = 0x4A000000
+    } else {
+        self.a_bad("alu op {op}")
+    }
+    if w {
+        o = o | 0x80000000
+    }
+    self.a_w(o | (int.long(rm) << 16) | (int.long(rn) << 5) | d)
+    if op == ALU_OR or op == ALU_XOR {
+        // tst rd, rd: N Z from the result, C = V = 0 (like x86)
+        int.long t := 0x6A00001F
+        if w {
+            t = t | 0x80000000
+        }
+        self.a_w(t | (d << 16) | (d << 5))
+        self.fk = AK_LOGIC
+    }
+}
+
+fn Asm.a_alu(mut self, int op, int dst, int src) {
+    self.a_alu_arm(op, int(ar(dst)), int(ar(dst)), int(ar(src)), true)
+}
+
+fn Asm.a_alu32(mut self, int op, int dst, int src) {
+    self.a_alu_arm(op, int(ar(dst)), int(ar(dst)), int(ar(src)), false)
+}
+
+fn Asm.a_alu_m(mut self, int op, int dst, Mem m) {
+    self.a_ld(0xF9400000, 8, XV, m)
+    self.a_alu_arm(op, int(ar(dst)), int(ar(dst)), XV, true)
+}
+
+fn Asm.a_alu_m32(mut self, int op, int dst, Mem m) {
+    self.a_ld(0xB9400000, 4, XV, m)
+    self.a_alu_arm(op, int(ar(dst)), int(ar(dst)), XV, false)
+}
+
+fn Asm.a_alu_mr(mut self, int op, Mem m, int src) {
+    self.a_lea(XA, m)
+    self.a_ldst(0xF9400000, 8, XV, XA, 0)
+    self.a_alu_arm(op, XV, XV, int(ar(src)), true)
+    if op != ALU_CMP {
+        self.a_ldst(0xF9000000, 8, XV, XA, 0)
+    }
+}
+
+// rd = rn op imm (ARM registers)
+fn Asm.a_alui_arm(mut self, int op, int rd, int rn, int imm, bool w) {
+    if (op == ALU_ADD or op == ALU_SUB or op == ALU_CMP) and imm >= 0 and imm < 4096 {
+        int.long o := 0x31000000
+        d := int.long(rd)
+        self.fk = AK_ADD
+        if op != ALU_ADD {
+            o = 0x71000000
+            self.fk = AK_SUB
+        }
+        if op == ALU_CMP {
+            d = 31
+        }
+        if w {
+            o = o | 0x80000000
+        }
+        self.a_w(o | (int.long(imm) << 10) | (int.long(rn) << 5) | d)
+        return
+    }
+    if w {
+        self.a_movi(XI, int.long(imm))
+    } else {
+        self.a_movi(XI, int.long(imm) & 0xFFFFFFFF)
+    }
+    self.a_alu_arm(op, rd, rn, XI, w)
+}
+
+fn Asm.a_alui(mut self, int op, int dst, int imm) {
+    self.a_alui_arm(op, int(ar(dst)), int(ar(dst)), imm, true)
+}
+
+fn Asm.a_alui32(mut self, int op, int dst, int imm) {
+    self.a_alui_arm(op, int(ar(dst)), int(ar(dst)), imm, false)
+}
+
+fn Asm.a_alui_m(mut self, int op, Mem m, int imm) {
+    self.a_lea(XA, m)
+    self.a_ldst(0xF9400000, 8, XV, XA, 0)
+    self.a_alui_arm(op, XV, XV, imm, true)
+    if op != ALU_CMP {
+        self.a_ldst(0xF9000000, 8, XV, XA, 0)
+    }
+}
+
+fn Asm.a_cmp8_mi(mut self, Mem m, int imm) {
+    self.a_ld(0x39400000, 1, XV, m)
+    // compare the bytes in the top 8 bits so every flag is the byte's
+    self.a_w(0xD3480000 | (int.long(7) << 10) | (int.long(XV) << 5) | int.long(XV))
+    self.a_movi(XI, int.long(imm & 255) << 56)
+    self.a_w(0xEB000000 | (int.long(XI) << 16) | (int.long(XV) << 5) | 31)
+    self.fk = AK_SUB
+}
+
+fn Asm.a_test(mut self, int a, int b) {
+    self.a_w(0xEA00001F | (ar(b) << 16) | (ar(a) << 5))
+    self.fk = AK_LOGIC
+}
+
+fn Asm.a_test32(mut self, int a, int b) {
+    self.a_w(0x6A00001F | (ar(b) << 16) | (ar(a) << 5))
+    self.fk = AK_LOGIC
+}
+
+fn Asm.a_test_i(mut self, int r, int imm) {
+    self.a_movi(XI, int.long(imm))
+    self.a_w(0xEA00001F | (int.long(XI) << 16) | (ar(r) << 5))
+    self.fk = AK_LOGIC
+}
+
+// d = n * m with x86's overflow flags (Z set = it fits)
+fn Asm.a_imul_arm(mut self, int d, int n, int m) {
+    nn := int.long(n) << 5
+    mm := int.long(m) << 16
+    self.a_w(0x9B407C00 | mm | nn | int.long(XO))
+    self.a_w(0x9B007C00 | mm | nn | int.long(XS))
+    self.a_w(0xEB80FC1F | (int.long(XS) << 16) | (int.long(XO) << 5))
+    self.a_w(0xAA0003E0 | (int.long(XS) << 16) | int.long(d))
+    self.fk = AK_MUL
+}
+
+fn Asm.a_imul(mut self, int dst, int src) {
+    self.a_imul_arm(int(ar(dst)), int(ar(dst)), int(ar(src)))
+}
+
+fn Asm.a_imul_i(mut self, int dst, int src, int imm) {
+    self.a_movi(XI, int.long(imm))
+    self.a_imul_arm(int(ar(dst)), int(ar(src)), XI)
+}
+
+fn Asm.a_rdtsc(mut self) {
+    self.a_w(0xD53BE040 | int.long(XS))
+    self.a_w(0x2A0003E0 | (int.long(XS) << 16) | 0)
+    self.a_w(0xD360FC00 | (int.long(XS) << 5) | 2)
+}
+
+// rdx:rax = rax * r (128-bit)
+fn Asm.a_mul128(mut self, int r, bool signed) {
+    m := ar(r) << 16
+    if signed {
+        self.a_w(0x9B407C00 | m | int.long(XS))
+    } else {
+        self.a_w(0x9BC07C00 | m | int.long(XS))
+    }
+    self.a_w(0x9B007C00 | m)
+    // OF = CF = the high half isn't the low half's extension
+    if signed {
+        self.a_w(0xEB80FC1F | (int.long(XS) << 5))
+    } else {
+        self.a_w(0xF100001F | (int.long(XS) << 5))
+    }
+    self.a_w(0xAA0003E0 | (int.long(XS) << 16) | 2)
+    self.fk = AK_MUL
+}
+
+fn Asm.a_not(mut self, int r) {
+    self.a_w(0xAA2003E0 | (ar(r) << 16) | ar(r))
+}
+
+fn Asm.a_bswap(mut self, int r) {
+    self.a_w(0xDAC00C00 | (ar(r) << 5) | ar(r))
+}
+
+fn Asm.a_neg(mut self, int r) {
+    self.a_w(0xEB0003E0 | (ar(r) << 16) | ar(r))
+    self.fk = AK_SUB
+}
+
+// rax = rdx:rax / r, rdx = remainder; rdx must be rax's sign (idiv, after
+// cqo) or zero (div)
+// x86 div / idiv: rax, rdx = rdx:rax / r and the remainder (w = 64-bit;
+// else edx:eax / the low 32 bits of r, 32-bit results). The common case
+// (rdx just rax's extension) is one udiv / sdiv; otherwise a 128-bit
+// divide a bit at a time.
+fn Asm.a_div(mut self, int r, bool signed, bool w) {
+    m := ar(r)
+    if !w {
+        // x16 = edx:eax (64 bits), x17 = the divisor (32 bits, extended)
+        self.a_w(0x2A0003F0)
+        self.a_w(0xAA028210)
+        if signed {
+            self.a_w(0x93407C00 | (m << 5) | 17)
+            self.a_w(0x9AD10E04)
+        } else {
+            self.a_w(0x2A0003E0 | (m << 16) | 17)
+            self.a_w(0x9AD10A04)
+        }
+        // x16 -= x4 * x17; edx = it, eax = x4
+        self.a_w(0x9B008000 | (17 << 16) | (16 << 10) | (4 << 5) | 16)
+        self.a_w(0x2A1003E2)
+        self.a_w(0x2A0403E0)
+        self.fk = AK_NONE
+        return
+    }
+    slow := self.label()
+    done := self.label()
+    // the divisor kept in x19 (r may be rax or rdx)
+    self.a_w(0xAA0003E0 | (m << 16) | 19)
+    at := self.pos()
+    if signed {
+        self.a_w(0x937FFC11)
+        self.a_w(0xEB11005F)
+        at = self.pos()
+        self.a_w(0x54000000 | int.long(AC_NE))
+    } else {
+        self.a_w(0xB5000002)
+    }
+    self.fixup(at, at, TG_LABEL, int.long(slow), 0, FX_B19, 0)
+    if signed {
+        self.a_w(0x1AC00C00 | 0x80000000 | (m << 16) | int.long(XS))
+    } else {
+        self.a_w(0x1AC00800 | 0x80000000 | (m << 16) | int.long(XS))
+    }
+    // msub x2, x16, m, x0
+    self.a_w(0x80000000 | 0x1B008000 | (m << 16) | (int.long(0) << 10) | (int.long(XS) << 5) | 2)
+    self.a_w(0x80000000 | 0x2A0003E0 | (int.long(XS) << 16) | 0)
+    self.a_b(done)
+    self.labels[slow] = self.pos()
+    if signed {
+        // x21 = the dividend's sign, x22 = the quotient's; magnitudes
+        self.a_w(0xAA0203F5)
+        self.a_w(0xCA130056)
+        self.a_w(0xB6F80000 | (3 << 5) | 21)
+        self.a_w(0xEB0003E0)
+        self.a_w(0xDA0203E2)
+        self.a_w(0xF100027F)
+        self.a_w(0xDA800400 | (19 << 16) | (10 << 12) | (19 << 5) | 19)
+    }
+    // x2:x0 / x19: 64 steps of shift and subtract
+    self.a_w(0xD2800000 | (64 << 5) | 17)
+    self.a_w(0xD37FFC00 | (2 << 5) | 4)
+    self.a_w(0x93C00000 | (63 << 10) | (2 << 5) | 2)
+    self.a_w(0xD37FF800)
+    self.a_w(0xEB13005F)
+    self.a_w(0x54000042)
+    self.a_w(0xB4000064)
+    self.a_w(0xCB130042)
+    self.a_w(0xB2400000)
+    self.a_w(0xF1000631)
+    self.a_w(0x54000000 | ((int.long(-9) & 0x7FFFF) << 5) | int.long(AC_NE))
+    if signed {
+        self.a_w(0xB6F80000 | (2 << 5) | 22)
+        self.a_w(0xCB0003E0)
+        self.a_w(0xB6F80000 | (2 << 5) | 21)
+        self.a_w(0xCB0203E2)
+    }
+    self.labels[done] = self.pos()
+    self.fk = AK_NONE
+}
+
+fn Asm.a_cdq(mut self) {
+    self.a_w(0x131F7C00 | 2)
+}
+
+fn Asm.a_cqo(mut self) {
+    self.a_w(0x937FFC00 | 2)
+}
+
+fn Asm.a_incdec(mut self, int r, bool inc) {
+    if inc {
+        self.a_w(0xB1000400 | (ar(r) << 5) | ar(r))
+    } else {
+        self.a_w(0xF1000400 | (ar(r) << 5) | ar(r))
+    }
+    self.fk = AK_INC
+}
+
+fn Asm.a_incdec_m(mut self, Mem m, bool inc) {
+    self.a_lea(XA, m)
+    self.a_ldst(0xF9400000, 8, XV, XA, 0)
+    if inc {
+        self.a_w(0xB1000400 | (int.long(XV) << 5) | int.long(XV))
+    } else {
+        self.a_w(0xF1000400 | (int.long(XV) << 5) | int.long(XV))
+    }
+    self.a_ldst(0xF9000000, 8, XV, XA, 0)
+    self.fk = AK_INC
+}
+
+// shift by cl: k = 0 lsl, 1 lsr, 2 asr
+fn Asm.a_shift_cl(mut self, int k, int r) {
+    self.a_w(0x9AC02000 | (int.long(k) << 10) | (int.long(1) << 16) | (ar(r) << 5) | ar(r))
+    self.a_w(0xEA00001F | (ar(r) << 16) | (ar(r) << 5))
+    self.fk = AK_SHIFT
+}
+
+// shift by n: k = 0 lsl, 1 lsr, 2 asr, 3 ror; w = 64-bit
+fn Asm.a_shift_i(mut self, int k, int r, int count, bool w) {
+    x := ar(r)
+    bits := 32
+    if w {
+        bits = 64
+    }
+    n := count & (bits - 1)
+    self.fk = AK_NONE
+    if n == 0 {
+        if not w {
+            self.a_w(0x2A0003E0 | (x << 16) | x)
+        }
+        return
+    }
+    int.long sf := 0
+    if w {
+        sf = 0x80400000
+    }
+    if k == 0 {
+        self.a_w(sf | 0x53000000 | (int.long((bits - n) % bits) << 16) | (int.long(bits - 1 - n) << 10) | (x << 5) | x)
+    } else if k == 1 {
+        self.a_w(sf | 0x53000000 | (int.long(n) << 16) | (int.long(bits - 1) << 10) | (x << 5) | x)
+    } else if k == 2 {
+        self.a_w(sf | 0x13000000 | (int.long(n) << 16) | (int.long(bits - 1) << 10) | (x << 5) | x)
+    } else {
+        self.a_w(sf | 0x13800000 | (x << 16) | (int.long(n) << 10) | (x << 5) | x)
+    }
+    self.a_w(sf | 0x6A00001F | (x << 16) | (x << 5))
+    self.fk = AK_SHIFT
+}
+
+// ---------- conditions and branches ----------
+
+fn Asm.a_cond(mut self, int cc) -> int {
+    k := self.fk
+    if k == AK_FP {
+        if cc == CC_B {
+            return AC_LT
+        } else if cc == CC_AE {
+            return AC_GE
+        } else if cc == CC_E {
+            return AC_EQ
+        } else if cc == CC_NE {
+            return AC_NE
+        } else if cc == CC_BE {
+            return AC_LE
+        } else if cc == CC_A {
+            return AC_GT
+        } else if cc == CC_P {
+            return AC_VS
+        } else if cc == CC_NP {
+            return AC_VC
+        }
+        self.a_bad("condition {cc}" + " after ucomisd")
+    }
+    if k == AK_MUL {
+        if cc == CC_O {
+            return AC_NE
+        } else if cc == CC_NO {
+            return AC_EQ
+        }
+        self.a_bad("condition {cc}" + " after imul")
+    }
+    if k == AK_NONE {
+        self.a_bad("condition {cc}" + " with unknown flags")
+    }
+    if k == AK_SHIFT {
+        if cc == CC_E {
+            return AC_EQ
+        } else if cc == CC_NE {
+            return AC_NE
+        } else if cc == CC_S {
+            return AC_MI
+        } else if cc == CC_NS {
+            return AC_PL
+        }
+        self.a_bad("condition {cc} after a shift")
+    }
+    if cc == CC_E {
+        return AC_EQ
+    } else if cc == CC_NE {
+        return AC_NE
+    } else if cc == CC_S {
+        return AC_MI
+    } else if cc == CC_NS {
+        return AC_PL
+    } else if cc == CC_O {
+        return AC_VS
+    } else if cc == CC_NO {
+        return AC_VC
+    } else if cc == CC_L {
+        return AC_LT
+    } else if cc == CC_GE {
+        return AC_GE
+    } else if cc == CC_LE {
+        return AC_LE
+    } else if cc == CC_G {
+        return AC_GT
+    }
+    if cc == CC_P or cc == CC_NP {
+        self.a_bad("parity after an integer op")
+    }
+    if k == AK_INC {
+        self.a_bad("carry condition after inc/dec")
+    }
+    if k == AK_SUB {
+        if cc == CC_B {
+            return AC_LO
+        } else if cc == CC_AE {
+            return AC_HS
+        } else if cc == CC_BE {
+            return AC_LS
+        }
+        return AC_HI
+    }
+    if k == AK_LOGIC {
+        // C = 0
+        if cc == CC_B {
+            return AC_NEVER
+        } else if cc == CC_AE {
+            return AC_ALWAYS
+        } else if cc == CC_BE {
+            return AC_EQ
+        }
+        return AC_NE
+    }
+    // add: C is x86's CF
+    if cc == CC_B {
+        return AC_HS
+    } else if cc == CC_AE {
+        return AC_LO
+    }
+    self.a_bad("condition {cc}" + " after add")
+    return 0
+}
+
+// After ucomisd x86's E is "equal or unordered" and NE "neither": two ARM
+// conditions (eq / vs).
+fn Asm.a_fp_eq(self, int cc) -> bool {
+    return self.fk == AK_FP and (cc == CC_E or cc == CC_NE)
+}
+
+fn Asm.a_setcc(mut self, int cc, int r) {
+    if self.a_fp_eq(cc) {
+        xs := int.long(XS)
+        if cc == CC_E {
+            // cset x16, eq; csinc x16, x16, xzr, vc
+            self.a_w(0x9A9F07E0 | (int.long(AC_NE) << 12) | xs)
+            self.a_w(0x9A800400 | (31 << 16) | (int.long(AC_VC) << 12) | (xs << 5) | xs)
+        } else {
+            // cset x16, ne; csel x16, x16, xzr, vc
+            self.a_w(0x9A9F07E0 | (int.long(AC_EQ) << 12) | xs)
+            self.a_w(0x9A800000 | (31 << 16) | (int.long(AC_VC) << 12) | (xs << 5) | xs)
+        }
+        self.a_w(0xB3401C00 | (xs << 5) | ar(r))
+        return
+    }
+    k := self.a_cond(cc)
+    if k == AC_ALWAYS or k == AC_NEVER {
+        v := 0
+        if k == AC_ALWAYS {
+            v = 1
+        }
+        self.a_w(0xD2800000 | (int.long(v) << 5) | int.long(XS))
+        self.a_w(0xB3401C00 | (int.long(XS) << 5) | ar(r))
+        return
+    }
+    c := int.long(k ^ 1)
+    self.a_w(0x9A9F07E0 | (c << 12) | int.long(XS))
+    // bfi r, x16, #0, #8
+    self.a_w(0xB3401C00 | (int.long(XS) << 5) | ar(r))
+}
+
+fn Asm.a_cmov(mut self, int cc, int dst, int src) {
+    if self.a_fp_eq(cc) {
+        d := ar(dst)
+        s := ar(src)
+        if cc == CC_E {
+            self.a_w(0x9A800000 | (d << 16) | (int.long(AC_EQ) << 12) | (s << 5) | d)
+            self.a_w(0x9A800000 | (d << 16) | (int.long(AC_VS) << 12) | (s << 5) | d)
+        } else {
+            xs := int.long(XS)
+            self.a_w(0x9A800000 | (d << 16) | (int.long(AC_NE) << 12) | (s << 5) | xs)
+            self.a_w(0x9A800000 | (d << 16) | (int.long(AC_VC) << 12) | (xs << 5) | d)
+        }
+        return
+    }
+    k := self.a_cond(cc)
+    if k == AC_NEVER {
+        return
+    }
+    if k == AC_ALWAYS {
+        self.a_mov(dst, src)
+        return
+    }
+    c := int.long(k)
+    self.a_w(0x9A800000 | (ar(dst) << 16) | (c << 12) | (ar(src) << 5) | ar(dst))
+}
+
+fn Asm.a_b(mut self, int l) {
+    at := self.pos()
+    self.a_w(0x14000000)
+    self.fixup(at, at, TG_LABEL, int.long(l), 0, FX_B26, 0)
+}
+
+fn Asm.a_jmp(mut self, int l) {
+    self.a_b(l)
+}
+
+fn Asm.a_jcc(mut self, int cc, int l) {
+    if self.a_fp_eq(cc) {
+        if cc == CC_E {
+            // b.ne +8; b l; b.vc +8; b l
+            self.a_w(0x54000040 | int.long(AC_NE))
+            self.a_b(l)
+            self.a_w(0x54000040 | int.long(AC_VC))
+            self.a_b(l)
+        } else {
+            // b.vs +12; b.eq +8; b l
+            self.a_w(0x54000060 | int.long(AC_VS))
+            self.a_w(0x54000040 | int.long(AC_EQ))
+            self.a_b(l)
+        }
+        return
+    }
+    k := self.a_cond(cc)
+    if k == AC_NEVER {
+        return
+    }
+    if k == AC_ALWAYS {
+        self.a_b(l)
+        return
+    }
+    c := int.long(k ^ 1)
+    // b.!cc +8; b l
+    self.a_w(0x54000040 | c)
+    self.a_b(l)
+}
+
+fn Asm.a_push_arm(mut self, int x) {
+    self.a_w(0xF81F8C00 | (int.long(28) << 5) | int.long(x))
+}
+
+fn Asm.a_pop_arm(mut self, int x) {
+    self.a_w(0xF8408400 | (int.long(28) << 5) | int.long(x))
+}
+
+fn Asm.a_call(mut self, int l) {
+    self.a_w(0x10000060 | int.long(XS))
+    self.a_push_arm(XS)
+    self.a_b(l)
+}
+
+fn Asm.a_call_r(mut self, int r) {
+    x := ar(r)
+    if r == 4 {
+        self.a_bad("call rsp")
+    }
+    self.a_w(0x10000060 | int.long(XS))
+    self.a_push_arm(XS)
+    self.a_w(0xD61F0000 | (x << 5))
+}
+
+fn Asm.a_jmp_r(mut self, int r) {
+    self.a_w(0xD61F0000 | (ar(r) << 5))
+}
+
+fn Asm.a_ret(mut self) {
+    self.a_pop_arm(XS)
+    self.a_w(0xD61F0000 | (int.long(XS) << 5))
+}
+
+fn Asm.a_push(mut self, int r) {
+    if r == 4 {
+        self.a_w(0xAA0003E0 | (int.long(28) << 16) | int.long(XS))
+        self.a_push_arm(XS)
+        return
+    }
+    self.a_push_arm(int(ar(r)))
+}
+
+fn Asm.a_pop(mut self, int r) {
+    self.a_pop_arm(int(ar(r)))
+}
+
+fn Asm.a_push_i(mut self, int imm) {
+    self.a_movi(XS, int.long(imm))
+    self.a_push_arm(XS)
+}
+
+fn Asm.a_sub_rsp_patchable(mut self) -> int {
+    at := self.pos()
+    self.a_w(0xD2800000 | int.long(XS))
+    self.a_w(0xF2A00000 | int.long(XS))
+    self.a_w(0xCB000000 | (int.long(XS) << 16) | (int.long(28) << 5) | 28)
+    return at
+}
+
+fn Asm.a_patch_movzk(mut self, int at, int.long v) {
+    w0 := self.a_getw(at) & ~(int.long(0xFFFF) << 5)
+    w1 := self.a_getw(at + 4) & ~(int.long(0xFFFF) << 5)
+    self.a_patchw(at, w0 | ((v & 0xFFFF) << 5))
+    self.a_patchw(at + 4, w1 | (((v >> 16) & 0xFFFF) << 5))
+}
+
+fn Asm.a_nops(mut self, int count) {
+    if count % 4 != 0 {
+        self.a_bad("nops not a multiple of 4: {count}")
+    }
+    for k in 0..count / 4 {
+        self.a_w(0xD503201F)
+    }
+}
+
+// patches an ARM fixup (from finish)
+fn Asm.a_fix(mut self, int kind, int at, int.long target) {
+    delta := wrap_sub(target, int.long(at))
+    if kind == FX_B26 {
+        if delta < -134217728 or delta >= 134217728 {
+            self.a_bad("branch out of range")
+        }
+        self.a_patchw(at, self.a_getw(at) | ((delta >> 2) & 0x3FFFFFF))
+    } else if kind == FX_B19 {
+        if delta < -1048576 or delta >= 1048576 {
+            self.a_bad("conditional branch out of range")
+        }
+        self.a_patchw(at, self.a_getw(at) | (((delta >> 2) & 0x7FFFF) << 5))
+    } else {
+        if delta < -2147483648 or delta > 2147483647 {
+            self.a_bad("address out of range")
+        }
+        self.a_patch_movzk(at + 4, delta)
+    }
+}
+
+// ---------- doubles and vectors ----------
+
+fn Asm.a_movq_xr(mut self, int x, int r) {
+    self.a_w(0x9E670000 | (ar(r) << 5) | int.long(x))
+}
+
+fn Asm.a_movq_rx(mut self, int r, int x) {
+    self.a_w(0x9E660000 | (int.long(x) << 5) | ar(r))
+}
+
+// scalar double op: op = x86 opcode byte (0x58 add, 0x59 mul, 0x5C sub, 0x5E div)
+fn Asm.a_fop(mut self, int op, int d, int s) {
+    int.long o := 0
+    if op == 0x58 {
+        o = 0x1E602800
+    } else if op == 0x59 {
+        o = 0x1E600800
+    } else if op == 0x5C {
+        o = 0x1E603800
+    } else if op == 0x5E {
+        o = 0x1E601800
+    } else {
+        self.a_bad("double op {op}")
+    }
+    // d17 = d (for the NaN check), then d = d op s
+    self.a_nan_pre(d)
+    self.a_w(o | (int.long(s) << 16) | (int.long(d) << 5) | int.long(d))
+    self.a_nan_post(d, s, true)
+}
+
+// x86 makes a new NaN (0 / 0, inf - inf, sqrt(-1)...) negative, ARM
+// positive: a NaN result from no NaN gets the sign. The flags are kept
+// when a condition is still to be read.
+fn Asm.a_nan_pre(mut self, int d) {
+    if self.fk != AK_NONE {
+        self.a_w(0xD53B4211)
+    }
+    self.a_w(0x1E604000 | (int.long(d) << 5) | 17)
+}
+
+// (d17 = the first operand when `two`; s the other)
+fn Asm.a_nan_post(mut self, int d, int s, bool two) {
+    dd := int.long(d)
+    self.a_w(0x1E602000 | (dd << 16) | (dd << 5))
+    n := 4
+    if two {
+        n = 6
+    }
+    self.a_w(0x54000000 | (int.long(n) << 5) | 7)
+    self.a_w(0x1E602000 | (17 << 16) | (17 << 5))
+    self.a_w(0x54000000 | (int.long(n - 2) << 5) | 6)
+    if two {
+        ss := int.long(s)
+        self.a_w(0x1E602000 | (ss << 16) | (ss << 5))
+        self.a_w(0x54000000 | (2 << 5) | 6)
+    }
+    self.a_w(0x1E614000 | (dd << 5) | dd)
+    if self.fk != AK_NONE {
+        self.a_w(0xD51B4211)
+    }
+}
+
+fn Asm.a_fop_m(mut self, int op, int d, Mem m) {
+    self.a_ld(0xFD400000, 8, 16, m)
+    self.a_fop(op, d, 16)
+}
+
+fn Asm.a_sqrtsd(mut self, int d, int s) {
+    self.a_nan_pre(s)
+    self.a_w(0x1E61C000 | (int.long(s) << 5) | int.long(d))
+    self.a_nan_post(d, s, false)
+}
+
+fn Asm.a_ucomisd(mut self, int a, int b) {
+    self.a_w(0x1E602000 | (int.long(b) << 16) | (int.long(a) << 5))
+    self.fk = AK_FP
+}
+
+fn Asm.a_ucomisd_m(mut self, int a, Mem m) {
+    self.a_ld(0xFD400000, 8, 16, m)
+    self.a_ucomisd(a, 16)
+}
+
+fn Asm.a_movupd_load(mut self, int x, Mem m) {
+    self.a_ld(0x3DC00000, 16, x, m)
+}
+
+fn Asm.a_movupd_store(mut self, Mem m, int x) {
+    self.a_ld(0x3D800000, 16, x, m)
+}
+
+fn Asm.a_movsd_load(mut self, int x, Mem m) {
+    self.a_ld(0xFD400000, 8, x, m)
+}
+
+fn Asm.a_movsd_store(mut self, Mem m, int x) {
+    self.a_ld(0xFD000000, 8, x, m)
+}
+
+// a 3-register vector op d = d op s
+fn Asm.a_vop(mut self, int.long o, int d, int s) {
+    self.a_w(o | (int.long(s) << 16) | (int.long(d) << 5) | int.long(d))
+}
+
+fn Asm.a_pd(mut self, int op, int d, int s) {
+    if op == 0x58 {
+        self.a_vop(0x4E60D400, d, s)
+    } else if op == 0x59 {
+        self.a_vop(0x6E60DC00, d, s)
+    } else if op == 0x5C {
+        self.a_vop(0x4EE0D400, d, s)
+    } else if op == 0x5E {
+        self.a_vop(0x6E60FC00, d, s)
+    } else if op == 0x14 {
+        self.a_vop(0x4EC03800, d, s)
+    } else if op == 0x15 {
+        self.a_vop(0x4EC07800, d, s)
+    } else if op == 0x54 {
+        self.a_vop(0x4E201C00, d, s)
+    } else if op == 0x56 {
+        self.a_vop(0x4EA01C00, d, s)
+    } else if op == 0x57 {
+        self.a_vop(0x6E201C00, d, s)
+    } else {
+        self.a_bad("packed double op {op}")
+    }
+}
+
+fn Asm.a_movddup(mut self, int d, int s) {
+    self.a_w(0x4E080400 | (int.long(s) << 5) | int.long(d))
+}
+
+fn Asm.a_movddup_m(mut self, int d, Mem m) {
+    self.a_ld(0xFD400000, 8, 16, m)
+    self.a_movddup(d, 16)
+}
+
+fn Asm.a_cvtsi2sd(mut self, int x, int r) {
+    self.a_w(0x9E620000 | (ar(r) << 5) | int.long(x))
+}
+
+fn Asm.a_cvtsd2si(mut self, int r, int x, bool trunc) {
+    if trunc {
+        self.a_w(0x9E780000 | (int.long(x) << 5) | ar(r))
+    } else {
+        self.a_w(0x9E600000 | (int.long(x) << 5) | ar(r))
+    }
+    // x86 gives 0x8000000000000000 for NaN and anything out of range; ARM
+    // gives 0 for NaN and saturates (INT64_MAX can't come from a double)
+    rr := ar(r)
+    xx := int.long(x)
+    keep := self.fk != AK_NONE
+    if keep {
+        self.a_w(0xD53B4200 | 19)
+    }
+    self.a_w(0x1E602000 | (xx << 16) | (xx << 5))
+    self.a_w(0xD2F00000 | (0x8000 << 5) | 16)
+    self.a_w(0x9A800000 | (rr << 16) | (int.long(AC_VS) << 12) | (16 << 5) | rr)
+    self.a_w(0xD1000400 | (16 << 5) | 4)
+    self.a_w(0xEB00001F | (4 << 16) | (rr << 5))
+    self.a_w(0x9A800000 | (rr << 16) | (int.long(AC_EQ) << 12) | (16 << 5) | rr)
+    if keep {
+        self.a_w(0xD51B4200 | 19)
+    }
+}
+
+fn Asm.a_xorps(mut self, int d, int s) {
+    self.a_vop(0x6E201C00, d, s)
+}
+
+fn Asm.a_movaps(mut self, int d, int s) {
+    if d != s {
+        self.a_w(0x4EA01C00 | (int.long(s) << 16) | (int.long(s) << 5) | int.long(d))
+    }
+}
+
+fn Asm.a_pshufd(mut self, int d, int s, int imm) {
+    if imm == 0x44 {
+        // the low quadword twice
+        self.a_movddup(d, s)
+        return
+    }
+    if imm == 0x4E {
+        // swap the halves: ext v.16b, s, s, #8
+        self.a_w(0x6E000000 | (int.long(s) << 16) | (int.long(8) << 11) | (int.long(s) << 5) | int.long(d))
+        return
+    }
+    if imm == 0xEE {
+        self.a_w(0x4E180400 | (int.long(s) << 5) | int.long(d))
+        return
+    }
+    if imm == 0 {
+        // dup v.4s, s.s[0]
+        self.a_w(0x4E040400 | (int.long(s) << 5) | int.long(d))
+        return
+    }
+    self.a_bad("pshufd {imm}")
+}
+
+fn Asm.a_splat_byte(mut self, int x) {
+    // dup v.16b, v.b[0]
+    self.a_w(0x4E010400 | (int.long(x) << 5) | int.long(x))
+}
+
+// bsf / bsr; ZF = src == 0
+fn Asm.a_bsf(mut self, int dst, int src, bool rev) {
+    s := ar(src)
+    d := ar(dst)
+    self.a_w(0xEA00001F | (s << 16) | (s << 5))
+    if rev {
+        self.a_w(0xDAC01000 | (s << 5) | int.long(XS))
+        self.a_movi(XO, 63)
+        self.a_w(0xCB000000 | (int.long(XS) << 16) | (int.long(XO) << 5) | d)
+    } else {
+        self.a_w(0xDAC00000 | (s << 5) | int.long(XS))
+        self.a_w(0xDAC01000 | (int.long(XS) << 5) | d)
+    }
+    self.fk = AK_LOGIC
+}
+
+fn Asm.a_xchg_m(mut self, int r, Mem m) {
+    self.a_lea(XA, m)
+    self.a_w(0xAA0003E0 | (ar(r) << 16) | int.long(XV))
+    // swpal x4, r, [x19]
+    self.a_w(0xF8E08000 | (int.long(XV) << 16) | (int.long(XA) << 5) | ar(r))
+}
+
+fn Asm.a_load_fs0(mut self, int r) {
+    self.a_w(0xD53BD040 | ar(r))
+}
+
+fn Asm.a_cpuid(mut self) {
+    self.a_movi(0, 0)
+    self.a_movi(1, 0)
+    self.a_movi(2, 0)
+    self.a_movi(3, 0)
+}
+
+// rep movsb / rep stosb
+fn Asm.a_rep(mut self, bool sto) {
+    self.a_w(0xB4000000 | (int.long(5) << 5) | 1)
+    if sto {
+        self.a_w(0xD503201F)
+        self.a_w(0x38000400 | (int.long(1) << 12) | (int.long(7) << 5) | 0)
+    } else {
+        self.a_w(0x38400400 | (int.long(1) << 12) | (int.long(6) << 5) | int.long(XS))
+        self.a_w(0x38000400 | (int.long(1) << 12) | (int.long(7) << 5) | int.long(XS))
+    }
+    self.a_w(0xD1000421)
+    self.a_w(0xB5000000 | ((int.long(-3) & 0x7FFFF) << 5) | 1)
+}
+
+// pmovzx/pmovsx into two quadwords: 2 elements of w bytes from m
+fn Asm.a_pmov_x(mut self, int x, Mem m, int w, bool signed) {
+    if w == 1 {
+        self.a_ld(0x7D400000, 2, x, m)
+    } else if w == 2 {
+        self.a_ld(0xBD400000, 4, x, m)
+    } else {
+        self.a_ld(0xFD400000, 8, x, m)
+    }
+    int.long o := 0x2F00A400
+    if signed {
+        o = 0x0F00A400
+    }
+    v := int.long(x) | (int.long(x) << 5)
+    if w == 1 {
+        self.a_w(o | (int.long(8) << 16) | v)
+    }
+    if w <= 2 {
+        self.a_w(o | (int.long(16) << 16) | v)
+    }
+    self.a_w(o | (int.long(32) << 16) | v)
+}
+
+// rax-style mask of the top bits of the 16 bytes of x
+fn Asm.a_pmovmskb(mut self, int r, int x) {
+    self.a_w(0x6F090400 | (int.long(x) << 5) | 16)
+    self.a_movi(XO, 0x0706050403020100)
+    self.a_w(0x9E670000 | (int.long(XO) << 5) | 17)
+    self.a_movddup(17, 17)
+    self.a_w(0x6E204400 | (int.long(17) << 16) | (int.long(16) << 5) | 16)
+    self.a_w(0x6E000000 | (int.long(16) << 16) | (int.long(8) << 11) | (int.long(16) << 5) | 17)
+    self.a_w(0x0E31B800 | (int.long(16) << 5) | 16)
+    self.a_w(0x0E31B800 | (int.long(17) << 5) | 17)
+    self.a_w(0x0E013C00 | (int.long(16) << 5) | int.long(XS))
+    self.a_w(0x0E013C00 | (int.long(17) << 5) | int.long(XO))
+    self.a_w(0xAA000000 | (int.long(XO) << 16) | (int.long(8) << 10) | (int.long(XS) << 5) | ar(r))
+}
+
+// psadbw: per 8-byte half, the sum of |d - s| bytes
+fn Asm.a_psadbw(mut self, int d, int s) {
+    self.a_w(0x6E207400 | (int.long(s) << 16) | (int.long(d) << 5) | 16)
+    self.a_w(0x6E202800 | (int.long(16) << 5) | 16)
+    self.a_w(0x6E602800 | (int.long(16) << 5) | 16)
+    self.a_w(0x6EA02800 | (int.long(16) << 5) | int.long(d))
+}
+
+fn Asm.a_repne_scasb(mut self) {
+    self.a_w(0x12001C00 | (int.long(0) << 5) | int.long(XO))
+    self.a_w(0xB4000000 | (int.long(6) << 5) | 1)
+    self.a_w(0x38400400 | (int.long(1) << 12) | (int.long(7) << 5) | int.long(XS))
+    self.a_w(0xD1000421)
+    self.a_w(0x6B00001F | (int.long(XO) << 16) | (int.long(XS) << 5))
+    self.a_w(0x54000040)
+    self.a_w(0xB5000000 | ((int.long(-4) & 0x7FFFF) << 5) | 1)
+    self.fk = AK_SUB
+}
+
+fn Asm.a_repe_cmpsb(mut self) {
+    self.a_w(0xB4000000 | (int.long(7) << 5) | 1)
+    self.a_w(0x38400400 | (int.long(1) << 12) | (int.long(6) << 5) | int.long(XS))
+    self.a_w(0x38400400 | (int.long(1) << 12) | (int.long(7) << 5) | int.long(XO))
+    self.a_w(0xD1000421)
+    self.a_w(0x6B00001F | (int.long(XO) << 16) | (int.long(XS) << 5))
+    self.a_w(0x54000041)
+    self.a_w(0xB5000000 | ((int.long(-5) & 0x7FFFF) << 5) | 1)
+    self.fk = AK_SUB
+}
+
+// ---------- x87, emulated in doubles ----------
+// st(i) is always d(24 + i): a push moves d24..d30 up one, a pop down one.
+// The precision is a double's (53 bits), not the x87's 64.
+
+fn Asm.a_fmov(mut self, int d, int s) {
+    self.a_w(0x1E604000 | (int.long(s) << 5) | int.long(d))
+}
+
+fn Asm.a_xpush(mut self) {
+    k := 30
+    while k >= 24 {
+        self.a_fmov(k + 1, k)
+        k -= 1
+    }
+}
+
+fn Asm.a_xpop(mut self) {
+    for k in 24..31 {
+        self.a_fmov(k, k + 1)
+    }
+}
+
+fn Asm.a_fld_m64(mut self, Mem m) {
+    self.a_xpush()
+    self.a_ld(0xFD400000, 8, 24, m)
+}
+
+fn Asm.a_fild_m64(mut self, Mem m) {
+    self.a_ld(0xF9400000, 8, XV, m)
+    self.a_xpush()
+    self.a_w(0x9E620000 | (int.long(XV) << 5) | 24)
+}
+
+fn Asm.a_fstp_m64(mut self, Mem m) {
+    self.a_ld(0xFD000000, 8, 24, m)
+    self.a_xpop()
+}
+
+fn Asm.a_fistp_m64(mut self, Mem m) {
+    self.a_w(0x9E600000 | (int.long(24) << 5) | int.long(XV))
+    self.a_ld(0xF9000000, 8, XV, m)
+    self.a_xpop()
+}
+
+fn Asm.a_fmul_m64(mut self, Mem m) {
+    self.a_ld(0xFD400000, 8, 16, m)
+    self.a_w(0x1E600800 | (int.long(16) << 16) | (int.long(24) << 5) | 24)
+}
+
+fn Asm.a_fnstcw(mut self, Mem m) {
+    self.a_movi(XV, 0x37F)
+    self.a_ld(0x79000000, 2, XV, m)
+}
+
+// ax = the status word: 0 (fprem below is done in one step)
+fn Asm.a_fnstsw_ax(mut self) {
+    self.a_w(0xB3403FE0)
+}
+
+// st0 = st0 - trunc(st0 / st1) * st1 (not exact for huge quotients)
+fn Asm.a_fprem(mut self) {
+    self.a_w(0x1E601800 | (int.long(25) << 16) | (int.long(24) << 5) | 16)
+    self.a_w(0x1E65C000 | (int.long(16) << 5) | 16)
+    // fmsub d24, d16, d25, d24
+    self.a_w(0x1F408000 | (int.long(25) << 16) | (int.long(24) << 10) | (int.long(16) << 5) | 24)
+}
+
+fn Asm.a_fstp_st1(mut self) {
+    self.a_fmov(25, 24)
+    self.a_xpop()
+}
+
+fn Asm.a_fconst(mut self, int.long bits) {
+    self.a_xpush()
+    self.a_movi(XO, bits)
+    self.a_w(0x9E670000 | (int.long(XO) << 5) | 24)
+}
+
+// d = a op b (doubles): 0 add, 1 mul, 4 sub, 6 div
+fn Asm.a_x87op(mut self, int op, int d, int a, int b) {
+    int.long o := 0x1E602800
+    if op == 1 {
+        o = 0x1E600800
+    } else if op == 4 {
+        o = 0x1E603800
+    } else if op == 6 {
+        o = 0x1E601800
+    }
+    self.a_w(o | (int.long(b) << 16) | (int.long(a) << 5) | int.long(d))
+}
+
+fn Asm.a_x87(mut self, int a, int b) {
+    i := b & 7
+    s := 24 + i
+    if a == 0xD9 and b >= 0xC0 and b < 0xC8 {
+        self.a_fmov(16, s)
+        self.a_xpush()
+        self.a_fmov(24, 16)
+    } else if a == 0xD9 and b >= 0xC8 and b < 0xD0 {
+        self.a_fmov(16, s)
+        self.a_fmov(s, 24)
+        self.a_fmov(24, 16)
+    } else if a == 0xD9 and b == 0xE8 {
+        self.a_fconst(0x3FF0000000000000)
+    } else if a == 0xD9 and b == 0xEE {
+        self.a_fconst(0)
+    } else if a == 0xD9 and b == 0xEB {
+        self.a_fconst(0x400921FB54442D18)
+    } else if a == 0xD9 and b == 0xEA {
+        self.a_fconst(0x3FF71547652B82FE)
+    } else if a == 0xD9 and b == 0xE9 {
+        self.a_fconst(0x400A934F0979A371)
+    } else if a == 0xD9 and b == 0xEC {
+        self.a_fconst(0x3FD34413509F79FF)
+    } else if a == 0xD9 and b == 0xED {
+        self.a_fconst(0x3FE62E42FEFA39EF)
+    } else if a == 0xD9 and b == 0xE0 {
+        self.a_w(0x1E614000 | (int.long(24) << 5) | 24)
+    } else if a == 0xD9 and b == 0xE1 {
+        self.a_w(0x1E60C000 | (int.long(24) << 5) | 24)
+    } else if a == 0xD9 and b == 0xFA {
+        self.a_w(0x1E61C000 | (int.long(24) << 5) | 24)
+    } else if a == 0xD9 and b == 0xFC {
+        self.a_w(0x1E644000 | (int.long(24) << 5) | 24)
+    } else if a == 0xD9 and (b == 0xF8 or b == 0xF5) {
+        self.a_fprem()
+    } else if a == 0xD8 and b >= 0xC0 {
+        // st0 = st0 op st(i)
+        k := (b >> 3) & 7
+        if k == 0 or k == 1 or k == 4 or k == 6 {
+            self.a_x87op(k, 24, 24, s)
+        } else if k == 5 or k == 7 {
+            self.a_x87op(k - 1, 24, s, 24)
+        } else {
+            self.a_bad("x87 D8 {b}")
+        }
+    } else if (a == 0xDC or a == 0xDE) and b >= 0xC0 {
+        // st(i) = st(i) op st0 (DC E0 is fsubr, DC E8 fsub; F0 fdivr, F8 fdiv)
+        k := (b >> 3) & 7
+        if k == 0 or k == 1 {
+            self.a_x87op(k, s, s, 24)
+        } else if k == 5 or k == 7 {
+            self.a_x87op(k - 1, s, s, 24)
+        } else if k == 4 or k == 6 {
+            self.a_x87op(k, s, 24, s)
+        } else {
+            self.a_bad("x87 DC {b}")
+        }
+        if a == 0xDE {
+            self.a_xpop()
+        }
+    } else if a == 0xDD and b >= 0xD8 and b < 0xE0 {
+        self.a_fmov(s, 24)
+        self.a_xpop()
+    } else if a == 0xDD and b >= 0xD0 and b < 0xD8 {
+        self.a_fmov(s, 24)
+    } else {
+        self.a_bad("x87 {a} {b} (math functions)")
+    }
+}

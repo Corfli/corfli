@@ -1,0 +1,58 @@
+// Errors as the user sees them (diag.rs render): the message, the place,
+// the line with a ^ under the place, and the notes.
+include diag.cfl
+include files.cfl
+
+struct Style {
+    bool color
+}
+
+fn Style.paint(self, string code, string s) -> string {
+    if self.color {
+        return "\x1b[{code}m{s}\x1b[0m"
+    }
+    return s
+}
+
+// How wide text shows (a tab as 4).
+priv fn text_width(byte[] b, int lo, int hi) -> int {
+    n := 0
+    for k in lo..hi {
+        c := int(b[k])
+        if c == 9 {
+            n += 4
+        } else if c < 0x80 or c >= 0xC0 {
+            n += 1
+        }
+    }
+    return n
+}
+
+// An error as the user sees it, with the line and a ^ under the place.
+fn render_diag(Diag d, SourceFile[] files, Style st) -> string {
+    out := st.paint("1;31", "error") + st.paint("1", ": " + d.msg) + "\n"
+    if d.has_span and span_file(d.span) < files.len {
+        f := files[span_file(d.span)]
+        lo := span_lo(d.span)
+        line, col := f.line_col(lo)
+        num := "{line}"
+        pad := " ".repeat(num.len)
+        out += pad + st.paint("1;34", "-->") + " {f.display}:{line}:{col}\n"
+        out += pad + " " + st.paint("1;34", "|") + "\n"
+        raw := f.line_text(line)
+        out += st.paint("1;34", num) + " " + st.paint("1;34", "|") + " " + raw.replace("\t", "    ") + "\n"
+        ls := f.line_start(line)
+        hi := max(min(span_hi(d.span), ls + to_bytes(raw).len), lo)
+        caret := text_width(f.text, ls, lo)
+        w := max(text_width(f.text, lo, hi), 1)
+        l := pad + " " + st.paint("1;34", "|") + " " + " ".repeat(caret) + st.paint("1;31", "^".repeat(w))
+        if d.label != "" {
+            l += " " + st.paint("1;31", d.label)
+        }
+        out += l + "\n"
+    }
+    for n in d.notes {
+        out += "   " + st.paint("1;34", "=") + " " + n + "\n"
+    }
+    return out
+}

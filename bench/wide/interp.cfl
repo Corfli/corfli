@@ -1,0 +1,7 @@
+total := 0
+name := "player"
+for i in 0..1000000 {
+    s := "{name} #{i} has {i * 3} points ({i % 7} wins)"
+    total += s.len
+}
+print(total)

@@ -1,0 +1,30 @@
+fn half(int n) -> int {
+    return 100 / n
+}
+fn deep(int n) -> string {
+    if n == 0 {
+        return read_file("/no/such/file")
+    }
+    return deep(n - 1) + "!"
+}
+fn work(int[] xs, int i) {
+    a := try xs[i]
+    print(a, a.or(-1), a == none)
+    n := try int("12x")
+    print(n)
+    d := try deep(5)
+    print(d)
+    for k in 0..3 {
+        r := try half(k)
+        print(k, r)
+    }
+}
+work([5, 6, 7], 9)
+x := try half(0)
+print(x, try half(5))
+total := 0
+for i in 0..200000 {
+    v := try half(i % 3)
+    total += v.or(1)
+}
+print(total)

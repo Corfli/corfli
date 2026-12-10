@@ -1,0 +1,11 @@
+int[unsigned int.long] m := {}
+unsigned int.long b := 18446744073709551000
+unsigned int.long one := 1
+k := b
+for i in 0..40 { m[k] = i; k += one }
+k = b
+for i in 0..40 { if i % 3 == 0 { m.remove(k) }; k += one }
+n := 0
+k = b
+for i in 0..40 { if m.has(k) { n += m[k] }; k += one }
+print(m.len, n)

@@ -1,0 +1,29 @@
+// p.method() with mut self, p a mut parameter that is a global: when the
+// method replaces that global as a whole, the struct it works on must
+// not be freed under it (here a new struct got its block, and the
+// method's changes went into that one)
+struct Player {
+    int hp
+    string name
+    int[] log
+}
+
+player := Player(hp = 2, name = "p", log = [1])
+
+fn reset() {
+    player = Player(hp = 10, name = "new", log = [0])
+}
+
+fn Player.hit(mut self) {
+    reset()
+    junk := Player(hp = 77, name = "junk" + "{self.hp}", log = [5, 5])
+    self.hp -= 1
+    self.log.add(9)
+    print(junk.hp, junk.name, junk.log)
+}
+
+fn via(mut Player p) {
+    p.hit()
+}
+
+via(player)

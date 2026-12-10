@@ -1,0 +1,32 @@
+// wrap_add, wrap_sub and wrap_mul wrap around at 64 bits in every build
+// (a debug build stops on other overflows); FNV-1a and splitmix64 with them
+int.long top := 9223372036854775807
+print(wrap_add(top, 1), wrap_sub(-top - 1, 1), wrap_mul(top, 3))
+unsigned int.long u := 18446744073709551615
+print(wrap_add(u, 2), wrap_mul(u, u), wrap_sub(unsigned int.long(0), 1))
+fn fnv1a(string s) -> unsigned int.long {
+    unsigned int.long h := 14695981039346656037
+    for b in to_bytes(s) {
+        h = wrap_mul(h ^ b, 1099511628211)
+    }
+    return h
+}
+print(fnv1a(""), fnv1a("a"), fnv1a("hello world"))
+fn splitmix(mut unsigned int.long s) -> unsigned int.long {
+    s = wrap_add(s, 11400714819323198485)
+    z := s
+    z = wrap_mul(z ^ (z >> 30), 13787848793156543929)
+    z = wrap_mul(z ^ (z >> 27), 10723151780598845931)
+    return z ^ (z >> 31)
+}
+unsigned int.long st := 42
+print(splitmix(st), splitmix(st), splitmix(st))
+small := 7
+print(wrap_add(small, 5), wrap_mul(small, small))
+// at the operands' own size: 32-bit sums for 32-bit hashes
+unsigned int x := 4294967295
+print(wrap_add(x, 2), wrap_mul(x, x), wrap_sub(unsigned int(0), 1))
+int i := 2147483647
+print(wrap_add(i, 1), wrap_mul(i, 2))
+byte bb := 250
+print(wrap_add(bb, byte(10)))

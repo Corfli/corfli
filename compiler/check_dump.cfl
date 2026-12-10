@@ -1,0 +1,376 @@
+// What the checker knows, as text, to compare with the Rust compiler's
+// (`corfli __decls`, `corfli __ir`).
+include check_code.cfl
+include dump.cfl
+
+fn cval_text(Checker c, CVal v) -> string {
+    switch v {
+        case IntVal(n, t):
+            if t >= 0 {
+                return "int:{n.text()}:{hex(c.types.name(t))}"
+            }
+            return "int:{n.text()}:-"
+        case BoolVal(b): return "bool:{b}"
+        case CharVal(ch): return "char:{ch}"
+        case StrVal(s): return "str:{hex(s)}"
+        case FloatVal(f): return "float:{float_bits(f)}"
+    }
+}
+
+fn ty_text(Checker c, int t) -> string {
+    if t < 0 {
+        return "-"
+    }
+    return hex(c.types.name(t))
+}
+
+// The program's declarations: types, functions with what they take and
+// give back, constants and their values.
+fn dump_decls(string entry, bool windows, bool web) {
+    l := load(entry, path_parent(entry))
+    found := l.diags
+    prepare(l)
+    c := Checker(src = l, target_windows = windows, target_web = web)
+    if found.len == 0 {
+        c.collect()
+        for i in 0..c.consts.len {
+            c.const_value(i)
+        }
+    } else {
+        c.diags = found
+    }
+    for id, d in c.types.enums {
+        print("enum {id} {d.name} {d.members.join(" ")}")
+    }
+    for id, d in c.types.structs {
+        fields := [("{hex(f.name)}:{ty_text(c, f.ty)}@{f.off}") for f in d.fields].join(" ")
+        variants := [("{v.name}({[("{i}") for i in v.fields].join(",")})") for v in d.variants].join(" ")
+        print("struct {id} {hex(d.name)} size={d.size} made={d.made} | {fields} | {variants}")
+    }
+    for sid, defaults in c.struct_defaults {
+        for i, d in defaults {
+            switch d {
+                case NoDefault:
+                case Nothing: print("default {sid}.{i} nothing")
+                case ConstDefault(v): print("default {sid}.{i} {cval_text(c, v)}")
+                case Built(file, e): print("default {sid}.{i} built {file} {sp(e.span)}")
+            }
+        }
+    }
+    for id, f in c.fns {
+        params := ""
+        for p in f.params {
+            params += " {hex(p.name)}:{ty_text(c, p.ty)}:{p.is_mut}"
+            if p.dflt != none {
+                params += "={cval_text(c, p.dflt.value)}"
+            }
+        }
+        print("fn {id} {hex(f.name)} self_mut={f.self_mut} file={f.file} async={f.is_async} ret={ty_text(c, f.ret_decl)}{params}")
+    }
+    for id, k in c.consts {
+        if k.val != none {
+            print("const {id} file={k.file} {cval_text(c, k.val.value)}")
+        } else {
+            print("const {id} file={k.file} -")
+        }
+    }
+    for e in c.diags {
+        print("error {span_file(e.span)}:{sp(e.span)} {e.msg}")
+        if e.label != "" {
+            print("| label {e.label}")
+        }
+        for n in e.notes {
+            print("| note {n}")
+        }
+    }
+}
+
+fn hex64(unsigned int.long v) -> string {
+    digits := "0123456789abcdef"
+    out := ""
+    shift := 60
+    while shift >= 0 {
+        out += "{digits[int((v >> shift) & 15)]}"
+        shift -= 4
+    }
+    return out
+}
+
+fn hex64i(int.long v) -> string {
+    digits := "0123456789abcdef"
+    out := ""
+    shift := 60
+    while shift >= 0 {
+        out += "{digits[int((v >> shift) & 15)]}"
+        shift -= 4
+    }
+    return out
+}
+
+fn ir_int(int.long hi, unsigned int.long lo) -> string {
+    return hex64i(hi) + hex64(lo)
+}
+
+fn ir_key(int k) -> string {
+    if key_is_global(k) {
+        return "g{key_index(k)}"
+    }
+    return "l{k}"
+}
+
+fn ir_vref(int.long r) -> string {
+    return "{ir_key(ref_key(r))}.{ref_ver(r)}"
+}
+
+fn ir_place(int.long p) -> string {
+    if place_is_deref(p) {
+        return "*{ir_vref(place_var(p))}"
+    }
+    return ir_vref(p)
+}
+
+struct IrDump {
+    Types types
+    string[] ty_names
+}
+
+fn IrDump.ty(self, int t) -> string {
+    return hex(self.types.name(t))
+}
+
+fn IrDump.pieces(self, Piece[] ps) -> string {
+    out := ""
+    for p in ps {
+        switch p {
+            case Words(t): out += " t:{hex(t)}"
+            case Value(e): out += " {self.expr(e)}"
+        }
+    }
+    return out
+}
+
+fn IrDump.args(self, TArg[] xs) -> string {
+    out := ""
+    for a in xs {
+        switch a {
+            case Val(e): out += " {self.expr(e)}"
+            case Ref(p, s): out += " (ref {ir_place(p)} {span_file(s)}:{sp(s)})"
+        }
+    }
+    return out
+}
+
+fn IrDump.exprs(self, TExpr[] xs) -> string {
+    out := ""
+    for e in xs {
+        out += " {self.expr(e)}"
+    }
+    return out
+}
+
+fn IrDump.slot(self, Slot s) -> string {
+    out := "(slot {ir_place(s.root)} {span_file(s.span)}:{sp(s.span)}"
+    for st in s.path {
+        switch st {
+            case FieldStep(i): out += " .{i}"
+            case ItemStep(e): out += " [{self.expr(e)}]"
+        }
+    }
+    return out + ")"
+}
+
+fn IrDump.expr(self, TExpr e) -> string {
+    h := ":{self.ty(e.ty)} {span_file(e.span)}:{sp(e.span)}"
+    switch e.kind {
+        case Int(hi, lo): return "(int{h} {ir_int(hi, lo)})"
+        case Float(b): return "(float{h} {hex64(b)})"
+        case Bool(b): return "(bool{h} {b})"
+        case Str(s): return "(str{h} {hex(s)})"
+        case Load(p): return "(load{h} {ir_place(p)})"
+        case Take(p): return "(take{h} {ir_place(p)})"
+        case TakeField(p, sid, i): return "(takefield{h} {ir_place(p)} {sid} {i})"
+        case Unary(op, a): return "(un{h} {op} {self.expr(a)})"
+        case Binary(op, a, b): return "(bin{h} {op} {self.expr(a)} {self.expr(b)})"
+        case Cast(a): return "(cast{h} {self.expr(a)})"
+        case Call(f, xs): return "(call{h} {f}{self.args(xs)})"
+        case StrLen(a): return "(strlen{h} {self.expr(a)})"
+        case StrEq(a, b): return "(streq{h} {self.expr(a)} {self.expr(b)})"
+        case StrAt(a, b): return "(strat{h} {self.expr(a)} {self.expr(b)})"
+        case OptValue(a): return "(optvalue{h} {self.expr(a)})"
+        case OptOr(a, b): return "(optor{h} {self.expr(a)} {self.expr(b)})"
+        case StrDecode(a, b): return "(strdecode{h} {self.expr(a)} {self.expr(b)})"
+        case StrNext(a, b): return "(strnext{h} {self.expr(a)} {self.expr(b)})"
+        case RandRange(a, b): return "(randrange{h} {self.expr(a)} {self.expr(b)})"
+        case Method(m, xs): return "(method{h} {m.which}/{m.a}/{m.b}{self.exprs(xs)})"
+        case Concat(ps): return "(concat{h}{self.pieces(ps)})"
+        case Address(p): return "(address{h} {ir_place(p)})"
+        case Input(prompt, has_place, place, secret):
+            where := "-"
+            if has_place {
+                where = ir_place(place)
+            }
+            return "(input{h}{self.pieces(prompt)} {where} {secret})"
+        case Exit(a): return "(exit{h} {self.expr(a)})"
+        case File(op, xs): return "(file{h} {op}{self.exprs(xs)})"
+        case Key(a): return "(key{h} {self.expr(a)})"
+        case Spawn(f, xs): return "(spawn{h} {f}{self.args(xs)})"
+        case Thread(f, xs): return "(thread{h} {f}{self.args(xs)})"
+        case Await(p): return "(await{h} {ir_place(p)})"
+        case AwaitAll(p): return "(awaitall{h} {ir_place(p)})"
+        case TaskDone(p): return "(taskdone{h} {ir_place(p)})"
+        case Wait(a, w): return "(wait{h} {self.expr(a)} {w})"
+        case Clock: return "(clock{h})"
+        case ListLit(xs): return "(listlit{h}{self.exprs(xs)})"
+        case Index(a, b): return "(index{h} {self.expr(a)} {self.expr(b)})"
+        case ListLen(a): return "(listlen{h} {self.expr(a)})"
+        case StructNew(id, xs): return "(structnew{h} {id}{self.exprs(xs)})"
+        case Field(a, i): return "(field{h} {self.expr(a)} {i})"
+        case ListPop(s): return "(listpop{h} {self.slot(s)})"
+        case Args: return "(args{h})"
+        case ListRemove(s, i): return "(listremove{h} {self.slot(s)} {self.expr(i)})"
+        case Parse(a): return "(parse{h} {self.expr(a)})"
+    }
+}
+
+fn IrDump.block(self, TStmt[] ss) -> string {
+    out := "\{"
+    for s in ss {
+        out += " {self.stmt(s)}"
+    }
+    return out + "\}"
+}
+
+fn IrDump.stmt(self, TStmt s) -> string {
+    switch s {
+        case Decl(r, e): return "(decl {ir_vref(r)} {self.expr(e)})"
+        case Replace(r, e): return "(replace {ir_vref(r)} {self.expr(e)})"
+        case Assign(p, e, at): return "(assign {ir_place(p)} {self.expr(e)} {span_file(at)}:{sp(at)})"
+        case OpAssign(p, op, e, at): return "(opassign {ir_place(p)} {op} {self.expr(e)} {span_file(at)}:{sp(at)})"
+        case IncDec(p, inc, at): return "(incdec {ir_place(p)} {inc} {span_file(at)}:{sp(at)})"
+        case Do(e): return "(do {self.expr(e)})"
+        case IfStmt(arms, els):
+            out := "(if"
+            for a in arms {
+                out += " (arm {self.expr(a.cond)} {self.block(a.body)})"
+            }
+            if els.present {
+                out += " (else {self.block(els.stmts)})"
+            }
+            return out + ")"
+        case WhileStmt(c, b): return "(while {self.expr(c)} {self.block(b)})"
+        case ForStmt(l):
+            string[] fits := []
+            for k in l.fits {
+                fits.add(ir_key(k))
+            }
+            return "(for {ir_vref(l.var)} {self.ty(l.ty)} {self.expr(l.start)} {self.expr(l.end)} {l.inclusive} [{fits.join(",")}] {self.block(l.body)})"
+        case SwitchStmt(subject, cases, dflt):
+            out := "(switch"
+            if subject != none {
+                out += " {self.expr(subject.value)}"
+            }
+            for c in cases {
+                out += " (case"
+                for p in c.pats {
+                    switch p {
+                        case IntPat(hi, lo): out += " (int {ir_int(hi, lo)})"
+                        case RangePat(ahi, alo, bhi, blo): out += " (range {ir_int(ahi, alo)} {ir_int(bhi, blo)})"
+                        case StrPat(t): out += " (str {hex(t)})"
+                        case CondPat(e): out += " (cond {self.expr(e)})"
+                    }
+                }
+                out += " {c.falls} {self.block(c.body)})"
+            }
+            if dflt.present {
+                out += " (default {self.block(dflt.stmts)})"
+            }
+            return out + ")"
+        case BreakStmt: return "(break)"
+        case ContinueStmt: return "(continue)"
+        case ReturnStmt(e):
+            if e != none {
+                return "(return {self.expr(e.value)})"
+            }
+            return "(return)"
+        case Destroy(r, t, at): return "(destroy {ir_vref(r)} {self.ty(t)} {span_file(at)}:{sp(at)})"
+        case Print(ps): return "(print{self.pieces(ps)})"
+        case SetField(at, op, value, span):
+            how := "-"
+            if op != none {
+                how = "{op.value}"
+            }
+            return "(setfield {self.slot(at)} {how} {self.expr(value)} {span_file(span)}:{sp(span)})"
+        case ListAdd(at, e): return "(listadd {self.slot(at)} {self.expr(e)})"
+        case ListClear(at): return "(listclear {self.slot(at)})"
+        case ListInsert(at, index, value, span): return "(listinsert {self.slot(at)} {self.expr(index)} {self.expr(value)} {span_file(span)}:{sp(span)})"
+        case Assert(c, ps): return "(assert {self.expr(c)}{self.pieces(ps)})"
+    }
+}
+
+fn IrDump.var(self, Var v) -> string {
+    string[] vers := []
+    for t in v.vers {
+        vers.add(self.ty(t))
+    }
+    kind := "normal"
+    switch v.kind {
+        case Param(i): kind = "param{i}"
+        case MutParam(i): kind = "mutparam{i}"
+        case LoopVar: kind = "loopvar"
+        case Borrowed: kind = "borrowed"
+        default:
+    }
+    return "{hex(v.name)} block={v.decl_block} vers={vers.join(",")} dynamic={v.dynamic} {kind} {span_file(v.span)}:{sp(v.span)}"
+}
+
+fn print_types(Types types) {
+    d := IrDump(types = types)
+    for id, e in types.enums {
+        print("enum {id} {e.name} {e.members.join(" ")}")
+    }
+    for id, s in types.structs {
+        fields := [("{hex(f.name)}:{d.ty(f.ty)}@{f.off}") for f in s.fields].join(" ")
+        variants := [("{v.name}({[("{i}") for i in v.fields].join(",")})") for v in s.variants].join(" ")
+        print("struct {id} {hex(s.name)} size={s.size} made={s.made} | {fields} | {variants}")
+    }
+}
+
+fn print_diags(Diag[] diags) {
+    for e in diags {
+        print("error {span_file(e.span)}:{sp(e.span)} {e.msg}")
+        if e.label != "" {
+            print("| label {e.label}")
+        }
+        for n in e.notes {
+            print("| note {n}")
+        }
+    }
+}
+
+// The checked program, as `corfli __ir` prints it.
+fn dump_ir(string entry, bool windows, bool web) {
+    prog, ok, diags, l := check_file(entry, windows, web)
+    dump_program(prog, ok, diags)
+}
+
+fn dump_program(Program prog, bool ok, Diag[] diags) {
+    if ok {
+        d := IrDump(types = prog.types)
+        print_types(prog.types)
+        for i, g in prog.globals {
+            print("global {i} {d.var(g)}")
+        }
+        print("main {prog.main} unicode={prog.unicode_output} screen={prog.screen}")
+        for id, f in prog.funcs {
+            params := [("{d.ty(p.ty)}:{p.is_mut}") for p in f.params].join(",")
+            print("fn {id} {hex(f.name)} self_mut={f.self_mut} params={params} ret={d.ty(f.ret)} {span_file(f.span)}:{sp(f.span)}")
+            for i, v in f.locals {
+                print("  local {i} {d.var(v)}")
+            }
+            for s in f.body {
+                print("  {d.stmt(s)}")
+            }
+        }
+    }
+    print_diags(diags)
+}

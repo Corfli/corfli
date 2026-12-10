@@ -1,0 +1,47 @@
+// many threads at once, each with its own lists, strings, waits and 64-bit math
+struct Out {
+    int id
+    int.long acc
+    string text
+    double mean
+}
+fn job(int id, int.long seed, int[] extra) -> Out {
+    int.long[] xs := []
+    int.long r := seed
+    for i in 0..3000 {
+        r = wrap_add(wrap_mul(r, 6364136223846793005), 1442695040888963407)
+        xs.add(r >> 1)
+    }
+    xs.sort()
+    if id % 5 == 0 {
+        wait(2)
+    }
+    int.long acc := 0
+    for x in xs {
+        acc = acc ^ (x / (int.long(id) + 3)) ^ (x % 1000003)
+    }
+    for e in extra {
+        acc = wrap_add(acc, int.long(e) << 33)
+    }
+    double s := 0
+    for x in xs.slice(0, 10) {
+        s += double(x)
+    }
+    return Out(id, acc, "{id}:{xs[0]}:{xs[xs.len - 1]}", s / 10)
+}
+thread Out[] ws := []
+for i in 0..48 {
+    ws.add(thread job(i, int.long(i) * 4294967311 - 9000000000000000000, [i, -i, i * 1000]))
+}
+for o in await ws {
+    print(o.id, o.acc, o.text, o.mean)
+}
+fn tree(int depth, int.long v) -> int.long {
+    if depth == 0 {
+        return v % 1000000007
+    }
+    l := thread tree(depth - 1, v * 2 + 1)
+    r := thread tree(depth - 1, v * 2 - 1)
+    return (await l + await r) % 1000000007
+}
+print(tree(6, 4294967296))

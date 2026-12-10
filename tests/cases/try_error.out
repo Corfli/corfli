@@ -1,0 +1,10 @@
+true
+none | index 5 is outside the list (length 2: indexes go 0 to 1)
+none | no negative places: -2
+dan
+none | can't read the file: there's no such file
+false assertion failed: math
+true ["noa", "dan", "tal"] none this text isn't a whole number that fits in int (-2147483648 to 2147483647)
+task 0: dividing by zero
+-1 5 none dividing by zero
+none this value doesn't fit in int.short (-32768 to 32767)

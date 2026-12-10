@@ -1,0 +1,66 @@
+int[string] ages := {"noa": 12, "dan": 15}
+ages["tal"] = 9
+ages["noa"] += 1
+ages["dan"]++
+print(ages, ages.len, ages["noa"], "tal" in ages, "x" in ages, ages.has("dan"))
+print(ages.get("zzz", -1), ages.find("tal"), ages.keys, ages.values)
+for name in ages {
+    print(name)
+}
+for name, age in ages {
+    print("{name} is {age}")
+}
+ages.remove("dan")
+print(ages, ages.len)
+string[int] names := {}
+for i in 0..1000 {
+    names[i * 7] = "n{i}"
+}
+print(names.len, names[7 * 999], names.get(5, "none"), 14 in names)
+total := 0
+for i in 0..1000 {
+    if names.has(i) { total++ }
+}
+print(total)
+enum Color { red, green }
+int[Color] votes := {Color.red: 2}
+votes[Color.green] = 5
+votes[Color.red] += 1
+print(votes)
+struct P { int x; string[] tags }
+P[string] people := {}
+people["a"] = P(x = 1)
+i := people.find("a")
+people.values[i].tags.add("t")
+print(people, people["a"].x)
+int[][char] groups := {}
+groups['a'] = [1, 2]
+print(groups)
+struct Reg { int[string] names; int n }
+r := Reg()
+r.names["k"] = 3
+print(r, r.names["k"])
+fn count(string text) -> int[string] {
+    int[string] out := {}
+    for w in text.words() {
+        out[w] = out.get(w, 0) + 1
+    }
+    return out
+}
+c := count("a b a c b a")
+print(c)
+m2 := {1: "one", 2: "two"}
+print(m2, m2[2])
+int.long[int.long] big := {}
+big[1 << 40] = 5
+big[-3] = 6
+print(big, big[-3])
+start := clock()
+int[int] sq := {}
+for i in 0..200000 { sq[i] = i }
+s := 0
+for i in 0..200000 { s += sq[i] % 7 }
+print(s, (clock() - start) / 1000000 < 2000)
+string[string] w := {}
+for i in 0..50000 { w["key{i}"] = "v{i}" }
+print(w.len, w["key49999"])

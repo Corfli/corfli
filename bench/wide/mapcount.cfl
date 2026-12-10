@@ -1,0 +1,8 @@
+words := "the quick brown fox jumps over the lazy dog and the cat".split(" ")
+int[string] counts := {}
+for r in 0..100000 {
+    for w in words {
+        counts[w] = counts.get(w, 0) + 1
+    }
+}
+print(counts["the"], counts["fox"], counts.len)

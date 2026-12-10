@@ -1,0 +1,11 @@
+string[] xs := []
+for i in 0..1000 {
+    xs.add("{i * 977}")
+}
+int.long total := 0
+for r in 0..3000 {
+    for i in 0..1000 {
+        total += int(xs[i])
+    }
+}
+print(total)

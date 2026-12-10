@@ -1,0 +1,542 @@
+// corgame: games in a window, drawn pixel by pixel (like pygame).
+//
+//     g := game_open(320, 240, "My game", zoom = 2)
+//     while g.running() {                     one round per picture, until the window closes
+//         if g.key("left") { x -= 2 }         a key held down: "left" "a" "space" "enter"...
+//         if g.pressed("space") { jump() }    a key that went down since the last round
+//         g.fill(rgb(20, 20, 40))             the whole picture one color
+//         g.rect(x, y, 16, 16, rgb(255, 200, 0))
+//         g.text("score {score}", 4, 4, rgb(255, 255, 255))
+//         g.show()                            the picture goes to the window
+//         g.tick(60)                          wait, so there are 60 rounds a second
+//     }
+//
+//   Drawing:  fill(c)  pixel(x, y, c)  rect(x, y, w, h, c)  box(x, y, w, h, c)
+//             line(x1, y1, x2, y2, c)  circle(x, y, r, c)  ring(x, y, r, c)
+//             triangle(x1, y1, x2, y2, x3, y3, c)  text(s, x, y, c, size)
+//             draw(image, x, y, scale)   with image from sprite(rows, letters, colors)
+//   Input:    key(name)  pressed(name)  g.mouse_x  g.mouse_y  g.mouse_down  g.clicked
+//   Time:     tick(fps)  g.dt (seconds the last round took)  g.frame (rounds so far)
+//
+// Everything is drawn by this file into a list of pixels (g.pixels, one
+// number 0xRRGGBB each): no graphics library, no DirectX, no OpenGL. On
+// Linux the picture is sent to the X server (or with no X display, such
+// as on a retro handheld, straight to the framebuffer: fbdev.cfl), on
+// Windows to the window with one GDI call, and in a WebAssembly build
+// (corfli build --wasm) the page's canvas takes the same drawing calls.
+// The same game runs on all of them. This copy is yours: change it
+// however you like.
+
+include x11.cfl
+include win32.cfl
+include fbdev.cfl
+
+// A picture to draw many times (a sprite). A pixel of -1 is see-through.
+struct Image {
+    int width
+    int height
+    int[] pixels
+}
+
+struct Game {
+    int width
+    int height
+    string title
+    // each pixel shown as zoom x zoom screen pixels (for small pictures)
+    int zoom := 1
+    bool open
+    bool closed
+    // no window: drawing works all the same (for tests)
+    bool headless
+    string error
+    int[] pixels
+    // keys held down now, and keys that went down since the last round
+    string[] held
+    string[] hits
+    int mouse_x
+    int mouse_y
+    bool mouse_down
+    bool clicked
+    // rounds so far, how long the last one took (seconds), and when it ended
+    int frame
+    double dt
+    int.long last
+    byte[] font
+    // Linux: the picture zoomed, as it's sent
+    int[] big
+    CgX11 x11
+    CgWin win32
+    // Linux with no X display: the framebuffer
+    bool on_fb
+    CgFb fb
+}
+
+// A color from red, green and blue, each 0 to 255.
+fn rgb(int r, int g, int b) -> int {
+    return (r & 255) << 16 | (g & 255) << 8 | b & 255
+}
+
+// A number as 4 bytes, low byte first, onto a list (what the system reads).
+fn cg_put32(mut byte[] b, int.long v) {
+    for k in 0..4 {
+        b.add(byte(v >> (8 * k) & 255))
+    }
+}
+
+// The letters: 6 wide, 11 high, a byte per row, for ' ' to '~'.
+fn cg_font() -> byte[] {
+    text := "000000000000000000000000000018181818001800000000001414140000000000000014143e14143e14140000081e323c1e06363c08000000382a3c081e2a0e00000000001c30183e2c3e000000000c08100000000000000000040818181818080400000010080c0c0c0c0810000000083c1824000000000000000008083e080800000000000000000000000c081000000000003e00000000000000000000000000180000000002020404080810100000001c36363636361c000000000c3c0c0c0c0c3f000000001c36060c18363e000000001c36061c06361c00000000060e16363f0606000000003e303c3606263c000000001c36303c36361c000000003e36060c0c1818000000001c36361c36361c000000001c36361e06361c0000000000000018000018000000000000001800001810200000000c1830180c000000000000003c003c00000000000000180c060c180000000000001c260c180018000000001c32262a2a27301c000000003c1c143e363700000000003c363c36363c00000000001e363030361c00000000003c363636363c00000000003e303c30363e00000000003e303c30303800000000001c36303e361e000000000037363e36363700000000003c181818183c00000000001e0c0c2c2c3800000000003634383c363b000000000038303030363e00000000002236363e2a2a0000000000373a3a36363200000000001c363636361c00000000003c36363c303800000000001c363636361c06000000003c36363c363b00000000001e323c0e263c00000000003e1a1818183c000000000037363636361c00000000003736141c1c0800000000002b2a2a3e1c140000000000331e0c0c1e33000000000033331e0c0c1e00000000003e360c18363e000000001c1818181818181c00000020201010080804040000001c0c0c0c0c0c0c1c000000081c36000000000000000000000000000000003f0000180804000000000000000000001c361e363f0000000030303c3636363c0000000000001c3630361c000000000e061e3636361f0000000000001c363e301e000000000e183e1818183e0000000000001b3636361e063c000030303c36363636000000000c003c0c0c0c3f000000000c003c0c0c0c0c0c3800003030363c383c37000000003c0c0c0c0c0c3f0000000000003c3e2a2a2a0000000000002c363636360000000000001c3636361c0000000000003c3636363c3038000000001b3636361e060f00000000371d18183c0000000000001e381e073e0000000018183e18181b0e000000000000363636361f00000000000036361c1c080000000000002b2a3e1e140000000000003b1e0c1e37000000000000373636141c1830000000003e2c18363e00000000060c0c180c0c0c0600000000080808080808080000003018180c1818183000000000001a2c0000000000"
+    digits := "0123456789abcdef"
+    byte[] out := []
+    v := 0
+    half := false
+    for ch in text {
+        d := digits.find("{ch}")
+        if half {
+            out.add(byte(v << 4 | d))
+        } else {
+            v = d
+        }
+        half = !half
+    }
+    return out
+}
+
+// Opens the game's window: width by height pixels, each shown zoom times
+// as big. g.open says whether it worked (g.error: why not).
+fn game_open(int width, int height, string title := "Corfli game", int zoom := 1, bool headless := false) -> Game {
+    g := Game(width = width, height = height, title = title, zoom = max(zoom, 1), headless = headless)
+    g.font = cg_font()
+    g.last = clock()
+    if os == "web" {
+        unsafe web("cg.open", width, height, title, g.zoom, g.font)
+        g.open = true
+        return g
+    }
+    g.pixels = [0].repeat(width * height)
+    if headless {
+        g.open = true
+        return g
+    }
+    if os == "windows" {
+        g.open = g.cg_win_open()
+    } else if cg_env("DISPLAY") == "" or cg_env("CORFLI_FB") != "" {
+        g.open = g.cg_fb_open()
+    } else {
+        g.open = g.cg_x11_open()
+    }
+    g.closed = !g.open
+    return g
+}
+
+// Takes in what happened (keys, the mouse, the window's X). False once
+// the game is over: the window was closed, or close() was called.
+fn Game.running(mut self) -> bool {
+    self.hits.clear()
+    self.clicked = false
+    if os == "web" {
+        alive := unsafe web("cg.frame") != 0
+        self.mouse_x = int(unsafe web("cg.mouse", 0))
+        self.mouse_y = int(unsafe web("cg.mouse", 1))
+        self.mouse_down = unsafe web("cg.mouse", 2) != 0
+        self.clicked = unsafe web("cg.mouse", 3) != 0
+        return alive and !self.closed
+    }
+    if self.headless or self.closed {
+        return !self.closed
+    }
+    if os == "windows" {
+        self.cg_win_events()
+    } else if self.on_fb {
+        self.cg_fb_events()
+    } else {
+        self.cg_x11_events()
+    }
+    return !self.closed
+}
+
+// Is the key held down? Letters and digits by themselves ("a", "7"), and
+// "left" "right" "up" "down" "space" "enter" "escape" "tab" "backspace"
+// "shift" "ctrl".
+fn Game.key(self, string name) -> bool {
+    if os == "web" {
+        return unsafe web("cg.key", name) != 0
+    }
+    return name in self.held
+}
+
+// Did the key go down since the last round? (Once per press.)
+fn Game.pressed(self, string name) -> bool {
+    if os == "web" {
+        return unsafe web("cg.pressed", name) != 0
+    }
+    return name in self.hits
+}
+
+// A key went down or up (the window's code calls this; a test can too).
+fn Game.press(mut self, string name, bool down) {
+    if name == "" {
+        return
+    }
+    at := self.held.find(name)
+    if down and at < 0 {
+        self.held.add(name)
+        self.hits.add(name)
+    } else if !down and at >= 0 {
+        self.held.remove(at)
+    }
+}
+
+fn Game.close(mut self) {
+    if os == "web" {
+        unsafe web("cg.close")
+    } else if self.open and !self.headless and !self.closed {
+        if os == "windows" {
+            self.cg_win_close()
+        } else if self.on_fb {
+            self.cg_fb_close()
+        } else {
+            self.cg_x11_close()
+        }
+    }
+    self.closed = true
+}
+
+// ---------- drawing ----------
+
+fn Game.fill(mut self, int c) {
+    if os == "web" {
+        unsafe web("cg.fill", c)
+        return
+    }
+    for i in 0..self.pixels.len {
+        self.pixels[i] = c
+    }
+}
+
+fn Game.pixel(mut self, int x, int y, int c) {
+    if os == "web" {
+        unsafe web("cg.rect", x, y, 1, 1, c)
+        return
+    }
+    if x >= 0 and y >= 0 and x < self.width and y < self.height {
+        self.pixels[y * self.width + x] = c
+    }
+}
+
+// The color at a place (0 outside the picture).
+fn Game.get(self, int x, int y) -> int {
+    if os == "web" {
+        return int(unsafe web("cg.get", x, y))
+    }
+    if x >= 0 and y >= 0 and x < self.width and y < self.height {
+        return self.pixels[y * self.width + x]
+    }
+    return 0
+}
+
+// A filled box: its top left corner, how wide and how high.
+fn Game.rect(mut self, int x, int y, int w, int h, int c) {
+    if os == "web" {
+        unsafe web("cg.rect", x, y, w, h, c)
+        return
+    }
+    x0 := max(x, 0)
+    y0 := max(y, 0)
+    x1 := min(x + w, self.width)
+    y1 := min(y + h, self.height)
+    for row in y0..y1 {
+        at := row * self.width
+        for i in at + x0..at + x1 {
+            self.pixels[i] = c
+        }
+    }
+}
+
+// The outline of a box.
+fn Game.box(mut self, int x, int y, int w, int h, int c) {
+    self.rect(x, y, w, 1, c)
+    self.rect(x, y + h - 1, w, 1, c)
+    self.rect(x, y, 1, h, c)
+    self.rect(x + w - 1, y, 1, h, c)
+}
+
+fn Game.line(mut self, int x1, int y1, int x2, int y2, int c) {
+    if os == "web" {
+        unsafe web("cg.line", x1, y1, x2, y2, c)
+        return
+    }
+    dx := abs(x2 - x1)
+    dy := -abs(y2 - y1)
+    sx := -1
+    if x1 < x2 {
+        sx = 1
+    }
+    sy := -1
+    if y1 < y2 {
+        sy = 1
+    }
+    err := dx + dy
+    x := x1
+    y := y1
+    while true {
+        self.pixel(x, y, c)
+        if x == x2 and y == y2 {
+            break
+        }
+        e2 := 2 * err
+        if e2 >= dy {
+            err += dy
+            x += sx
+        }
+        if e2 <= dx {
+            err += dx
+            y += sy
+        }
+    }
+}
+
+// A filled circle: its middle and its radius.
+fn Game.circle(mut self, int cx, int cy, int r, int c) {
+    if os == "web" {
+        unsafe web("cg.circle", cx, cy, r, c)
+        return
+    }
+    for dy in -r to r {
+        dx := int(sqrt(double(r * r - dy * dy)))
+        self.rect(cx - dx, cy + dy, 2 * dx + 1, 1, c)
+    }
+}
+
+// The outline of a circle.
+fn Game.ring(mut self, int cx, int cy, int r, int c) {
+    if os == "web" {
+        unsafe web("cg.ring", cx, cy, r, c)
+        return
+    }
+    x := r
+    y := 0
+    err := 1 - r
+    while x >= y {
+        self.pixel(cx + x, cy + y, c)
+        self.pixel(cx - x, cy + y, c)
+        self.pixel(cx + x, cy - y, c)
+        self.pixel(cx - x, cy - y, c)
+        self.pixel(cx + y, cy + x, c)
+        self.pixel(cx - y, cy + x, c)
+        self.pixel(cx + y, cy - x, c)
+        self.pixel(cx - y, cy - x, c)
+        y++
+        if err < 0 {
+            err += 2 * y + 1
+        } else {
+            x--
+            err += 2 * (y - x) + 1
+        }
+    }
+}
+
+// Which side of the line from a to b the point p is on (0: on it).
+fn cg_side(int ax, int ay, int bx, int by, int px, int py) -> int.long {
+    return int.long(bx - ax) * (py - ay) - int.long(by - ay) * (px - ax)
+}
+
+// A filled triangle.
+fn Game.triangle(mut self, int x1, int y1, int x2, int y2, int x3, int y3, int c) {
+    if os == "web" {
+        unsafe web("cg.triangle", x1, y1, x2, y2, x3, y3, c)
+        return
+    }
+    x0 := max(min(x1, min(x2, x3)), 0)
+    xe := min(max(x1, max(x2, x3)), self.width - 1)
+    y0 := max(min(y1, min(y2, y3)), 0)
+    ye := min(max(y1, max(y2, y3)), self.height - 1)
+    for y in y0 to ye {
+        for x in x0 to xe {
+            a := cg_side(x1, y1, x2, y2, x, y)
+            b := cg_side(x2, y2, x3, y3, x, y)
+            d := cg_side(x3, y3, x1, y1, x, y)
+            if (a >= 0 and b >= 0 and d >= 0) or (a <= 0 and b <= 0 and d <= 0) {
+                self.pixels[y * self.width + x] = c
+            }
+        }
+    }
+}
+
+// Text, its top left corner at (x, y). size 2 is twice as big, and so on.
+// A letter is 6 by 11 pixels at size 1.
+fn Game.text(mut self, string s, int x, int y, int c, int size := 1) {
+    if os == "web" {
+        unsafe web("cg.text", s, x, y, c, size)
+        return
+    }
+    at := x
+    for ch in s {
+        code := int(ch)
+        if code > 32 and code < 127 {
+            base := (code - 32) * 11
+            for row in 0..11 {
+                bits := int(self.font[base + row])
+                for col in 0..6 {
+                    if bits >> (5 - col) & 1 == 1 {
+                        self.rect(at + col * size, y + row * size, size, size, c)
+                    }
+                }
+            }
+        }
+        at += 6 * size
+    }
+}
+
+// How wide a text is, in pixels.
+fn text_width(string s, int size := 1) -> int {
+    return s.len * 6 * size
+}
+
+// An image from rows of letters: letters says which letters there are,
+// colors what color each one is (-1: see-through).
+//     ship := sprite(["..#..", ".###.", "#####"], ".#", [-1, rgb(255, 255, 255)])
+fn sprite(string[] rows, string letters, int[] colors) -> Image {
+    img := Image(height = rows.len)
+    for row in rows {
+        img.width = max(img.width, row.len)
+    }
+    for row in rows {
+        n := 0
+        for ch in row {
+            i := letters.find("{ch}")
+            if i >= 0 and i < colors.len {
+                img.pixels.add(colors[i])
+            } else {
+                img.pixels.add(-1)
+            }
+            n++
+        }
+        for k in n..img.width {
+            img.pixels.add(-1)
+        }
+    }
+    return img
+}
+
+// Draws an image with its top left corner at (x, y), scale times as big.
+fn Game.draw(mut self, Image img, int x, int y, int scale := 1) {
+    if os == "web" {
+        unsafe web("cg.draw", img.pixels, img.width, img.height, x, y, scale)
+        return
+    }
+    for row in 0..img.height {
+        for col in 0..img.width {
+            c := img.pixels[row * img.width + col]
+            if c >= 0 {
+                self.rect(x + col * scale, y + row * scale, scale, scale, c)
+            }
+        }
+    }
+}
+
+// ---------- the window, and time ----------
+
+// The picture goes to the window.
+fn Game.show(mut self) {
+    if os == "web" {
+        unsafe web("cg.show")
+        return
+    }
+    if self.headless or self.closed or !self.open {
+        return
+    }
+    if os == "windows" {
+        self.cg_win_show()
+    } else if self.on_fb {
+        self.cg_fb_show()
+    } else {
+        self.cg_x11_show()
+    }
+}
+
+// Where the picture as the window shows it is in memory: the pixels
+// themselves, or with a zoom, a copy with each one zoom x zoom big.
+fn Game.cg_scaled(mut self) -> int.long {
+    if self.zoom <= 1 {
+        return unsafe memory(self.pixels)
+    }
+    z := self.zoom
+    w := self.width * z
+    if self.big.len != w * self.height * z {
+        self.big = [0].repeat(w * self.height * z)
+    }
+    for y in 0..self.height {
+        row := y * z * w
+        for x in 0..self.width {
+            c := self.pixels[y * self.width + x]
+            for k in 0..z {
+                self.big[row + x * z + k] = c
+            }
+        }
+        for k in 1..z {
+            for x in 0..w {
+                self.big[row + k * w + x] = self.big[row + x]
+            }
+        }
+    }
+    return unsafe memory(self.big)
+}
+
+// Waits so that the game's loop runs fps times a second (not at all if
+// the round already took longer). g.dt is how long the round took, in
+// seconds, for moving things by time.
+fn Game.tick(mut self, int fps := 60) {
+    self.frame++
+    if os == "web" {
+        // the page shows frames when the screen does: wait for that
+        // rather than for a timer, which would drift against the screen
+        unsafe web("cg.tick", fps)
+        wait(0)
+        self.dt = double(unsafe web("cg.dt")) / 1000000.0
+        self.last = clock()
+        return
+    }
+    target := 1000.0 / max(fps, 1)
+    if self.on_fb and self.fb.pages > 1 {
+        // show() already waited for the screen's refresh (the page switch
+        // does): a second timer next to it would drift against the screen
+        // and show some frames twice. Slower games wait most of their
+        // frame here and the screen finishes it.
+        if fps >= 50 {
+            target = 0.0
+        } else {
+            target = max(0.0, target - 9.0)
+        }
+    }
+    spent := double(clock() - self.last) / 1000000.0
+    if spent < target {
+        wait(target - spent)
+    } else {
+        // (still lets the page or other tasks have a turn)
+        wait(0)
+    }
+    now := clock()
+    self.dt = double(now - self.last) / 1000000000.0
+    self.last = now
+    if self.on_fb and self.fb.pages > 1 and fps >= 50 {
+        // Frames are shown a whole number of refreshes apart, but the clock
+        // reads each one a little early or late. Moving by that would make
+        // fast things step unevenly, so dt is the refreshes that passed.
+        one := double(self.fb.period) / 1000000000.0
+        n := int(self.dt / one + 0.5)
+        if n >= 1 and n <= 4 {
+            self.dt = n * one
+        }
+    }
+}
+
+// A number that changes with every pixel of the picture (for tests: the
+// same picture gives the same number everywhere).
+fn Game.checksum(self) -> int.long {
+    int.long sum := 0
+    for i, c in self.pixels {
+        sum = (sum * 31 + c + i) % 1000000007
+    }
+    return sum
+}

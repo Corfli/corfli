@@ -1,0 +1,1301 @@
+// corfli: the build tool (main.rs). `corfli build` makes a release build;
+// add -d for a debug build. Everything (compiler, assembler, linker) is in
+// this program.
+include image.cfl
+include gen_debug.cfl
+include wasm.cfl
+include fmt.cfl
+include modules.cfl
+include render.cfl
+
+const VERSION := "0.0.5"
+const USAGE := embed_file("help/usage.txt")
+const HELP := embed_file("help/help.txt")
+
+struct CliArgs {
+    string cmd
+    bool debug
+    bool no_opt
+    bool check
+    bool windows
+    bool wasm
+    // 32-bit x86 (-t linux32, windows32, x86)
+    bool m32
+    // ARM64 Linux (-t arm)
+    bool arm64
+    // 32-bit ARM Linux (-t arm32)
+    bool arm32
+    // a retro handheld's app folder (-t handheld: ARM64; handheld32: ARM32)
+    bool handheld
+    int obf
+    bool has_file
+    string file
+    bool has_out
+    string out
+    bool has_name
+    string name
+    string[] rest
+    // -j: threads to build on (0: every core)
+    int jobs
+}
+
+// ---------- messages ----------
+
+fn err_style() -> Style {
+    return Style(color = stderr_is_terminal())
+}
+
+fn green(string s) -> string {
+    return err_style().paint("1;32", s)
+}
+
+fn red(string s) -> string {
+    return err_style().paint("1;31", s)
+}
+
+fn fail_cli(string msg) {
+    eprintln(red("error") + ": " + msg)
+    exit(1)
+}
+
+
+fn report(Diag[] diags, SourceFile[] srcs) {
+    st := err_style()
+    for d in diags {
+        eprint(render_diag(d, srcs, st))
+        eprintln("")
+    }
+}
+
+// A path as shown: from the current folder when it's inside it.
+fn shown_path(string p) -> string {
+    here := cwd()
+    s := p
+    if p.starts_with(here + "/") {
+        s = p.slice(here.len + 1, p.len)
+    } else if p.starts_with(here + "\\") {
+        s = p.slice(here.len + 1, p.len)
+    }
+    if os == "windows" {
+        return s.replace("/", "\\")
+    }
+    return s
+}
+
+fn sep_char() -> string {
+    if os == "windows" {
+        return "\\"
+    }
+    return "/"
+}
+
+// ---------- the command line ----------
+
+priv fn obf_level(string s) -> int {
+    if s.is_int() {
+        n := int(s)
+        if n >= 1 and n <= 7 {
+            return n
+        }
+    }
+    fail_cli("obfuscation level must be 1 to 7, not `{s}` (1 = fastest, 7 = strongest)")
+    return 0
+}
+
+// what `arch` says in the program
+fn arch_name(CliArgs a) -> string {
+    if a.wasm {
+        return "wasm"
+    } else if a.arm64 {
+        return "arm64"
+    } else if a.arm32 {
+        return "arm32"
+    } else if a.m32 {
+        return "x86"
+    }
+    return "x86_64"
+}
+
+// what -t would call the target a is set to
+fn target_name(CliArgs a) -> string {
+    if a.wasm {
+        return "web"
+    } else if a.handheld and a.arm64 {
+        return "handheld"
+    } else if a.handheld {
+        return "handheld32"
+    } else if a.arm64 and a.windows {
+        return "windows-arm"
+    } else if a.arm64 {
+        return "arm"
+    } else if a.arm32 {
+        return "arm32"
+    }
+    n := "linux"
+    if a.windows {
+        n = "windows"
+    }
+    if a.m32 {
+        n += "32"
+    }
+    return n
+}
+
+const TARGETS := "windows, linux, windows32, linux32, windows-arm, arm, arm32, handheld, handheld32 or web"
+
+// -t: what to build for. The names `corfli --help` shows, and others
+// people may type for the same thing. Everything is set each time.
+fn set_target(mut CliArgs a, string t) -> bool {
+    windows := a.windows
+    m32 := false
+    arm64 := false
+    arm32 := false
+    wasm := false
+    handheld := false
+    if t == "windows" or t == "win" or t == "windows64" or t == "win64" {
+        windows = true
+    } else if t == "linux" or t == "linux64" {
+        windows = false
+    } else if t == "windows32" or t == "win32" or t == "windows-x86" {
+        windows = true
+        m32 = true
+    } else if t == "linux32" or t == "linux-x86" {
+        windows = false
+        m32 = true
+    } else if t == "x86" or t == "i386" or t == "i686" or t == "32" {
+        // 32-bit, for the system corfli runs on
+        m32 = true
+    } else if t == "x64" or t == "x86-64" or t == "x86_64" or t == "64" {
+        // 64-bit PC, the system corfli runs on
+    } else if t == "arm" or t == "arm64" or t == "aarch64" or t == "linux-arm" or t == "linux-arm64" {
+        windows = false
+        arm64 = true
+    } else if t == "windows-arm" or t == "windows-arm64" or t == "win-arm" or t == "win-arm64" or t == "winarm" {
+        // Windows on ARM64 (Surface Pro X, Snapdragon laptops)
+        windows = true
+        arm64 = true
+    } else if t == "arm32" or t == "armv7" or t == "armhf" or t == "linux-arm32" {
+        windows = false
+        arm32 = true
+    } else if t == "handheld" or t == "muos" or t == "knulli" or t == "rocknix" or t == "anbernic" or t == "trimui" {
+        // a retro handheld running Linux on ARM64: an app folder
+        windows = false
+        arm64 = true
+        handheld = true
+    } else if t == "handheld32" or t == "miyoo" or t == "onion" {
+        windows = false
+        arm32 = true
+        handheld = true
+    } else if t == "web" or t == "wasm" or t == "browser" {
+        wasm = true
+    } else {
+        return false
+    }
+    a.windows = windows
+    a.m32 = m32
+    a.arm64 = arm64
+    a.arm32 = arm32
+    a.wasm = wasm
+    a.handheld = handheld
+    return true
+}
+
+// What corfli builds when no target is named: programs for the computer it
+// runs on (an ARM corfli makes ARM programs).
+fn host_args() -> CliArgs {
+    a := CliArgs(windows = os == "windows")
+    if arch == "arm64" {
+        a.arm64 = true
+    } else if arch == "arm32" {
+        a.arm32 = true
+    }
+    return a
+}
+
+fn parse_cli(string[] argv) -> CliArgs {
+    a := host_args()
+    i := 0
+    while i < argv.len {
+        x := argv[i]
+        i += 1
+        if x == "--" {
+            for k in i..argv.len {
+                a.rest.add(argv[k])
+            }
+            break
+        } else if x == "-h" or x == "--help" {
+            print("corfli {VERSION}\n" + HELP.slice(0, HELP.len - 1))
+            exit(0)
+        } else if x == "-V" or x == "--version" {
+            print("corfli {VERSION}")
+            exit(0)
+        } else if x == "-d" or x == "--debug" {
+            a.debug = true
+        } else if x == "--no-opt" {
+            a.no_opt = true
+        } else if x == "--check" {
+            a.check = true
+        } else if x == "-w" or x == "--windows" {
+            a.windows = true
+        } else if x == "-l" or x == "--linux" {
+            a.windows = false
+        } else if x == "--wasm" or x == "-wasm" {
+            a.wasm = true
+        } else if x == "-t" or x == "--target" {
+            if i >= argv.len {
+                fail_cli("-t needs what to build for: " + TARGETS)
+            }
+            v := argv[i]
+            i += 1
+            if !set_target(a, v.lower()) {
+                fail_cli("there's no target `{v}`; use " + TARGETS)
+            }
+        } else if x == "-o" or x == "--out" {
+            if i >= argv.len {
+                fail_cli("-o needs a path")
+            }
+            a.has_out = true
+            a.out = argv[i]
+            i += 1
+        } else if x == "-j" or x == "--jobs" {
+            if i >= argv.len {
+                fail_cli("-j needs a number of threads")
+            }
+            v := argv[i]
+            i += 1
+            if !v.is_int() or int(v) <= 0 {
+                fail_cli("-j needs a number of threads, not `{v}`")
+            }
+            a.jobs = int(v)
+        } else if x == "-b" or x == "--obfuscate" {
+            a.obf = 3
+            if i < argv.len and argv[i] != "" and argv[i].is_int() and !argv[i].starts_with("-") {
+                a.obf = obf_level(argv[i])
+                i += 1
+            }
+        } else if x.starts_with("-b") {
+            a.obf = obf_level(x.slice(2, x.len))
+        } else if x.starts_with("--obfuscate=") {
+            a.obf = obf_level(x.slice(12, x.len))
+        } else if x.starts_with("-") {
+            fail_cli("unknown option `{x}` (see corfli --help)")
+        } else if a.cmd == "" {
+            a.cmd = x
+        } else if (a.cmd == "new" or a.cmd == "add" or a.cmd == "remove" or a.cmd == "search") and !a.has_name {
+            a.has_name = true
+            a.name = x
+        } else if !a.has_file {
+            a.has_file = true
+            a.file = x
+        } else {
+            fail_cli("unexpected `{x}` (see corfli --help)")
+        }
+    }
+    return a
+}
+
+// ---------- projects ----------
+
+struct Project {
+    string name
+    string root
+    string entry
+    string out_dir
+}
+
+fn find_project(CliArgs a) -> Project {
+    if a.has_file {
+        f := a.file
+        if !is_file(f) {
+            fail_cli("can't find {f}")
+        }
+        root := path_parent(f)
+        if root == "" {
+            root = "."
+        }
+        return Project(name = path_stem(f), root = root, entry = f, out_dir = path_join(root, "out"))
+    }
+    dir := cwd()
+    while true {
+        toml := path_join(dir, "corfli.toml")
+        if is_file(toml) {
+            keys := toml_project(read_file(toml))
+            name := keys.get("name", "")
+            if name == "" {
+                name = path_name(dir)
+                if name == "" {
+                    name = "main"
+                }
+            }
+            entry := path_join(path_join(dir, "src"), "main.cfl")
+            if "main" in keys {
+                entry = path_join(dir, keys["main"].replace("\\", "/"))
+            }
+            if !is_file(entry) {
+                fail_cli("this project has no {shown_full(entry)}\n  set main = \"file.cfl\" in corfli.toml to start somewhere else (corfli fix can look for it)")
+            }
+            return Project(name = name, root = dir, entry = entry, out_dir = path_join(dir, "out"))
+        }
+        up := path_parent(dir)
+        if up == "" or up == dir {
+            break
+        }
+        dir = up
+    }
+    fail_cli("there's no corfli.toml in this folder or any folder above it\n  make a project with: corfli new <name>\n  or name a file: corfli run hello.cfl")
+    return Project()
+}
+
+priv fn shown_full(string p) -> string {
+    if os == "windows" {
+        return p.replace("/", "\\")
+    }
+    return p
+}
+
+// ---------- building ----------
+
+// The checked program, or the errors printed and false. Also the rest of
+// what was loaded (the syntax trees): a caller that leaves without
+// returning (finish_build, check) keeps it, so it's never freed one piece
+// at a time for nothing.
+fn compile_project(Project p, bool windows, bool web, mut Stages st) -> (bool, Program, SourceFile[], Loaded) {
+    st.mark("start")
+    prog, ok, diags, l := check_and_pass_staged(p.entry, p.root, windows, web, st)
+    if !ok or diags.len > 0 {
+        report(diags, l.srcs)
+        n := diags.len
+        s := "s"
+        if n == 1 {
+            s = ""
+        }
+        eprintln(red("error") + ": couldn't compile {p.name} ({n} error{s})")
+        return false, prog, l.srcs, Loaded()
+    }
+    // (the sources handed over one by one, not copied)
+    SourceFile[] srcs := []
+    while l.srcs.len > 0 {
+        srcs.add(l.srcs.pop())
+    }
+    srcs.reverse()
+    return true, prog, srcs, l
+}
+
+// Makes the executable for a checked program (handed over in lw, made as
+// `Lower(prog = prog, srcs = srcs)`); gives back its size.
+fn write_exe(mut Lower lw, CliArgs a, string out, mut Stages st) -> int {
+    os_t := OS_LINUX
+    if a.windows {
+        os_t = OS_WINDOWS
+    }
+    if a.obf > 0 and (a.m32 or a.arm64 or a.arm32) {
+        fail_cli("-b works for -t windows and -t linux only")
+    }
+    if a.arm32 {
+        if a.windows {
+            fail_cli("-t arm32 makes Linux programs (Windows on 32-bit ARM isn't a target)")
+        }
+        os_t += OS_ARM32
+    }
+    if a.m32 {
+        os_t += OS_M32
+    }
+    if a.arm64 {
+        os_t += OS_ARM64
+    }
+    byte[] bytes := []
+    if a.debug or a.no_opt {
+        if a.obf > 0 {
+            fail_cli("-b can't be combined with -d or --no-opt (obfuscation needs the optimized build)")
+        }
+        bytes = make_exe_debug(lw.prog, lw.srcs, os_t, a.debug)
+    } else {
+        bytes = make_exe(lw, os_t, st, a.obf)
+    }
+    st.mark("runtime and file")
+    parent := path_parent(out)
+    if parent != "" {
+        if !make_dirs(parent) {
+            fail_cli("can't make {parent}")
+        }
+    }
+    if file_exists(out) {
+        delete_file(out)
+    }
+    write_bytes(out, bytes, runnable = true)
+    return bytes.len
+}
+
+fn build_cli(CliArgs a) -> string {
+    t0 := clock()
+    p := find_project(a)
+    mode := "release"
+    if a.debug {
+        mode = "debug"
+    }
+    // (named as -t names it, when it isn't this computer's own kind)
+    target := ""
+    name := target_name(a)
+    if name != target_name(host_args()) {
+        target = ", " + name
+    }
+    eprintln("  " + green("compiling") + " {p.name} ({mode}{target})")
+    st := stages_new()
+    st.arch = arch_name(a)
+    if a.jobs > 0 {
+        st.jobs = a.jobs
+    }
+    ok, prog, srcs, loaded := compile_project(p, a.windows, a.wasm, st)
+    if !ok {
+        exit(1)
+    }
+    if a.wasm {
+        return build_wasm(a, p, prog, srcs, t0)
+    }
+    out := ""
+    if a.handheld {
+        // the folder (-o names it), with the program in it. In
+        // out/handheld/: out/NAME is where a plain build's file goes
+        dir := path_join(path_join(p.out_dir, "handheld"), p.name)
+        if a.has_out {
+            dir = a.out
+        }
+        out = path_join(dir, p.name)
+    } else if a.has_out {
+        out = a.out
+        if a.windows and path_ext(out) == "" {
+            out = out + ".exe"
+        }
+    } else {
+        dir := p.out_dir
+        if a.debug {
+            dir = path_join(p.out_dir, "debug")
+        }
+        file := p.name
+        if a.windows {
+            file = p.name + ".exe"
+        }
+        out = path_join(dir, file)
+    }
+    // a folder where the file goes, or a file where its folder goes
+    if is_dir(out) {
+        fail_cli("can't write {shown_path(out)}: a folder of that name is there (delete it, or name another place with -o)")
+    }
+    up := path_parent(out)
+    while up != "" and up != path_parent(up) and !is_dir(up) {
+        if file_exists(up) {
+            fail_cli("can't make the folder {shown_path(up)}: a file of that name is there (delete it, or name another place with -o)")
+        }
+        up = path_parent(up)
+    }
+    if a.cmd == "build" and !a.handheld and !a.debug and !a.no_opt {
+        // (the folder first: finish_build only writes the file)
+        parent := path_parent(out)
+        if parent != "" and !make_dirs(parent) {
+            fail_cli("can't make {parent}")
+        }
+        st.final_out = out
+        st.final_head = "   " + green("->") + " {shown_path(out)}"
+        st.final_t0 = t0
+    }
+    // (the program is handed over, not copied)
+    lw := Lower(prog = prog, srcs = srcs)
+    size := write_exe(lw, a, out, st)
+    if a.handheld {
+        write_handheld(path_parent(out), p.name)
+        eprintln("   " + green("->") + " {shown_path(path_parent(out))}/  (the app folder; {p.name} {size} bytes)  ({secs_since(t0)})")
+        return out
+    }
+    eprintln("   " + green("->") + " {shown_path(out)}  {size} bytes  ({secs_since(t0)})")
+    return out
+}
+
+// -t handheld's folder: the program and the files the handhelds' menus
+// start it with. muOS: the folder goes in MUOS/application/ (it runs
+// mux_launch.sh). Knulli, ROCKNIX, Batocera...: the folder goes in
+// roms/ports/, with launch.sh copied next to it as <name>.sh. Onion
+// (Miyoo Mini, handheld32): the folder goes in App/ (config.json).
+fn write_handheld(string dir, string name) {
+    run := "#!/bin/sh\n# runs from its folder, or from next to it (as a port's <name>.sh)\ncd \"$(dirname \"$0\")\"\n[ -f ./{name} ] || cd ./{name}\nexec ./{name} \"$@\"\n"
+    // (muOS's own setup first, where there is one: the CPU speed and what's in front)
+    mux := "#!/bin/sh\n# HELP: {name}, made with Corfli\n# ICON: app\n# GRID: {name}\n\nif [ -f /opt/muos/script/var/func.sh ]; then\n\t. /opt/muos/script/var/func.sh\n\tSETUP_APP \"{name}\" \"\"\nfi\n\ncd \"$(dirname \"$0\")\" || exit\n./{name}\n"
+    onion := "{{\n  \"label\": \"{name}\",\n  \"icon\": \"\",\n  \"launch\": \"launch.sh\",\n  \"description\": \"made with Corfli\"\n}}\n"
+    write_bytes(path_join(dir, "launch.sh"), to_bytes(run), runnable = true)
+    write_bytes(path_join(dir, "mux_launch.sh"), to_bytes(mux), runnable = true)
+    write_bytes(path_join(dir, "config.json"), to_bytes(onion))
+}
+
+// A path as a command takes it (quoted for /bin/sh or cmd).
+fn shell_quote(string s) -> string {
+    if os == "windows" {
+        return "\"" + s.replace("\"", "\\\"") + "\""
+    }
+    return "'" + s.replace("'", "'\\''") + "'"
+}
+
+// The path with its file's extension replaced (or added).
+fn with_ext(string p, string ext) -> string {
+    name := path_name(p)
+    return p.slice(0, p.len - name.len) + path_stem(name) + "." + ext
+}
+
+// A string as Rust's {:?} writes it, for the .js loader.
+priv fn js_quote(string s) -> string {
+    out := "\""
+    for c in s.chars() {
+        if c == '"' {
+            out += "\\\""
+        } else if c == '\\' {
+            out += "\\\\"
+        } else if c == '\n' {
+            out += "\\n"
+        } else if c == '\r' {
+            out += "\\r"
+        } else if c == '\t' {
+            out += "\\t"
+        } else {
+            out += "{c}"
+        }
+    }
+    return out + "\""
+}
+
+priv fn base64(byte[] bytes) -> string {
+    abc := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    string[] out := []
+    k := 0
+    while k < bytes.len {
+        n := min(3, bytes.len - k)
+        v := int(bytes[k]) << 16
+        if n > 1 {
+            v = v | int(bytes[k + 1]) << 8
+        }
+        if n > 2 {
+            v = v | int(bytes[k + 2])
+        }
+        s := "{abc[v >> 18]}{abc[(v >> 12) & 63]}"
+        if n > 1 {
+            s += "{abc[(v >> 6) & 63]}"
+        } else {
+            s += "="
+        }
+        if n > 2 {
+            s += "{abc[v & 63]}"
+        } else {
+            s += "="
+        }
+        out.add(s)
+        k += 3
+    }
+    return out.join("")
+}
+
+// A program that draws on a page (the corgame module) calls the runtime's
+// web routine.
+priv fn draws_on_page(byte[] b) -> bool {
+    for k in 0..b.len - 3 {
+        if b[k] == 0x77 and b[k + 1] == 0x65 and b[k + 2] == 0x62 and b[k + 3] == 0x24 {
+            return true
+        }
+    }
+    return false
+}
+
+// `corfli build --wasm`: name.wasm, and name.js beside it: the runtime, which
+// runs the program under Node (`node name.js`) and is what a web page loads
+// to run it in a browser.
+fn build_wasm(CliArgs a, Project p, Program prog, SourceFile[] srcs, int.long t0) -> string {
+    ok, bytes, diags := wasm_generate(prog, srcs, a.debug)
+    if !ok {
+        report(diags, srcs)
+        n := diags.len
+        s := "s"
+        if n == 1 {
+            s = ""
+        }
+        eprintln(red("error") + ": couldn't build {p.name} for wasm ({n} error{s})")
+        exit(1)
+    }
+    out := ""
+    if a.has_out {
+        out = with_ext(a.out, "wasm")
+    } else {
+        dir := p.out_dir
+        if a.debug {
+            dir = path_join(p.out_dir, "debug")
+        }
+        out = path_join(dir, "{p.name}.wasm")
+    }
+    parent := path_parent(out)
+    if parent != "" {
+        if !make_dirs(parent) {
+            fail_cli("can't make {parent}")
+        }
+    }
+    write_bytes(out, bytes)
+    js := with_ext(out, "js")
+    loader := WASM_RT + "\nif (typeof require !== \"undefined\" && typeof module !== \"undefined\" && require.main === module) {{\n  corfliNode(require(\"path\").join(__dirname, " + js_quote(path_name(out)) + "), process.argv.slice(2));\n}}\n"
+    write_file(js, loader)
+    eprintln("   " + green("->") + " {shown_path(out)}  {bytes.len} bytes, with its .js  ({secs_since(t0)})")
+    // a program that draws on a page (the corgame module): the page too, all
+    // in one file, to open in a browser
+    if draws_on_page(bytes) {
+        html := with_ext(out, "html")
+        page := "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" + p.name + "</title>\n<style>html, body {{ height: 100%; margin: 0; background: #111; }} body {{ display: grid; place-items: center; }} canvas {{ outline: 0; max-width: 100vw; max-height: 100vh; }}</style>\n</head>\n<body>\n<canvas id=\"game\"></canvas>\n<button id=\"full\" style=\"position: fixed; top: 8px; right: 8px; font: 13px system-ui, sans-serif; color: #ccc; background: #222; border: 1px solid #444; border-radius: 4px; padding: 4px 9px; cursor: pointer;\">Full screen</button>\n<script>\n" + WASM_RT + "</script>\n<script>\ncorfliPlay(\"" + base64(bytes) + "\", document.getElementById(\"game\"));\ndocument.getElementById(\"full\").onclick = () => corfliFullscreen(document.getElementById(\"game\"));\n</script>\n</body>\n</html>\n"
+        write_file(html, page)
+        eprintln("   " + green("->") + " {shown_path(html)}  the whole game in one page: open it in a browser")
+    }
+    return out
+}
+
+fn cmd_run(CliArgs a) {
+    if a.wasm {
+        // a wasm program runs under Node here
+        out := build_cli(a)
+        js := with_ext(out, "js")
+        html := with_ext(out, "html")
+        if is_file(html) and draws_on_page(read_bytes(out)) {
+            eprintln("  this program draws on a web page: open {html} in a browser to run it")
+            return
+        }
+        cmd := "node " + shell_quote(js)
+        for r in a.rest {
+            cmd += " " + shell_quote(r)
+        }
+        code := term.run(cmd)
+        if code == 127 or code == 9009 {
+            fail_cli("a wasm program needs Node to run here (it's built: {js}); or open it from a web page")
+        }
+        exit(code)
+    }
+    if a.windows != (os == "windows") {
+        name := "linux"
+        flag := "-l"
+        if a.windows {
+            name = "windows"
+            flag = "-w"
+        }
+        fail_cli("a {name} program can't run on this computer; build it with `corfli build {flag}` and copy it over")
+    }
+    out := build_cli(a)
+    exe := out
+    if !out.starts_with("/") and !out.contains("/") and !out.contains("\\") {
+        exe = "./" + out
+    }
+    cmd := shell_quote(exe)
+    for r in a.rest {
+        cmd += " " + shell_quote(r)
+    }
+    exit(term.run(cmd))
+}
+
+fn cmd_check(CliArgs a) {
+    p := find_project(a)
+    st := stages_new()
+    st.arch = arch_name(a)
+    if a.jobs > 0 {
+        st.jobs = a.jobs
+    }
+    ok, prog, srcs, loaded := compile_project(p, a.windows, a.wasm, st)
+    if !ok {
+        exit(1)
+    }
+    eprintln("  " + green("checked") + " {p.name}: no errors")
+    // (leaving now: returning would free the whole program first, for nothing)
+    exit(0)
+}
+
+fn cmd_new(CliArgs a) {
+    if !a.has_name {
+        fail_cli("give the project a name: corfli new hello")
+    }
+    name := a.name
+    good := name != ""
+    for c in name.chars() {
+        if !(is_letter(c) or is_digit(c) or int(c) >= 0x80 or c == '_' or c == '-') {
+            good = false
+        }
+    }
+    if !good {
+        fail_cli("a project name can have letters, digits, - and _")
+    }
+    if file_exists(name) {
+        fail_cli("{name} already exists")
+    }
+    if !make_dirs(path_join(name, "src")) {
+        fail_cli("can't make {name}")
+    }
+    write_file(path_join(name, "corfli.toml"), "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n")
+    write_file(path_join(path_join(name, "src"), "main.cfl"), "print(\"hello, world\")\n")
+    write_file(path_join(name, ".gitignore"), "out/\n")
+    eprintln("  " + green("created") + " {name}/  (corfli.toml, src/main.cfl)")
+}
+
+fn cmd_clean(CliArgs a) {
+    if a.has_file {
+        fail_cli("clean works on projects; delete the out/ folder next to your file instead")
+    }
+    p := find_project(a)
+    if file_exists(p.out_dir) {
+        if !remove_tree(p.out_dir) {
+            fail_cli("can't delete {shown_full(p.out_dir)}")
+        }
+    }
+    eprintln("  " + green("cleaned") + " {shown_full(p.out_dir)}")
+}
+
+fn cmd_fmt(CliArgs a) {
+    root := ""
+    string[] files := []
+    if a.has_file and is_file(a.file) {
+        root = path_parent(a.file)
+        if root == "" {
+            root = "."
+        }
+        files = [a.file]
+    } else if a.has_file and is_dir(a.file) {
+        root = a.file
+        files = cfl_files(a.file)
+    } else if a.has_file {
+        fail_cli("can't find {a.file}")
+    } else {
+        p := find_project(a)
+        root = p.root
+        files = cfl_files(p.root)
+    }
+    changed := 0
+    bad := 0
+    for f in files {
+        name := f
+        if f.starts_with(root + "/") {
+            name = f.slice(root.len + 1, f.len)
+        }
+        text := read_file(f)
+        ok, s, why := format_code(text)
+        if !ok {
+            bad += 1
+            eprintln("  " + red("skipped") + " {name}: {why}")
+        } else if s != text {
+            changed += 1
+            if a.check {
+                eprintln("  " + red("unformatted") + " {name}")
+            } else {
+                write_file(f, s)
+                eprintln("  " + green("formatted") + " {name}")
+            }
+        }
+    }
+    n := files.len
+    word := "files"
+    if n == 1 {
+        word = "file"
+    }
+    skipped := ""
+    if bad > 0 {
+        skipped = ", {bad} skipped"
+    }
+    if changed == 0 {
+        eprintln("  " + green("checked") + " {n} {word}, all formatted{skipped}")
+    } else if a.check {
+        eprintln("  {changed} of {n} {word} need formatting{skipped} (run corfli fmt)")
+    } else {
+        eprintln("  formatted {changed} of {n} {word}{skipped}")
+    }
+    if bad > 0 or (a.check and changed > 0) {
+        exit(1)
+    }
+}
+
+// `corfli fix`: corfli.toml as it should be.
+fn cmd_fix(CliArgs a) {
+    if a.has_file {
+        name := a.file
+        if !is_dir(name) and !name.contains("/") and !name.contains("\\") {
+            all := builtin_modules()
+            if module_index(all, name) >= 0 or is_dir(path_join(modules_folder(), name)) {
+                cmd_fix_module(a, name)
+                return
+            }
+        }
+    }
+    start := cwd()
+    if a.has_file and is_dir(a.file) {
+        start = a.file
+    } else if a.has_file {
+        fail_cli("corfli fix works on a project's folder, not {a.file}")
+    }
+    root := start
+    while !is_file(path_join(root, "corfli.toml")) {
+        up := path_parent(root)
+        if up == "" or up == root {
+            root = start
+            break
+        }
+        root = up
+    }
+    path := path_join(root, "corfli.toml")
+    if !is_file(path) and !has_code(root) and !has_code(path_join(root, "src")) {
+        fail_cli("there's no corfli.toml and no .cfl files in {shown_full(root)}\n  make a project with: corfli new <name>")
+    }
+    has_old := is_file(path)
+    old := ""
+    if has_old {
+        old = read_file(path)
+    }
+    // (tests and modules aren't where a program starts)
+    string[] files := []
+    for f in cfl_files(root) {
+        rel := f
+        if f.starts_with(root + "/") {
+            rel = f.slice(root.len + 1, f.len)
+        }
+        if !rel.starts_with("tests") and !rel.starts_with("modules") {
+            files.add(f)
+        }
+    }
+    text, notes := toml_fix(has_old, old, root, files)
+    shown := shown_path(path)
+    changed := !has_old or old != text
+    if !changed {
+        eprintln("  " + green("checked") + " {shown}: nothing to fix")
+    } else if a.check {
+        eprintln("  " + red("broken") + " {shown} needs fixing (run corfli fix):")
+    } else {
+        write_file(path, text)
+        if has_old {
+            eprintln("  " + green("fixed") + " {shown}")
+        } else {
+            eprintln("  " + green("wrote") + " {shown}")
+        }
+    }
+    for n in notes {
+        eprintln("      {n}")
+    }
+    if a.check and changed {
+        exit(1)
+    }
+}
+
+priv fn has_code(string d) -> bool {
+    names, dirs := list_dir(d)
+    for k, n in names {
+        if !dirs[k] and path_ext(n) == "cfl" {
+            return true
+        }
+    }
+    return false
+}
+
+fn cmd_add(CliArgs a) {
+    if !a.has_name {
+        print(module_list())
+        return
+    }
+    name, fnames, texts, why := module_source(a.name)
+    if why != "" {
+        fail_cli(why)
+    }
+    dir := path_join(modules_folder(), name)
+    shown := shown_path(dir)
+    if file_exists(dir) {
+        fail_cli("{shown} is already there, with any changes you made to it\n  to start over from corfli's copy, delete that folder and add it again")
+    }
+    if !make_dirs(dir) {
+        fail_cli("can't make {shown}")
+    }
+    for k, f in fnames {
+        write_file(path_join(dir, f), texts[k])
+    }
+    eprintln("  " + green("added") + " {shown}{sep_char()}  ({fnames.join(", ")})")
+    // the modules it includes come along (unless they're already there)
+    all := builtin_modules()
+    for need in module_needs(name) {
+        ndir := path_join(modules_folder(), need)
+        if file_exists(ndir) {
+            continue
+        }
+        k := module_index(all, need)
+        if k < 0 {
+            continue
+        }
+        if !make_dirs(ndir) {
+            fail_cli("can't make {shown_full(ndir)}")
+        }
+        for j, f in all[k].names {
+            write_file(path_join(ndir, f), all[k].texts[j])
+        }
+        eprintln("  " + green("added") + " {shown_path(ndir)}{sep_char()}  ({name} uses it)")
+    }
+    eprintln("      use it: include modules/{name}")
+    if "example.cfl" in fnames {
+        eprintln("      try it: corfli run {shown_path(path_join(dir, "example.cfl"))}")
+    }
+}
+
+// `corfli fix <module>`: corfli's copy of the module again; one with changes
+// is kept as modules/<name>.old/.
+fn cmd_fix_module(CliArgs a, string name) {
+    all := builtin_modules()
+    k := module_index(all, name)
+    if k < 0 {
+        fail_cli("{name} isn't one of corfli's modules, so there's no copy of it to put back")
+    }
+    dir := path_join(modules_folder(), name)
+    shown := shown_path(dir)
+    state := -1
+    if is_dir(dir) {
+        state = module_unchanged(dir, name)
+    }
+    if state == 1 {
+        eprintln("  " + green("checked") + " {shown}{sep_char()}: as corfli made it, nothing to fix")
+        return
+    }
+    if a.check {
+        what := "isn't there (corfli fix would add it)"
+        if is_dir(dir) {
+            what = "has changes (corfli fix would put back corfli's copy)"
+        }
+        eprintln("  " + red("differs") + " {shown}{sep_char()} {what}")
+        exit(1)
+    }
+    kept := ""
+    if is_dir(dir) {
+        old := path_join(path_parent(dir), "{name}.old")
+        if file_exists(old) and !remove_tree(old) {
+            fail_cli("can't delete {shown_full(old)}")
+        }
+        if !rename_path(dir, old) {
+            fail_cli("can't move {shown} aside")
+        }
+        kept = shown_path(old)
+    }
+    if !make_dirs(dir) {
+        fail_cli("can't make {shown}")
+    }
+    for j, f in all[k].names {
+        write_file(path_join(dir, f), all[k].texts[j])
+    }
+    eprintln("  " + green("fixed") + " {shown}{sep_char()} is corfli's copy again")
+    if kept != "" {
+        eprintln("      the one you had is in {kept}{sep_char()}")
+    }
+}
+
+// Installed with corfli-setup.exe on Windows, corfli keeps itself up to
+// date: once a day, using corfli starts corfli-update.exe (next to it) in the
+// background, which installs a newer corfli if the site has one.
+// CORFLI_NO_UPDATE=1 turns that off.
+fn check_for_update() {
+    if os != "windows" or env_set("CORFLI_NO_UPDATE") {
+        return
+    }
+    dir := path_parent(exe_path())
+    updater := path_join(dir, "corfli-update.exe")
+    stamp := path_join(dir, "last-update-check")
+    age := file_age_secs(stamp)
+    due := age < 0 or age >= 24 * 3600
+    if !is_file(updater) or !due {
+        return
+    }
+    // (the stamp first, so builds started meanwhile don't start another)
+    wrote := try write_file(stamp, "")
+    spawn_detached("\"" + updater + "\" /update")
+}
+
+// Another corfli.exe that typing corfli would run before this one: in the
+// home folder (where terminals start) or earlier on the PATH ("": none).
+fn shadowing_corfli() -> string {
+    me := canonical(exe_path())
+    if me == "" {
+        return ""
+    }
+    string[] dirs := []
+    has_home, home := env_get("USERPROFILE")
+    if has_home {
+        dirs.add(home)
+    }
+    for d in env_var("PATH").split(";") {
+        dirs.add(d.replace("\"", ""))
+    }
+    for d in dirs {
+        exe := path_join(d, "corfli.exe")
+        c := canonical(exe)
+        if c == "" {
+            continue
+        }
+        if c == me {
+            return ""
+        }
+        return exe
+    }
+    return ""
+}
+
+fn cmd_update() {
+    if os == "windows" {
+        updater := path_join(path_parent(exe_path()), "corfli-update.exe")
+        if !is_file(updater) {
+            fail_cli("this corfli wasn't installed with corfli-setup.exe, so it can't update itself\n  get the newest from https://corfli.nitaimaarek.com/download/")
+        }
+        eprintln("  checking https://corfli.nitaimaarek.com for a newer corfli...")
+        // (what it prints, then whether another corfli is in the way)
+        t := term
+        code := t.run(shell_quote(updater) + " /update 2>NUL")
+        out := t.output
+        if out != "" {
+            if out.ends_with("\n") {
+                print(out.slice(0, out.len - 1))
+            } else {
+                print(out)
+            }
+        }
+        other := shadowing_corfli()
+        if other != "" {
+            print("note: typing corfli runs {other} instead of this one; corfli-setup.exe removes it")
+        }
+        exit(code)
+    }
+    print("corfli {VERSION}: on Linux, update it the way you installed it")
+    print("  the Arch package: download the newest from https://corfli.nitaimaarek.com/download/ and pacman -U it")
+    print("  the plain binary: download corfli from there again")
+}
+
+fn cmd_search(CliArgs a) {
+    if !a.has_name {
+        print(search_help().slice(0, search_help().len - 1))
+        return
+    }
+    found := module_search(a.name)
+    if found.len == 0 {
+        print("no module matches \"{a.name}\" (corfli search \"\" lists them all)")
+        exit(1)
+    }
+    for m in found {
+        n := m.name
+        while n.len < 10 {
+            n += " "
+        }
+        print("  {n} {module_about(m)}")
+    }
+}
+
+fn cmd_remove(CliArgs a) {
+    if !a.has_name {
+        fail_cli("say which module: corfli remove <name>")
+    }
+    dir := path_join(modules_folder(), a.name)
+    shown := shown_path(dir)
+    if !is_dir(dir) {
+        fail_cli("there's no {shown} here")
+    }
+    state := module_unchanged(dir, a.name)
+    if state == 0 {
+        fail_cli("{shown} has changes of yours, so corfli leaves it\n  delete the folder yourself if you're sure")
+    }
+    if state < 0 {
+        fail_cli("{shown} isn't one of corfli's modules, so corfli can't tell what's yours in it\n  delete the folder yourself if you're sure")
+    }
+    if !remove_tree(dir) {
+        fail_cli("can't delete {shown}")
+    }
+    eprintln("  " + green("removed") + " {shown}{sep_char()}")
+}
+
+// ---------- tests ----------
+
+fn test_files(CliArgs a) -> (string, string[]) {
+    dir := ""
+    if a.has_file and is_file(a.file) {
+        root := path_parent(a.file)
+        if root == "" {
+            root = "."
+        }
+        return root, [a.file]
+    }
+    if a.has_file and is_dir(a.file) {
+        dir = a.file
+    } else if a.has_file {
+        fail_cli("can't find {a.file}")
+    } else {
+        d := cwd()
+        while true {
+            if is_file(path_join(d, "corfli.toml")) {
+                dir = path_join(d, "tests")
+                break
+            }
+            up := path_parent(d)
+            if up == "" or up == d {
+                fail_cli("there's no corfli.toml here or above; name a test file or folder: corfli test tests/")
+            }
+            d = up
+        }
+    }
+    string[] files := []
+    names, dirs := list_dir(dir)
+    for k, n in names {
+        q := path_join(dir, n)
+        if !dirs[k] and path_ext(n) == "cfl" {
+            files.add(q)
+        } else if dirs[k] and is_file(path_join(q, "main.cfl")) {
+            files.add(path_join(q, "main.cfl"))
+        }
+    }
+    files.sort()
+    return dir, files
+}
+
+priv fn nth_line(string s, int k) -> string {
+    ls := text_lines(s)
+    if k < ls.len {
+        return ls[k]
+    }
+    return "(nothing)"
+}
+
+fn cmd_test(CliArgs a) {
+    if a.windows != (os == "windows") {
+        if a.windows {
+            fail_cli("tests run on this computer; build a windows program with `corfli build -w` instead")
+        }
+        fail_cli("tests run on this computer; build a linux program with `corfli build -l` instead")
+    }
+    dir, files := test_files(a)
+    if files.len == 0 {
+        fail_cli("no tests in {shown_full(dir)}\n  a test is a .cfl program there; it passes when it ends without an error\n  (use assert(...) to check things)")
+    }
+    out_dir := path_join(dir, "out")
+    parent := path_parent(dir)
+    if parent != "" and is_file(path_join(parent, "corfli.toml")) and path_name(dir) == "tests" {
+        out_dir = path_join(path_join(parent, "out"), "tests")
+    }
+    t0 := clock()
+    s := "s"
+    if files.len == 1 {
+        s = ""
+    }
+    eprintln("  " + green("testing") + " {files.len} program{s} in {shown_full(dir)}")
+    passed := 0
+    failed := 0
+    for f in files {
+        is_main := path_name(f) == "main.cfl"
+        base := f.slice(0, f.len - 4)
+        if is_main {
+            base = path_parent(f)
+        }
+        name := path_name(base)
+        root := path_parent(f)
+        if root == "" {
+            root = "."
+        }
+        p := Project(name = name, out_dir = out_dir, entry = f, root = root)
+        exe := path_join(out_dir, name)
+        if a.windows {
+            exe = exe + ".exe"
+        }
+        problem := ""
+        st := stages_new()
+        st.arch = arch_name(a)
+        if a.jobs > 0 {
+            st.jobs = a.jobs
+        }
+    if a.jobs > 0 {
+        st.jobs = a.jobs
+    }
+        ok, prog, srcs, loaded := compile_project(p, a.windows, false, st)
+        if !ok {
+            problem = "it doesn't compile (see above)"
+        } else {
+            lw := Lower(prog = prog, srcs = srcs)
+            write_exe(lw, a, exe, st)
+            in_file := base + ".in"
+            out_f := exe + ".stdout"
+            err_f := exe + ".stderr"
+            cmd := shell_quote(exe) + " > " + shell_quote(out_f) + " 2> " + shell_quote(err_f)
+            if is_file(in_file) {
+                cmd += " < " + shell_quote(in_file)
+            } else if os == "windows" {
+                cmd += " < NUL"
+            } else {
+                cmd += " < /dev/null"
+            }
+            code := term.run(cmd)
+            got := read_file(out_f)
+            err := read_file(err_f)
+            delete_file(out_f)
+            delete_file(err_f)
+            want_f := base + ".out"
+            if code != 0 {
+                problem = "it ended with code {code}\n" + rtrim(err)
+            } else if is_file(want_f) and read_file(want_f) != got {
+                w := read_file(want_f)
+                wl := text_lines(w)
+                gl := text_lines(got)
+                line := min(wl.len, gl.len)
+                for k in 0..min(wl.len, gl.len) {
+                    if wl[k] != gl[k] {
+                        line = k
+                        break
+                    }
+                }
+                problem = "its output differs from {name}.out at line {line + 1}\n  want: {nth_line(w, line)}\n  got:  {nth_line(got, line)}"
+            }
+        }
+        if problem == "" {
+            passed += 1
+            eprintln("    " + green("ok") + "      {name}")
+        } else {
+            failed += 1
+            eprintln("    " + red("FAILED") + "  {name}")
+            for l in text_lines(problem) {
+                eprintln("            {l}")
+            }
+        }
+    }
+    if failed > 0 {
+        eprintln("  " + red("failed") + " {failed} of {passed + failed} ({secs_since(t0)})")
+        exit(1)
+    }
+    eprintln("  " + green("passed") + " all {passed} ({secs_since(t0)})")
+}
+
+// ---------- the start ----------
+
+fn cli_main(string[] argv) {
+    a := parse_cli(argv)
+    if a.cmd == "build" or a.cmd == "run" or a.cmd == "check" or a.cmd == "test" or a.cmd == "new" or a.cmd == "add" {
+        check_for_update()
+    }
+    if a.cmd == "" {
+        print(USAGE.slice(0, USAGE.len - 1))
+    } else if a.cmd == "help" {
+        print("corfli {VERSION}\n" + HELP.slice(0, HELP.len - 1))
+    } else if a.cmd == "new" {
+        cmd_new(a)
+    } else if a.cmd == "build" {
+        build_cli(a)
+    } else if a.cmd == "run" {
+        cmd_run(a)
+    } else if a.cmd == "check" {
+        cmd_check(a)
+    } else if a.cmd == "clean" {
+        cmd_clean(a)
+    } else if a.cmd == "test" {
+        cmd_test(a)
+    } else if a.cmd == "fmt" {
+        cmd_fmt(a)
+    } else if a.cmd == "fix" {
+        cmd_fix(a)
+    } else if a.cmd == "add" {
+        cmd_add(a)
+    } else if a.cmd == "search" {
+        cmd_search(a)
+    } else if a.cmd == "update" {
+        cmd_update()
+    } else if a.cmd == "remove" {
+        cmd_remove(a)
+    } else if a.cmd == "lsp" {
+        fail_cli("`corfli lsp` arrives in phase 2")
+    } else {
+        fail_cli("unknown command `{a.cmd}` (see corfli --help)")
+    }
+}

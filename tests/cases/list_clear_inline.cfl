@@ -1,0 +1,55 @@
+fn fill(mut int[] xs, int n) {
+    for i in 0..n {
+        xs.add(i * 3)
+        if i % 4 == 3 {
+            xs.clear()
+        }
+    }
+}
+
+struct Bag {
+    int[] xs
+    double[] ds
+}
+
+int[] xs := []
+total := 0
+for i in 0..50 {
+    xs.add(i)
+    if i % 7 == 6 {
+        xs.clear()
+        total += 1000
+    }
+    total += xs.len
+}
+print("{total} {xs.len} {xs}")
+int[] ys := []
+for r in 0..5 {
+    ys.clear()
+    for i in 0..r * 3 {
+        ys.add(i)
+    }
+    print("{ys.len} {ys}")
+}
+fill(ys, 10)
+print("{ys.len} {ys}")
+b := Bag(xs = [1, 2, 3], ds = [1.5])
+b.xs.clear()
+b.ds.clear()
+b.xs.add(9)
+print("{b.xs} {b.ds.len}")
+byte[] bs := [1, 2, 3]
+bs.clear()
+bs.add(7)
+print("{bs.len} {bs[0]}")
+zs := xs
+xs.clear()
+print("{zs.len} {xs.len}")
+int[] big := []
+for i in 0..100000 {
+    big.add(i)
+    if big.len == 1000 {
+        big.clear()
+    }
+}
+print(big.len)

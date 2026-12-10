@@ -1,0 +1,56 @@
+struct Node { string name; Node[] kids }
+fn item(int n) -> Node {
+    return Node(name = "n{n}", kids = [Node(name = "k")])
+}
+fn file() -> Node[] {
+    Node[] out := []
+    i := 0
+    while i < 2 {
+        it := try item(i)
+        if it != none {
+            out.add(it.value)
+        }
+        i += 1
+    }
+    return out
+}
+r := file()
+print(r)
+// try inside a method that changes its struct
+struct Reader {
+    int pos
+    string[] errors
+    int[] toks
+}
+fn Reader.next(mut self) -> int {
+    self.pos += 1
+    if self.toks[self.pos - 1] < 0 {
+        self.errors.add("bad at {self.pos - 1}")
+        fail("")
+    }
+    return self.toks[self.pos - 1]
+}
+fn Reader.item(mut self) -> Node {
+    a := self.next()
+    b := self.next()
+    return Node(name = "n{a}_{b}", kids = [Node(name = "k")])
+}
+fn Reader.all(mut self) -> Node[] {
+    Node[] out := []
+    while self.pos < self.toks.len {
+        it := try self.item()
+        if it == none {
+            self.errors.add("recovered at {self.pos}")
+        } else {
+            out.add(it.value)
+        }
+    }
+    return out
+}
+rd := Reader(toks = [1, 2, 3, -1, 5, 6, 7, -8, 9, 10])
+print(rd.all())
+print(rd.pos, rd.errors)
+string? maybe := "a string long enough to live on the heap"
+kept := maybe.value
+maybe = none
+print(kept)

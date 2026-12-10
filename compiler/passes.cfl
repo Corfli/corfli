@@ -1,0 +1,39 @@
+// The passes between the checker and lowering, in the order the Rust
+// compiler runs them (main.rs compile): flow's checks, pruning enum cases
+// no value reaches, and moves.
+include check_dump.cfl
+include flow.cfl
+include prune.cfl
+include moves.cfl
+
+// Checks a program and runs the passes: the program, whether it got
+// through, and every error.
+fn check_and_pass(string entry, bool windows, bool web) -> (Program, bool, Diag[], Loaded) {
+    return check_and_pass_in(entry, path_parent(entry), windows, web)
+}
+
+fn check_and_pass_in(string entry, string root, bool windows, bool web) -> (Program, bool, Diag[], Loaded) {
+    st := Stages()
+    return check_and_pass_staged(entry, root, windows, web, st)
+}
+
+fn check_and_pass_staged(string entry, string root, bool windows, bool web, mut Stages st) -> (Program, bool, Diag[], Loaded) {
+    prog, ok, diags, l := check_file_staged(entry, root, windows, web, st)
+    if l.diags.len == 0 {
+        st.mark("check")
+    }
+    if ok {
+        diags.extend(flow_check_all_jobs(prog, l.srcs, st.jobs))
+        st.mark("flow")
+        prune_enum_cases(prog)
+        moves_run_jobs(prog, st.jobs)
+    }
+    return prog, ok, diags, l
+}
+
+// The checked program after flow, prune and moves, as `corfli __moved`
+// prints it.
+fn dump_moved(string entry, bool windows, bool web) {
+    prog, ok, diags, l := check_and_pass(entry, windows, web)
+    dump_program(prog, ok, diags)
+}

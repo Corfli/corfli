@@ -1,0 +1,15 @@
+use basic, map
+fun main() {
+    m = {0: "v"}
+    for (i in 0 to 300000) {
+        m[i * 7] = "v"
+    }
+    total = 0
+    for (r in 0 to 5) {
+        for (i in 0 to 300000) {
+            if (m.has(i * 7)) { total += len(m[i * 7]) }
+            if (m.has(i * 7 + 1)) { total += 100 }
+        }
+    }
+    printl(total, m.len())
+}

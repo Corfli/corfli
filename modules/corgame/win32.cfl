@@ -1,0 +1,190 @@
+// corgame's window on Windows: a plain Win32 window, its messages read in
+// the game's own loop, and the picture put in it with one GDI call
+// (SetDIBitsToDevice). No DirectX, no OpenGL.
+
+include corgame.cfl
+
+struct CgWin {
+    int.long hwnd
+    byte[] msg
+}
+
+// Text as Windows takes it: UTF-16 with a 0 at the end.
+fn cg_wide(string s) -> byte[] {
+    byte[] out := []
+    for c in s {
+        v := int(c)
+        if v >= 0x10000 {
+            v = 63
+        }
+        out.add(byte(v & 255))
+        out.add(byte(v >> 8 & 255))
+    }
+    out.add(0)
+    out.add(0)
+    return out
+}
+
+fn cg_put64(mut byte[] b, int.long v) {
+    for k in 0..8 {
+        b.add(byte(v >> (8 * k) & 255))
+    }
+}
+
+// Windows' pointers and handles: 4 bytes on 32-bit x86, else 8
+fn cg_ptr() -> int {
+    if arch == "x86" {
+        return 4
+    }
+    return 8
+}
+
+fn cg_put_ptr(mut byte[] b, int.long v) {
+    for k in 0..cg_ptr() {
+        b.add(byte(v >> (8 * k) & 255))
+    }
+}
+
+fn Game.cg_win_open(mut self) -> bool {
+    inst := unsafe win("GetModuleHandleW", 0)
+    cls := cg_wide("CorfliGame")
+    byte[] wc := []
+    cg_put32(wc, 16 + 8 * cg_ptr())
+    cg_put32(wc, 0)
+    cg_put_ptr(wc, unsafe win_function("user32.DefWindowProcW"))
+    cg_put32(wc, 0)
+    cg_put32(wc, 0)
+    cg_put_ptr(wc, inst)
+    cg_put_ptr(wc, 0)
+    cg_put_ptr(wc, unsafe win("user32.LoadCursorW", 0, 32512))
+    cg_put_ptr(wc, unsafe win("gdi32.GetStockObject", 4))
+    cg_put_ptr(wc, 0)
+    cg_put_ptr(wc, unsafe memory(cls))
+    cg_put_ptr(wc, 0)
+    unsafe win("user32.RegisterClassExW", unsafe memory(wc))
+    // a title bar, a close and a minimize button, a size that stays; as
+    // big outside as the picture needs inside
+    style := int.long(0x00CA0000)
+    byte[] rect := []
+    cg_put32(rect, 0)
+    cg_put32(rect, 0)
+    cg_put32(rect, self.width * self.zoom)
+    cg_put32(rect, self.height * self.zoom)
+    unsafe win("user32.AdjustWindowRectEx", unsafe memory(rect), style, 0, 0)
+    ow := cg_get32(rect, 8) - cg_get32(rect, 0)
+    oh := cg_get32(rect, 12) - cg_get32(rect, 4)
+    title := cg_wide(self.title)
+    hwnd := unsafe win("user32.CreateWindowExW", 0, unsafe memory(cls), unsafe memory(title), style, 0x80000000, 0x80000000, ow, oh, 0, 0, inst, 0)
+    if hwnd == 0 {
+        self.error = "corgame: Windows didn't make the window (error {unsafe win("GetLastError")})"
+        return false
+    }
+    self.win32.hwnd = hwnd
+    self.win32.msg = [0].repeat(48)
+    unsafe win("user32.ShowWindow", hwnd, 5)
+    return true
+}
+
+// A number from 4 bytes (it may be negative).
+fn cg_get32(byte[] b, int at) -> int.long {
+    v := int.long(b[at]) | int.long(b[at + 1]) << 8 | int.long(b[at + 2]) << 16 | int.long(b[at + 3]) << 24
+    if v >= 0x80000000 {
+        return v - 0x100000000
+    }
+    return v
+}
+
+// A key's name from Windows' number for it.
+fn cg_vk(int.long vk) -> string {
+    if vk >= 0x41 and vk <= 0x5A {
+        return "{char(int(vk) + 32)}"
+    }
+    if vk >= 0x30 and vk <= 0x39 {
+        return "{char(int(vk))}"
+    }
+    switch vk {
+        case 0x20:
+            return "space"
+        case 0x0D:
+            return "enter"
+        case 0x1B:
+            return "escape"
+        case 0x09:
+            return "tab"
+        case 0x08:
+            return "backspace"
+        case 0x25:
+            return "left"
+        case 0x26:
+            return "up"
+        case 0x27:
+            return "right"
+        case 0x28:
+            return "down"
+        case 0x10:
+            return "shift"
+        case 0x11:
+            return "ctrl"
+    }
+    return ""
+}
+
+// Takes in every message that's waiting, without waiting for more.
+fn Game.cg_win_events(mut self) {
+    while !self.closed {
+        if unsafe win("user32.PeekMessageW", unsafe memory(self.win32.msg), 0, 0, 0, 1) == 0 {
+            break
+        }
+        // MSG: hwnd, message, wParam, lParam (pointer-sized)
+        w := cg_ptr()
+        kind := cg_get32(self.win32.msg, w)
+        wp := cg_get32(self.win32.msg, 2 * w)
+        lp := cg_get32(self.win32.msg, 3 * w)
+        switch kind {
+            case 0x100, 0x104:
+                self.press(cg_vk(wp), true)
+            case 0x101, 0x105:
+                self.press(cg_vk(wp), false)
+            case 0x200, 0x201, 0x202:
+                self.mouse_x = int(lp & 0xFFFF) / self.zoom
+                self.mouse_y = int(lp >> 16 & 0xFFFF) / self.zoom
+                if kind == 0x201 {
+                    self.mouse_down = true
+                    self.clicked = true
+                } else if kind == 0x202 {
+                    self.mouse_down = false
+                }
+        }
+        // (Alt+letter and the like aren't passed on: they'd beep)
+        if kind != 0x104 and kind != 0x105 {
+            unsafe win("user32.DispatchMessageW", unsafe memory(self.win32.msg))
+        }
+        if unsafe win("user32.IsWindow", self.win32.hwnd) == 0 {
+            self.closed = true
+        }
+    }
+}
+
+fn Game.cg_win_show(mut self) {
+    w := self.width * self.zoom
+    h := self.height * self.zoom
+    byte[] info := []
+    cg_put32(info, 40)
+    cg_put32(info, w)
+    cg_put32(info, -h)
+    cg_put32(info, 1 | 32 << 16)
+    for k in 0..6 {
+        cg_put32(info, 0)
+    }
+    at := self.cg_scaled()
+    hdc := unsafe win("user32.GetDC", self.win32.hwnd)
+    unsafe win("gdi32.SetDIBitsToDevice", hdc, 0, 0, w, h, 0, 0, 0, h, at, unsafe memory(info), 0)
+    unsafe win("user32.ReleaseDC", self.win32.hwnd, hdc)
+}
+
+fn Game.cg_win_close(mut self) {
+    if self.win32.hwnd != 0 {
+        unsafe win("user32.DestroyWindow", self.win32.hwnd)
+        self.win32.hwnd = 0
+    }
+}

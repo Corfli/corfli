@@ -1,0 +1,9 @@
+include modules/numbers
+
+print(gcd(84, 36), lcm(4, 6), gcd(-12, 18))
+print(is_prime(97), is_prime(91), is_prime(2), is_prime(1))
+print(primes_below(40))
+print(factorial(10), factorial(20))
+print(fib(10), fib(90))
+print(clamp(150, 0, 100), clamp(-5, 0, 100), clamp(42, 0, 100))
+print(digit_sum(1234), digit_sum(-99))

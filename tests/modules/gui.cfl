@@ -1,0 +1,133 @@
+include modules/gui
+
+// gui without a window: parts, events, typing, layout, other alphabets and
+// the exact pixels (a checksum that Windows and Linux both have to match)
+fn checksum(int[] px) -> int.long {
+    h := int.long(0)
+    for i in 0..px.len {
+        h = (h * 31 + px[i]) % 1000000007
+    }
+    return h
+}
+
+ui := Gui(title = "Test", width = 360, height = 260, headless = true)
+box := ui.frame("box", x = 8, y = 8, layout = Layout.column, spacing = 6, padding = 10, fill = true)
+title := ui.label("title", "Lemonade stand", parent = "box", style = Style.big)
+many := ui.slider("many", low = 1, high = 20, value = 5, w = 200, parent = "box")
+ice := ui.checkbox("ice", "With ice", parent = "box")
+name := ui.textbox("name", hint = "Your name", parent = "box")
+row := ui.group("row", layout = Layout.row, parent = "box")
+buy := ui.button("buy", "Buy", parent = "row")
+no := ui.button("no", "Cancel", parent = "row")
+heb := ui.label("heb", "מחיר: 12 ₪ (כולל מע״מ) – café", x = 8, y = 230, style = Style.bold)
+ui.next()
+print(checksum(ui.pixels))
+// (the report without its first line: that has times in it)
+lines := ui.report().lines()
+for k in 1..lines.len {
+    print(lines[k])
+}
+// clicks and drags
+ice_x := ui.abs_x(ice.at) + 4
+ice_y := ui.abs_y(ice.at) + 4
+ui.click_at(ice_x, ice_y)
+print(ui.clicked(ice), ui.changed(ice), ui.checked(ice))
+bx := ui.abs_x(buy.at) + 10
+by := ui.abs_y(buy.at) + 10
+ui.click_at(bx, by)
+print(ui.clicked(buy), ui.clicked(ice), ui.hovered(buy))
+ui.next()
+sx := ui.abs_x(many.at)
+sy := ui.abs_y(many.at) + 10
+ui.mouse_move(sx + 30, sy)
+ui.mouse_button(true)
+ui.mouse_move(sx + 120, sy)
+print(ui.held(many), ui.value(many), ui.changed(many))
+ui.mouse_button(false)
+// typing, in English and Hebrew
+ui.click_at(ui.abs_x(name.at) + 5, ui.abs_y(name.at) + 5)
+for k in ["N", "o", "a", "x", "backspace", "left", "h", "end", " ", "ש", "ל", "ו", "ם", "enter"] {
+    ui.key_pressed(k)
+}
+print(ui.text_of(name), ui.changed(name), ui.submitted(name), ui.focused(name))
+ui.next()
+ui.text(title, "Sold out")
+ui.enable(buy, false)
+ui.colors(heb, text = rgb(200, 30, 30))
+ui.next()
+print(checksum(ui.pixels), ui.held(many))
+print(ui.text_of(title), ui.name_of(ui.get("ice")), ui.has("nothing"))
+ui.remove(row)
+ui.next()
+print(checksum(ui.pixels), ui.has("buy"))
+print(bidi("Hello שלום (world)"), bidi("שלום (עולם) 2026"))
+// a new title, then closed from the program: next() ends the loop
+ui.set_title("Shop 2")
+print(ui.title, ui.next())
+ui.close()
+print(ui.next())
+// selecting, copying and pasting in a text box
+ui2 := Gui(headless = true, width = 300, height = 80)
+tb := ui2.textbox("tb", "hello big world", x = 10, y = 10, w = 260)
+ui2.focus_on(tb)
+for k in ["shift+left", "shift+left", "ctrl+shift+left"] {
+    ui2.key_pressed(k)
+}
+print("[{ui2.selection(tb)}]")
+for k in ["ctrl+c", "end", "ctrl+v", "home", "ctrl+right", "ctrl+delete"] {
+    ui2.key_pressed(k)
+}
+print(ui2.text_of(tb), ui2.changed(tb))
+ui2.select(tb, 0, 5)
+ui2.key_pressed("J")
+ui2.draw()
+print(ui2.text_of(tb), checksum(ui2.pixels))
+// a frame that scrolls: the wheel, clicks on what shows, the scrollbar
+ui3 := Gui(headless = true, width = 300, height = 200)
+list := ui3.frame("list", x = 10, y = 10, w = 200, h = 120, layout = Layout.column, spacing = 4, padding = 6, fill = true, scroll = Scroll.vertical)
+for k in 0..12 {
+    ui3.button("i{k}", "Item {k}", parent = "list")
+}
+ui3.scroll_at(60, 60, 2)
+print(ui3.scroll_of(list))
+ui3.scroll_at(60, 60, -10)
+ui3.set_scroll(list, 100)
+ui3.draw()
+i5 := ui3.get("i5")
+ui3.click_at(60, ui3.abs_y(i5.at) + 5)
+print(ui3.clicked(i5), ui3.abs_y(ui3.get("i2").at))
+ui3.next()
+// above the frame, where item 2 reaches but is cut off: nothing
+ui3.click_at(60, 5)
+print(ui3.clicked(ui3.get("i2")))
+ui3.next()
+ui3.click_at(204, 120)
+print(ui3.scroll_of(list))
+ui3.draw()
+print(checksum(ui3.pixels))
+// dropdowns: a click opens the list, a click on a row picks; keys too
+ui4 := Gui(headless = true, width = 320, height = 220)
+size := ui4.dropdown("size", ["Small", "Medium", "Large"], selected = 1, x = 10, y = 10)
+city := ui4.dropdown("city", ["Tel Aviv", "Haifa", "Jerusalem", "Eilat", "Beersheba", "Netanya", "Ashdod"], x = 150, y = 150)
+ui4.click_at(20, 20)
+ui4.next()
+ui4.click_at(20, 38 + 1 + 2 * 24 + 5)
+print(ui4.text_of(size), ui4.value(size), ui4.changed(size))
+ui4.next()
+ui4.focus_on(city)
+for k in ["down", "down", "enter", "down", "enter"] {
+    ui4.key_pressed(k)
+}
+print(ui4.text_of(city), ui4.changed(city))
+ui4.draw()
+print(checksum(ui4.pixels))
+// drawn for a screen at 150%: the same parts, a picture half as big again
+ui5 := Gui(headless = true, width = 260, height = 120, scaling = Scaling.sharp, scale = 150)
+f5 := ui5.frame("f", x = 8, y = 8, layout = Layout.column, spacing = 6, padding = 8, fill = true)
+ui5.label("t", "Sharp שלום ₪5", parent = "f", style = Style.big)
+ui5.checkbox("c", "Ice", true, parent = "f")
+ui5.button("b", "Buy", parent = "f", style = Style.bold)
+ui5.draw()
+print(ui5.pic_w, ui5.pic_h, ui5.width, checksum(ui5.pixels))
+ui5.click_at(30, ui5.abs_y(ui5.get("b").at) + 5)
+print(ui5.clicked(ui5.get("b")))

@@ -1,0 +1,10 @@
+include modules/config
+
+write_file("example_settings.txt", "# made by the example\nname = Noa\nlevel = 3\nsound=off\n")
+c := read_config("example_settings.txt")
+print(c.get("name", "player"), c.get_int("level", 1), c.get("sound", "on"))
+print(c.get("missing", "default"), c.has("level"), c.has("speed"))
+c.set("level", "{c.get_int("level", 1) + 1}")
+c.set("speed", "fast")
+print(c.text())
+delete_file("example_settings.txt")

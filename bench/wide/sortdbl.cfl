@@ -1,0 +1,8 @@
+double[] xs := []
+int.long seed := 9
+for i in 0..1000000 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    xs.add(double(seed) / 1000.0)
+}
+xs.sort()
+print(xs[0], xs[500000], xs[999999])

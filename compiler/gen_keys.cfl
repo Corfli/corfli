@@ -1,0 +1,523 @@
+include gen.cfl
+// Keys: key() and key(ms), linked in only when used.
+//
+// The first key() puts the terminal in key mode: no echo, and no waiting
+// for Enter. It goes back to normal when the program ends however it ends
+// (exit, an error, Ctrl+C), and while input() reads a line. Bytes come from
+// the buffer input() uses. Arrows and the like arrive as escape sequences
+// (on Windows too: the console is asked for VT input). When stdin isn't a
+// terminal, the same bytes are read from it as they are.
+
+
+// How long the rest of an escape sequence may take to come (ms).
+const KEY_GAP_MS := 30
+
+fn at(Mem m, int d) -> Mem {
+    return mem_plus(m, d)
+}
+
+fn Gen.emit_key_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_KEY {
+        self.rt_key()
+    } else if rt_kind(r) == RT_KEYBYTE {
+        self.rt_key_byte()
+    } else if rt_kind(r) == RT_KEYWAIT {
+        self.rt_key_wait()
+    } else if rt_kind(r) == RT_KEYRAW {
+        self.rt_key_raw()
+    } else if rt_kind(r) == RT_KEYRESTORE {
+        self.rt_key_restore()
+    } else {
+        
+    }
+}
+
+fn Gen.rt_key_raw(mut self) {
+    // key mode on (once): flag 1 = on, 2 = stdin isn't a terminal
+    flag := self.bss("key_raw", 8)
+    done := self.a.label()
+    self.a.alui_m(ALU_CMP, flag, 0)
+    self.a.jcc(CC_NE, done)
+    if self.os == OS_LINUX {
+            saved := self.bss("key_termios", 64)
+            tmp := self.bss("termios_tmp", 64)
+            tty := self.a.label()
+            self.a.movi(R_RDI, 0)
+            self.a.movi(R_RSI, 0x5401)
+            self.a.lea(R_RDX, saved)
+            self.sys(16)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, tty)
+            self.a.store_imm(flag, 2)
+            self.a.jmp(done)
+            self.a.bind(tty)
+            self.a.lea(R_RSI, saved)
+            self.a.lea(R_RDI, tmp)
+            self.a.movi(R_RCX, 64)
+            self.a.rep_movsb()
+            // no ICANON, no ECHO; a read gives back as soon as 1 byte is in
+            self.a.load32(R_RAX, at(saved, 12))
+            self.a.alui32(ALU_AND, R_RAX, ~0xA)
+            self.a.store32(at(tmp, 12), R_RAX)
+            self.a.store8_imm(at(tmp, 17 + 5), 0)
+            self.a.store8_imm(at(tmp, 17 + 6), 1)
+            self.a.movi(R_RDI, 0)
+            self.a.movi(R_RSI, 0x5402)
+            self.a.lea(R_RDX, tmp)
+            self.sys(16)
+    } else if self.os == OS_WINDOWS {
+            handles := self.bss("handles", 24)
+            mode := self.bss("key_cmode", 8)
+            console := self.a.label()
+            set := self.a.label()
+            self.a.load(R_RCX, handles)
+            self.a.lea(R_RDX, mode)
+            self.win_call("GetConsoleMode", [])
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, console)
+            self.a.store_imm(flag, 2)
+            self.a.jmp(done)
+            self.a.bind(console)
+            // no line input, no echo, VT sequences for arrows (if the
+            // console can't, without them)
+            self.a.load(R_RCX, handles)
+            self.a.load32(R_RDX, mode)
+            self.a.alui32(ALU_AND, R_RDX, ~6)
+            self.a.alui32(ALU_OR, R_RDX, 0x200)
+            self.win_call("SetConsoleMode", [])
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, set)
+            self.a.load(R_RCX, handles)
+            self.a.load32(R_RDX, mode)
+            self.a.alui32(ALU_AND, R_RDX, ~6)
+            self.win_call("SetConsoleMode", [])
+            self.a.bind(set)
+    }
+    self.a.store_imm(flag, 1)
+    self.on_ctrl_c()
+    self.a.bind(done)
+    self.a.ret()
+}
+
+fn Gen.rt_key_restore(mut self) {
+    // key mode off, if it's on
+    flag := self.bss("key_raw", 8)
+    done := self.a.label()
+    self.a.alui_m(ALU_CMP, flag, 1)
+    self.a.jcc(CC_NE, done)
+    self.a.store_imm(flag, 0)
+    if self.os == OS_LINUX {
+            saved := self.bss("key_termios", 64)
+            self.a.movi(R_RDI, 0)
+            self.a.movi(R_RSI, 0x5402)
+            self.a.lea(R_RDX, saved)
+            self.sys(16)
+    } else if self.os == OS_WINDOWS {
+            handles := self.bss("handles", 24)
+            mode := self.bss("key_cmode", 8)
+            self.a.load(R_RCX, handles)
+            self.a.load32(R_RDX, mode)
+            self.win_call("SetConsoleMode", [])
+    }
+    self.a.bind(done)
+    self.a.ret()
+}
+
+// rdi = ms to wait (0: just look) -> rax = 1 if there's input to read.
+// Waits in the system, so other tasks don't run meanwhile.
+fn Gen.key_ready(mut self) {
+    if self.os == OS_LINUX {
+            // struct pollfd: fd 0, events POLLIN, revents 0
+            pfd := self.bss("key_pollfd", 8)
+            again := self.a.here()
+            yes := self.a.label()
+            out := self.a.label()
+            self.a.movi(R_RAX, 1 << 32)
+            self.a.store(pfd, R_RAX)
+            self.a.mov(R_RDX, R_RDI)
+            self.a.lea(R_RDI, pfd)
+            self.a.movi(R_RSI, 1)
+            self.sys(7)
+            self.a.mov(R_RDI, R_RDX)
+            self.a.alui(ALU_CMP, R_RAX, -4)
+            self.a.jcc(CC_E, again)
+            // input, or an error that the read will see
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, yes)
+            self.a.movi(R_RAX, 0)
+            self.a.jmp(out)
+            self.a.bind(yes)
+            self.a.movi(R_RAX, 1)
+            self.a.bind(out)
+    } else if self.os == OS_WINDOWS {
+            // only a key going down with a letter counts; other console
+            // events (keys going up, the mouse, focus) are taken away
+            handles := self.bss("handles", 24)
+            flag := self.bss("key_raw", 8)
+            rec := self.bss("key_rec", 24)
+            n := self.bss("key_n", 8)
+            yes := self.a.label()
+            no := self.a.label()
+            out := self.a.label()
+            take := self.a.label()
+            self.a.alui_m(ALU_CMP, flag, 1)
+            self.a.jcc(CC_NE, yes)
+            self.a.push(R_RBX)
+            self.a.mov(R_RBX, R_RDI)
+            look := self.a.here()
+            self.a.load(R_RCX, handles)
+            self.a.lea(R_RDX, rec)
+            self.a.movi(R_R8, 1)
+            self.a.lea(R_R9, n)
+            self.win_call("PeekConsoleInputW", [])
+            self.a.load32(R_RAX, n)
+            self.a.test(R_RAX, R_RAX)
+            wait := self.a.label()
+            self.a.jcc(CC_E, wait)
+            // KEY_EVENT, bKeyDown, uChar != 0
+            self.a.load_u16(R_RAX, rec)
+            self.a.alui(ALU_CMP, R_RAX, 1)
+            self.a.jcc(CC_NE, take)
+            self.a.load32(R_RAX, at(rec, 4))
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, take)
+            self.a.load_u16(R_RAX, at(rec, 14))
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, out)
+            // no letter: arrows and the like (when the console doesn't
+            // send VT sequences itself) become the sequence they'd be
+            int[] vks_l := []
+            string[] vks_s := []
+            self.a.load_u16(R_RAX, at(rec, 10))
+            vk_all := [0x26, 0x28, 0x27, 0x25, 0x24, 0x23, 0x21, 0x22, 0x2D, 0x2E]
+            seq_all := ["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b[H", "\x1b[F", "\x1b[5~", "\x1b[6~", "\x1b[2~", "\x1b[3~"]
+            for vk_k in 0..vk_all.len {
+                vk := vk_all[vk_k]
+                seq := seq_all[vk_k]
+                l := self.a.label()
+                self.a.alui(ALU_CMP, R_RAX, vk)
+                self.a.jcc(CC_E, l)
+                vks_l.add(l)
+                vks_s.add(seq)
+            }
+            self.a.jmp(take)
+            inbuf := self.bss("inbuf", RTM_INBUF)
+            pos := self.bss("in_pos", 8)
+            end_ := self.bss("in_end", 8)
+            for vks_k in 0..vks_l.len {
+                l := vks_l[vks_k]
+                seq := vks_s[vks_k]
+                self.a.bind(l)
+                // (the buffer is empty: key() only waits once it is)
+                for k, b in to_bytes(seq) {
+                    self.a.store8_imm(at(inbuf, k), int(b))
+                }
+                self.a.store_imm(pos, 0)
+                self.a.store_imm(end_, blen(seq))
+                self.a.load(R_RCX, handles)
+                self.a.lea(R_RDX, rec)
+                self.a.movi(R_R8, 1)
+                self.a.lea(R_R9, n)
+                self.win_call("ReadConsoleInputW", [])
+                self.a.jmp(out)
+            }
+            self.a.bind(take)
+            self.a.load(R_RCX, handles)
+            self.a.lea(R_RDX, rec)
+            self.a.movi(R_R8, 1)
+            self.a.lea(R_R9, n)
+            self.win_call("ReadConsoleInputW", [])
+            self.a.jmp(look)
+            self.a.bind(wait)
+            self.a.load(R_RCX, handles)
+            self.a.mov(R_RDX, R_RBX)
+            self.win_call("WaitForSingleObject", [])
+            // WAIT_OBJECT_0: something came; a timeout or failure: no key
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, no)
+            self.a.jmp(look)
+            self.a.bind(no)
+            self.a.pop(R_RBX)
+            self.a.movi(R_RAX, 0)
+            end := self.a.label()
+            self.a.jmp(end)
+            self.a.bind(out)
+            self.a.pop(R_RBX)
+            self.a.bind(yes)
+            self.a.movi(R_RAX, 1)
+            self.a.bind(end)
+    }
+}
+
+fn Gen.rt_key_wait(mut self) {
+    // rdi = ms to wait, -1 for as long as it takes -> rax = 1 if there's
+    // input to read, 0 if the time ran out
+    if !self.uses_rt(rt(RT_TASKSPAWN)) {
+        if self.os == OS_WINDOWS {
+            // INFINITE is 0xFFFFFFFF
+            self.a.mov32(R_RDI, R_RDI)
+        }
+        self.key_ready()
+        self.a.ret()
+        return
+    }
+    // with tasks: look, and let the others run a millisecond at a time
+    top := self.a.label()
+    yes := self.a.label()
+    no := self.a.label()
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_R12, R_RDI)
+    self.a.movi(R_RBX, -1)
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_S, top)
+    self.call_rt(rt(RT_CLOCKNS))
+    self.a.imul_i(R_R12, R_R12, 1_000_000)
+    self.a.lea(R_RBX, mmi(R_RAX, R_R12, 1, 0))
+    self.a.bind(top)
+    self.a.movi(R_RDI, 0)
+    self.key_ready()
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, yes)
+    self.a.test(R_RBX, R_RBX)
+    forever := self.a.label()
+    self.a.jcc(CC_S, forever)
+    self.call_rt(rt(RT_CLOCKNS))
+    self.a.alu(ALU_CMP, R_RAX, R_RBX)
+    self.a.jcc(CC_GE, no)
+    self.a.bind(forever)
+    self.a.movi(R_RDI, 1_000_000)
+    self.call_rt(rt(RT_WAITNS))
+    self.a.jmp(top)
+    self.a.bind(no)
+    self.a.movi(R_RAX, 0)
+    out := self.a.label()
+    self.a.jmp(out)
+    self.a.bind(yes)
+    self.a.movi(R_RAX, 1)
+    self.a.bind(out)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_key_byte(mut self) {
+    // rdi = ms to wait, -1 for as long as it takes -> rax = the next byte
+    // of input, or -1 if none came in time (or the input ended)
+    inbuf := self.bss("inbuf", RTM_INBUF)
+    pos := self.bss("in_pos", 8)
+    end := self.bss("in_end", 8)
+    eof := self.bss("in_eof", 8)
+    top := self.a.label()
+    have := self.a.label()
+    none := self.a.label()
+    out := self.a.label()
+    set_eof := self.a.label()
+    self.a.push(R_RBX)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.bind(top)
+    self.a.load(R_RAX, pos)
+    self.a.alu_m(ALU_CMP, R_RAX, end)
+    self.a.jcc(CC_B, have)
+    self.a.alui_m(ALU_CMP, eof, 0)
+    self.a.jcc(CC_NE, none)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_KEYWAIT))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, none)
+    // waiting may have put a key's sequence in the buffer (Windows)
+    self.a.load(R_RAX, pos)
+    self.a.alu_m(ALU_CMP, R_RAX, end)
+    self.a.jcc(CC_B, have)
+    self.call_rt(rt(RT_REFILL))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_LE, set_eof)
+    self.a.store_imm(pos, 0)
+    self.a.store(end, R_RAX)
+    self.a.jmp(top)
+    self.a.bind(set_eof)
+    self.a.store_imm(eof, 1)
+    self.a.bind(none)
+    self.a.movi(R_RAX, -1)
+    self.a.jmp(out)
+    self.a.bind(have)
+    self.a.lea(R_RCX, inbuf)
+    self.a.load_u8(R_RCX, mmi(R_RCX, R_RAX, 1, 0))
+    self.a.inc(R_RAX)
+    self.a.store(pos, R_RAX)
+    self.a.mov(R_RAX, R_RCX)
+    self.a.bind(out)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+// rax, rdx = the literal `s`, then to `out`.
+fn Gen.key_name(mut self, string s, int out) {
+    self.lea_lit(R_RAX, s)
+    self.a.movi(R_RDX, blen(s))
+    self.a.jmp(out)
+}
+
+fn Gen.rt_key(mut self) {
+    // rdi = ms to wait, -1 for as long as it takes -> rax, rdx = the key:
+    // a letter, "up" "down" "left" "right" "enter" "esc" "backspace"
+    // "tab" "delete" "home" "end" "pageup" "pagedown" "insert",
+    // "ctrl+a".."ctrl+z", or "" if none came in time
+    self.flush_out()
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    self.a.alui(ALU_SUB, R_RSP, 16)
+    self.a.mov(R_R12, R_RDI)
+    self.call_rt(rt(RT_KEYRAW))
+    self.a.mov(R_RDI, R_R12)
+    self.call_rt(rt(RT_KEYBYTE))
+    // r12 = the bytes of the key, for the ones that become a string
+    self.a.mov(R_R12, R_RSP)
+    out := self.a.label()
+    esc := self.a.label()
+    ctrl := self.a.label()
+    ascii := self.a.label()
+    empty := self.a.label()
+    multi := self.a.label()
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_S, empty)
+    self.a.mov(R_RBX, R_RAX)
+    int[] names_b := [13, 10, 127, 8, 9, 0]
+    string[] names_s := ["enter", "enter", "backspace", "backspace", "tab", ""]
+    int[] named_l := []
+    string[] named_s := []
+    for nk in 0..names_b.len {
+        l := self.a.label()
+        self.a.alui(ALU_CMP, R_RBX, names_b[nk])
+        self.a.jcc(CC_E, l)
+        named_l.add(l)
+        named_s.add(names_s[nk])
+    }
+    self.a.alui(ALU_CMP, R_RBX, 27)
+    self.a.jcc(CC_E, esc)
+    self.a.alui(ALU_CMP, R_RBX, 27)
+    self.a.jcc(CC_B, ctrl)
+    self.a.alui(ALU_CMP, R_RBX, 32)
+    self.a.jcc(CC_B, empty)
+    self.a.alui(ALU_CMP, R_RBX, 0x80)
+    self.a.jcc(CC_AE, multi)
+    // one ASCII letter
+    self.a.bind(ascii)
+    self.a.store8(mm(R_R12, 0), R_RBX)
+    self.a.mov(R_RDI, R_R12)
+    self.a.movi(R_RSI, 1)
+    self.call_rt(rt(RT_STRDUP))
+    self.a.jmp(out)
+    // ctrl+a .. ctrl+z
+    self.a.bind(ctrl)
+    for k, c in to_bytes("ctrl+") {
+        self.a.store8_imm(mm(R_R12, k), int(c))
+    }
+    self.a.alui(ALU_ADD, R_RBX, 97 - 1)
+    self.a.store8(mm(R_R12, 5), R_RBX)
+    self.a.mov(R_RDI, R_R12)
+    self.a.movi(R_RSI, 6)
+    self.call_rt(rt(RT_STRDUP))
+    self.a.jmp(out)
+    // a letter in UTF-8: the lead byte says how many bytes follow
+    self.a.bind(multi)
+    self.a.store8(mm(R_R12, 0), R_RBX)
+    self.a.movi(R_R13, 1)
+    three := self.a.label()
+    four := self.a.label()
+    more := self.a.label()
+    got := self.a.label()
+    self.a.alui(ALU_CMP, R_RBX, 0xE0)
+    self.a.jcc(CC_AE, three)
+    self.a.movi(R_RBX, 2)
+    self.a.jmp(more)
+    self.a.bind(three)
+    self.a.alui(ALU_CMP, R_RBX, 0xF0)
+    self.a.jcc(CC_AE, four)
+    self.a.movi(R_RBX, 3)
+    self.a.jmp(more)
+    self.a.bind(four)
+    self.a.movi(R_RBX, 4)
+    self.a.bind(more)
+    self.a.alu(ALU_CMP, R_R13, R_RBX)
+    self.a.jcc(CC_AE, got)
+    self.a.movi(R_RDI, KEY_GAP_MS)
+    self.call_rt(rt(RT_KEYBYTE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_S, got)
+    self.a.store8(mmi(R_R12, R_R13, 1, 0), R_RAX)
+    self.a.inc(R_R13)
+    self.a.jmp(more)
+    self.a.bind(got)
+    self.a.mov(R_RDI, R_R12)
+    self.a.mov(R_RSI, R_R13)
+    self.call_rt(rt(RT_STRDUP))
+    self.a.jmp(out)
+    // esc alone, or ESC [ x / ESC O x / ESC [ n ~
+    self.a.bind(esc)
+    just_esc := self.a.label()
+    self.a.movi(R_RDI, KEY_GAP_MS)
+    self.call_rt(rt(RT_KEYBYTE))
+    self.a.alui(ALU_CMP, R_RAX, 91)
+    csi := self.a.label()
+    self.a.jcc(CC_E, csi)
+    self.a.alui(ALU_CMP, R_RAX, 79)
+    self.a.jcc(CC_NE, just_esc)
+    self.a.bind(csi)
+    self.a.movi(R_RDI, KEY_GAP_MS)
+    self.call_rt(rt(RT_KEYBYTE))
+    int[] seq_l := []
+    string[] seq_s := []
+    b_all := [65, 66, 67, 68, 72, 70]
+    name_all := ["up", "down", "right", "left", "home", "end"]
+    for b_k in 0..b_all.len {
+        b := b_all[b_k]
+        name := name_all[b_k]
+        l := self.a.label()
+        self.a.alui(ALU_CMP, R_RAX, b)
+        self.a.jcc(CC_E, l)
+        seq_l.add(l)
+        seq_s.add(name)
+    }
+    // a number then ~ (more bytes, like ;5 for ctrl, are skipped)
+    self.a.mov(R_RBX, R_RAX)
+    self.a.alui(ALU_SUB, R_RAX, 48)
+    self.a.alui(ALU_CMP, R_RAX, 9)
+    self.a.jcc(CC_A, just_esc)
+    skip := self.a.here()
+    self.a.movi(R_RDI, KEY_GAP_MS)
+    self.call_rt(rt(RT_KEYBYTE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_S, just_esc)
+    self.a.alui(ALU_CMP, R_RAX, 126)
+    self.a.jcc(CC_NE, skip)
+    b2_all := [49, 50, 51, 52, 53, 54, 55, 56]
+    name2_all := ["home", "insert", "delete", "end", "pageup", "pagedown", "home", "end"]
+    for b_k in 0..b2_all.len {
+        b := b2_all[b_k]
+        name := name2_all[b_k]
+        l := self.a.label()
+        self.a.alui(ALU_CMP, R_RBX, b)
+        self.a.jcc(CC_E, l)
+        seq_l.add(l)
+        seq_s.add(name)
+    }
+    self.a.bind(just_esc)
+    self.key_name("esc", out)
+    seq_l.extend(named_l)
+    seq_s.extend(named_s)
+    for sk in 0..seq_l.len {
+        self.a.bind(seq_l[sk])
+        self.key_name(seq_s[sk], out)
+    }
+    self.a.bind(empty)
+    self.key_name("", out)
+    self.a.bind(out)
+    self.a.alui(ALU_ADD, R_RSP, 16)
+    for r in [R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+

@@ -1,0 +1,561 @@
+include files.cfl
+
+// Folders, files and the terminal for the corfli tool (what main.rs gets
+// from std::fs and std::io), over the system's own calls: Linux system
+// calls, or the Windows API.
+
+// ---------- text the system takes ----------
+
+// UTF-8 ending with a 0 (Linux paths).
+fn cstr(string s) -> byte[] {
+    b := to_bytes(s)
+    b.add(0)
+    return b
+}
+
+// UTF-16 ending with a 0 (Windows paths).
+fn wstr(string s) -> byte[] {
+    byte[] out := []
+    for c in s.chars() {
+        v := int(c)
+        if v >= 0x10000 {
+            v -= 0x10000
+            hi := 0xD800 + (v >> 10)
+            lo := 0xDC00 + (v & 0x3FF)
+            out.add(byte(hi & 255))
+            out.add(byte(hi >> 8))
+            out.add(byte(lo & 255))
+            out.add(byte(lo >> 8))
+        } else {
+            out.add(byte(v & 255))
+            out.add(byte(v >> 8))
+        }
+    }
+    out.add(0)
+    out.add(0)
+    return out
+}
+
+// The UTF-16 text at byte `at` of b, up to a 0 (or `units` of it).
+fn from_wide(byte[] b, int at, int units) -> string {
+    s := ""
+    k := at
+    n := 0
+    while k + 1 < b.len and (units < 0 or n < units) {
+        v := int(b[k]) | int(b[k + 1]) << 8
+        if v == 0 and units < 0 {
+            break
+        }
+        k += 2
+        n += 1
+        if v >= 0xD800 and v < 0xDC00 and k + 1 < b.len {
+            lo := int(b[k]) | int(b[k + 1]) << 8
+            k += 2
+            n += 1
+            v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+        }
+        s += "{char(v)}"
+    }
+    return s
+}
+
+priv fn le32(byte[] b, int at) -> int.long {
+    return int.long(b[at]) | int.long(b[at + 1]) << 8 | int.long(b[at + 2]) << 16 | int.long(b[at + 3]) << 24
+}
+
+// ---------- paths ----------
+
+// The folder the program was started in.
+fn cwd() -> string {
+    byte[] buf := [byte(0)].repeat(8192)
+    if os == "windows" {
+        n := unsafe win("GetCurrentDirectoryW", 4096, unsafe memory(buf))
+        return from_wide(buf, 0, int(n))
+    }
+    n := unsafe sys(79, unsafe memory(buf), 8192, 0, 0, 0)
+    if n <= 0 {
+        return "."
+    }
+    return from_bytes(buf, 0, int(n) - 1)
+}
+
+// 0: nothing there, 1: a file, 2: a folder.
+fn path_kind(string p) -> int {
+    if os == "windows" {
+        w := wstr(p)
+        a := unsafe win("GetFileAttributesW", unsafe memory(w))
+        if a == 0xFFFFFFFF or a < 0 {
+            return 0
+        }
+        if a & 0x10 != 0 {
+            return 2
+        }
+        return 1
+    }
+    c := cstr(p)
+    byte[] st := [byte(0)].repeat(144)
+    // newfstatat(AT_FDCWD, path, &st, 0)
+    r := unsafe sys(262, -100, unsafe memory(c), unsafe memory(st), 0, 0)
+    if r != 0 {
+        return 0
+    }
+    mode := le32(st, 24) & 0o170000
+    if mode == 0o040000 {
+        return 2
+    }
+    return 1
+}
+
+
+
+
+// The folder a path is in ("" for a bare name).
+fn path_dir(string p) -> string {
+    i := p.len - 1
+    while i >= 0 {
+        c := p[i]
+        if c == '/' or c == '\\' {
+            if i == 0 {
+                return "/"
+            }
+            return p.slice(0, i)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+// The last part of a path.
+fn path_name(string p) -> string {
+    i := p.len - 1
+    while i >= 0 {
+        c := p[i]
+        if c == '/' or c == '\\' {
+            return p.slice(i + 1, p.len)
+        }
+        i -= 1
+    }
+    return p
+}
+
+// A file's name without what follows its last dot.
+fn path_stem(string p) -> string {
+    n := path_name(p)
+    i := n.len - 1
+    while i > 0 {
+        if n[i] == '.' {
+            return n.slice(0, i)
+        }
+        i -= 1
+    }
+    return n
+}
+
+// What follows the last dot of a file's name ("" for none).
+fn path_ext(string p) -> string {
+    n := path_name(p)
+    i := n.len - 1
+    while i > 0 {
+        if n[i] == '.' {
+            return n.slice(i + 1, n.len)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+// ---------- making and removing ----------
+
+fn make_dir(string p) -> bool {
+    if os == "windows" {
+        w := wstr(p)
+        return unsafe win("CreateDirectoryW", unsafe memory(w), 0) != 0 or is_dir(p)
+    }
+    c := cstr(p)
+    r := unsafe sys(83, unsafe memory(c), 0o755, 0, 0, 0)
+    // (-17: it's there already)
+    return r == 0 or (r == -17 and is_dir(p))
+}
+
+// Makes the folder and the ones it's in, as needed.
+fn make_dirs(string p) -> bool {
+    if p == "" or is_dir(p) {
+        return true
+    }
+    up := path_dir(p)
+    if up != "" and up != p and !is_dir(up) {
+        if !make_dirs(up) {
+            return false
+        }
+    }
+    return make_dir(p)
+}
+
+// The names in a folder (not . and ..), and which of them are folders.
+fn list_dir(string p) -> (string[], bool[]) {
+    string[] names := []
+    bool[] dirs := []
+    if os == "windows" {
+        w := wstr(path_join(p, "*"))
+        byte[] fd := [byte(0)].repeat(600)
+        h := unsafe win("FindFirstFileW", unsafe memory(w), unsafe memory(fd))
+        if h == -1 {
+            return names, dirs
+        }
+        while true {
+            name := from_wide(fd, 44, -1)
+            if name != "." and name != ".." {
+                names.add(name)
+                dirs.add(le32(fd, 0) & 0x10 != 0)
+            }
+            if unsafe win("FindNextFileW", h, unsafe memory(fd)) == 0 {
+                break
+            }
+        }
+        unsafe win("FindClose", h)
+        return names, dirs
+    }
+    c := cstr(p)
+    // open(path, O_RDONLY | O_DIRECTORY)
+    fd := unsafe sys(2, unsafe memory(c), 0o200000, 0, 0, 0)
+    if fd < 0 {
+        return names, dirs
+    }
+    byte[] buf := [byte(0)].repeat(32768)
+    while true {
+        n := unsafe sys(217, fd, unsafe memory(buf), 32768, 0, 0)
+        if n <= 0 {
+            break
+        }
+        at := 0
+        while at < int(n) {
+            reclen := int(buf[at + 16]) | int(buf[at + 17]) << 8
+            kind := int(buf[at + 18])
+            e := at + 19
+            while buf[e] != 0 {
+                e += 1
+            }
+            name := from_bytes(buf, at + 19, e)
+            if name != "." and name != ".." {
+                names.add(name)
+                isdir := kind == 4
+                if kind == 0 {
+                    isdir = is_dir(path_join(p, name))
+                }
+                dirs.add(isdir)
+            }
+            at += reclen
+        }
+    }
+    unsafe sys(3, fd, 0, 0, 0, 0)
+    return names, dirs
+}
+
+fn remove_dir(string p) -> bool {
+    if os == "windows" {
+        w := wstr(p)
+        return unsafe win("RemoveDirectoryW", unsafe memory(w)) != 0
+    }
+    c := cstr(p)
+    return unsafe sys(84, unsafe memory(c), 0, 0, 0, 0) == 0
+}
+
+fn remove_one_file(string p) -> bool {
+    if os == "windows" {
+        w := wstr(p)
+        return unsafe win("DeleteFileW", unsafe memory(w)) != 0
+    }
+    c := cstr(p)
+    return unsafe sys(87, unsafe memory(c), 0, 0, 0, 0) == 0
+}
+
+// A folder and everything in it.
+fn remove_tree(string p) -> bool {
+    names, dirs := list_dir(p)
+    for k, n in names {
+        q := path_join(p, n)
+        if dirs[k] {
+            if !remove_tree(q) {
+                return false
+            }
+        } else if !remove_one_file(q) {
+            return false
+        }
+    }
+    return remove_dir(p)
+}
+
+fn rename_path(string from, string dest) -> bool {
+    if os == "windows" {
+        a := wstr(from)
+        b := wstr(dest)
+        // MOVEFILE_REPLACE_EXISTING
+        return unsafe win("MoveFileExW", unsafe memory(a), unsafe memory(b), 1) != 0
+    }
+    a := cstr(from)
+    b := cstr(dest)
+    return unsafe sys(82, unsafe memory(a), unsafe memory(b), 0, 0, 0) == 0
+}
+
+// Every .cfl file in a folder and the folders in it, but not out/ or hidden
+// folders, sorted (main.rs cfl_files).
+fn cfl_files(string dir) -> string[] {
+    string[] out := []
+    string[] todo := [dir]
+    while todo.len > 0 {
+        d := todo.pop()
+        names, dirs := list_dir(d)
+        for k, n in names {
+            q := path_join(d, n)
+            if dirs[k] {
+                if !n.starts_with(".") and n != "out" {
+                    todo.add(q)
+                }
+            } else if path_ext(n) == "cfl" {
+                out.add(q)
+            }
+        }
+    }
+    out.sort()
+    return out
+}
+
+// ---------- the program itself and the terminal ----------
+
+// Where this program's own file is.
+fn exe_path() -> string {
+    byte[] buf := [byte(0)].repeat(8192)
+    if os == "windows" {
+        n := unsafe win("GetModuleFileNameW", 0, unsafe memory(buf), 4096)
+        return from_wide(buf, 0, int(n))
+    }
+    link := cstr("/proc/self/exe")
+    n := unsafe sys(89, unsafe memory(link), unsafe memory(buf), 8192, 0, 0)
+    if n <= 0 {
+        return ""
+    }
+    return from_bytes(buf, 0, int(n))
+}
+
+// ---------- the environment ----------
+
+// An environment variable: whether it's set, and its value.
+fn env_get(string name) -> (bool, string) {
+    if os == "web" {
+        return false, ""
+    }
+    if os == "windows" {
+        w := wstr(name)
+        byte[] buf := [byte(0)].repeat(65536)
+        n := int(unsafe win("GetEnvironmentVariableW", unsafe memory(w), unsafe memory(buf), 32768) & 0xFFFFFFFF)
+        // (0: not set, or set to nothing: the same here)
+        if n == 0 or n > 32767 {
+            return false, ""
+        }
+        return true, from_wide(buf, 0, n)
+    }
+    got := try read_bytes("/proc/self/environ")
+    if got == none {
+        return false, ""
+    }
+    b := got.value
+    key := to_bytes(name + "=")
+    start := 0
+    for i in 0..b.len + 1 {
+        if i == b.len or b[i] == 0 {
+            if i - start >= key.len {
+                same := true
+                for k in 0..key.len {
+                    if b[start + k] != key[k] {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    return true, from_bytes(b, start + key.len, i)
+                }
+            }
+            start = i + 1
+        }
+    }
+    return false, ""
+}
+
+fn env_set(string name) -> bool {
+    set, v := env_get(name)
+    return set
+}
+
+fn env_var(string name) -> string {
+    set, v := env_get(name)
+    return v
+}
+
+// CORFLI_TIME=1: how long each stage of a build took, on stderr. It also
+// carries how many threads a build may use (-j, CORFLI_JOBS; 0 or 1: one).
+struct Stages {
+    bool on
+    int.long last
+    int jobs
+    // the CPU the program is for, as `arch` says it ("": x86_64)
+    string arch
+    // `corfli build`, with nothing to do after the file is written: the
+    // file's path, the start of the line that reports it, and when the
+    // build began (see finish_build)
+    string final_out
+    string final_head
+    int.long final_t0
+}
+
+fn secs_since(int.long t0) -> string {
+    ms := (clock() - t0) / 10000000
+    whole := ms / 100
+    frac := ms % 100
+    if frac < 10 {
+        return "{whole}.0{frac}s"
+    }
+    return "{whole}.{frac}s"
+}
+
+// The end of a plain `corfli build`, called while everything the build made
+// is still there: the file is written, the line printed, and the compiler
+// leaves. Returning first would hand every function, instruction and
+// expression back to the allocator one by one (6% of a build) for nothing.
+fn finish_build(mut Stages st, byte[] bytes) {
+    // (the compiler in a web page writes no files: nothing of this is in it)
+    if os == "web" {
+        return
+    }
+    if st.final_out == "" {
+        return
+    }
+    st.mark("runtime and file")
+    if file_exists(st.final_out) {
+        delete_file(st.final_out)
+    }
+    write_bytes(st.final_out, bytes, runnable = true)
+    eprintln("{st.final_head}  {bytes.len} bytes  ({secs_since(st.final_t0)})")
+    exit(0)
+}
+
+fn stages_new() -> Stages {
+    jobs := cores()
+    v := env_var("CORFLI_JOBS")
+    if v != "" and v.is_int() and int(v) > 0 {
+        jobs = int(v)
+    }
+    return Stages(on = env_set("CORFLI_TIME"), jobs = jobs)
+}
+
+fn Stages.mark(mut self, string name) {
+    if !self.on {
+        return
+    }
+    now := clock()
+    if self.last != 0 {
+        tenths := (now - self.last + 50000) / 100000
+        text := "{tenths / 10}.{tenths % 10}"
+        while text.len < 8 {
+            text = " " + text
+        }
+        eprintln("  {text} ms  {name}")
+    }
+    self.last = now
+}
+
+// ---------- Windows: files' times, programs started on their own ----------
+
+priv fn le64(byte[] b, int at) -> int.long {
+    return le32(b, at) | (le32(b, at + 4) << 32)
+}
+
+// Seconds since the file last changed (-1: can't tell). Windows only.
+fn file_age_secs(string p) -> int.long {
+    if os != "windows" {
+        return -1
+    }
+    w := wstr(p)
+    byte[] data := [byte(0)].repeat(40)
+    if unsafe win("GetFileAttributesExW", unsafe memory(w), 0, unsafe memory(data)) & 0xFFFFFFFF == 0 {
+        return -1
+    }
+    byte[] now := [byte(0)].repeat(8)
+    unsafe win("GetSystemTimeAsFileTime", unsafe memory(now))
+    t := le64(data, 20)
+    n := le64(now, 0)
+    if n < t {
+        return -1
+    }
+    return (n - t) / 10000000
+}
+
+// Starts a program that goes on by itself, with no console (Windows only).
+fn spawn_detached(string cmd) -> bool {
+    if os != "windows" {
+        return false
+    }
+    w := wstr(cmd)
+    byte[] si := [byte(0)].repeat(104)
+    si[0] = 104
+    byte[] pi := [byte(0)].repeat(24)
+    // (8: DETACHED_PROCESS)
+    r := unsafe win("CreateProcessW", 0, unsafe memory(w), 0, 0, 0, 8, 0, 0, unsafe memory(si), unsafe memory(pi)) & 0xFFFFFFFF
+    if r == 0 {
+        return false
+    }
+    unsafe win("CloseHandle", le64(pi, 0))
+    unsafe win("CloseHandle", le64(pi, 8))
+    return true
+}
+
+// Is the error output a terminal (so it can be in color)?
+fn stderr_is_terminal() -> bool {
+    byte[] buf := [byte(0)].repeat(64)
+    if os == "windows" {
+        h := unsafe win("GetStdHandle", -12)
+        return unsafe win("GetConsoleMode", h, unsafe memory(buf)) != 0
+    }
+    // ioctl(2, TCGETS)
+    return unsafe sys(16, 2, 0x5401, unsafe memory(buf), 0, 0) == 0
+}
+
+// Writes text to the error output (stderr), as Rust's eprint!.
+fn eprint(string s) {
+    if os == "web" {
+        // (no error output of its own there: with what's printed)
+        if s.ends_with("\n") {
+            print(s.slice(0, s.len - 1))
+        } else if s != "" {
+            print(s)
+        }
+        return
+    }
+    if os == "windows" {
+        h := unsafe win("GetStdHandle", -12)
+        byte[] mode := [byte(0)].repeat(8)
+        byte[] done := [byte(0)].repeat(8)
+        if unsafe win("GetConsoleMode", h, unsafe memory(mode)) != 0 {
+            w := wstr(s)
+            unsafe win("WriteConsoleW", h, unsafe memory(w), w.len / 2 - 1, unsafe memory(done), 0)
+        } else {
+            b := to_bytes(s)
+            if b.len > 0 {
+                unsafe win("WriteFile", h, unsafe memory(b), b.len, unsafe memory(done), 0)
+            }
+        }
+        return
+    }
+    b := to_bytes(s)
+    at := 0
+    while at < b.len {
+        n := unsafe sys(1, 2, unsafe memory(b) + at, b.len - at, 0, 0)
+        if n <= 0 {
+            break
+        }
+        at += int(n)
+    }
+}
+
+fn eprintln(string s) {
+    eprint(s + "\n")
+}

@@ -1,0 +1,91 @@
+// corinst's packer, ready to run: makes the .pak an installer is built
+// around.
+//
+//   corfli run modules/corinst/pack.cfl -- -o app.pak [--version 1.0]
+//       [--name "App"] [--publisher "You"] [--icon app.ico] what...
+//
+// Each `what` is a file (it goes in under its own name) or a folder (what's
+// in it goes in at the top); `inside=from` puts it under another name:
+// `bin/app.exe=out/app.exe`, `docs=manual`.
+
+include corinst.cfl
+
+fn pack_usage() {
+    print("usage: corfli run modules/corinst/pack.cfl -- -o app.pak [--version V] [--name N] [--publisher P] [--icon x.ico] what...")
+    print("  what: a file, a folder (its contents), or inside=from")
+}
+
+out := ""
+p := Pack()
+string[] what := []
+i := 0
+while i < args.len {
+    a := args[i]
+    i += 1
+    has_next := i < args.len
+    if (a == "-o" or a == "--out") and has_next {
+        out = args[i]
+        i += 1
+    } else if a == "--version" and has_next {
+        p.set("version", args[i])
+        i += 1
+    } else if a == "--name" and has_next {
+        p.set("name", args[i])
+        i += 1
+    } else if a == "--publisher" and has_next {
+        p.set("publisher", args[i])
+        i += 1
+    } else if a == "--icon" and has_next {
+        if !p.icon(args[i]) {
+            print("pack: {p.error}")
+            exit(1)
+        }
+        i += 1
+    } else if a == "-h" or a == "--help" {
+        pack_usage()
+        exit(0)
+    } else if a.starts_with("-") {
+        print("pack: don't know {a}")
+        pack_usage()
+        exit(1)
+    } else {
+        what.add(a)
+    }
+}
+if out == "" or what.len == 0 {
+    pack_usage()
+    exit(1)
+}
+for w in what {
+    inside := ""
+    from := w
+    eq := w.find("=")
+    if eq > 0 {
+        inside = w.slice(0, eq)
+        from = w.slice(eq + 1, w.len)
+    }
+    ok := false
+    if ci_kind(from) == 2 {
+        ok = p.add_folder(inside, from)
+    } else {
+        if inside == "" {
+            inside = ci_name(from)
+        }
+        ok = p.add(inside, from)
+    }
+    if !ok {
+        print("pack: {p.error}")
+        exit(1)
+    }
+}
+if !p.save(out) {
+    print("pack: {p.error}")
+    exit(1)
+}
+files := 0
+for f in p.files {
+    if !f.folder and !f.setup_only {
+        files += 1
+    }
+}
+print("  packed {files} files ({ci_size_text(p.size())}) into {out} ({ci_size_text(ci_size(out))})")

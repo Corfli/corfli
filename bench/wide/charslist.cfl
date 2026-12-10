@@ -1,0 +1,8 @@
+s := "héllo wörld, ünïcode text! ".repeat(20000)
+total := 0
+for r in 0..20 {
+    cs := s.chars()
+    total += cs.len
+    if cs[3] == 'l' { total++ }
+}
+print(total)

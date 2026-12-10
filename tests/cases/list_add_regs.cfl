@@ -1,0 +1,99 @@
+// Loops that add to lists (the length and room are kept in registers):
+// every item size, concat, comprehensions with and without a filter, two
+// lists at once, .len read inside the loop, break, mut lists, globals.
+G := [1, 2]
+
+fn grow(mut int[] xs, int n) {
+    for i in 0..n {
+        xs.add(i * i)
+        if xs.len % 7 == 0 {
+            xs.add(-1)
+        }
+    }
+}
+
+fn add_glob(int n) {
+    for i in 0..n {
+        G.add(i + G.len)
+    }
+}
+
+fn sum(int[] xs) -> int.long {
+    int.long t := 0
+    for x in xs {
+        t += x
+    }
+    return t
+}
+
+byte[] bs := []
+int.short[] ss := []
+int.long[] ls := []
+double[] ds := []
+bool[] fs := []
+char[] cs := []
+for i in 0..300 {
+    bs.add(byte(i % 256))
+    ss.add(int.short(i * 100 - 15000))
+    ls.add(int.long(i) * 10000000000)
+    ds.add(double(i) / 4)
+    fs.add(i % 3 == 0)
+    cs.add(char(65 + i % 26))
+}
+print(bs.len, bs[0], bs[255], bs[299], ss[0], ss[299], ls[299], ds[299], fs[3], fs[4], cs[27])
+a := [0].repeat(0)
+for i in 0..1000 {
+    a.add(i * 3 - 500)
+}
+b := a + a
+c := [x * 2 for x in a]
+d := [x for x in a if x % 2 == 0]
+e := [x for x in 0..50 if x % 7 != 3]
+print(b.len, sum(b), c.len, sum(c), d.len, sum(d), e.len, sum(e), b[1000], c[999], d[0])
+// two lists, one read inside the loop
+int[] p := []
+int[] q := []
+for i in 0..500 {
+    p.add(i)
+    if i % 3 == 0 {
+        q.add(p.len + q.len)
+    }
+    if p.len > 400 and i % 50 == 0 {
+        p.add(p[p.len - 1] * 2)
+    }
+}
+print(p.len, sum(p), q.len, sum(q))
+// break out half way, and an empty start
+int[] r := []
+for i in 0..1000 {
+    if i == 77 {
+        break
+    }
+    r.add(i)
+}
+print(r.len, sum(r))
+grow(r, 100)
+print(r.len, sum(r))
+add_glob(300)
+print(G.len, sum(G))
+// while loop, and a list made again each round
+int.long tot := 0
+k := 0
+while k < 40 {
+    int[] w := []
+    j := 0
+    while j < k * 5 {
+        w.add(j + k)
+        j += 1
+    }
+    tot += sum(w) + w.len
+    k += 1
+}
+print(tot)
+// concat of other kinds
+s1 := ["a", "bb"] + ["ccc"]
+f1 := [1.5, 2.5] + ds
+b1 := bs + bs
+print(s1, f1.len, f1[2], b1.len, b1[300 + 255])
+strs := ["{i}" for i in 0..20 if i % 4 == 1]
+print(strs)

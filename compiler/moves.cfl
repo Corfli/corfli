@@ -1,0 +1,1295 @@
+// Moves instead of copies (moves.rs). Strings, lists and structs are
+// values: putting one somewhere else copies it. When the variable it comes
+// from is never read again, the copy is wasted work: the value can just be
+// handed over, and the variable left empty.
+//
+// This pass finds those places: a read of a local variable where the value
+// will be owned by something else, that is the variable's only mention in
+// its statement, with no read after it before the variable is given a new
+// value or ends. Such a `Load` becomes a `Take`.
+//
+// Left alone: parameters and globals (not ours to empty), and a variable
+// inside the block where something borrows from it (a `for x in v` item,
+// a switch case's names): after that block it can be handed over again.
+//
+// One more: `e = Wrap(e)`, a `mut` parameter given a new value made around
+// its old one. The old value moves into the new one.
+include ir.cfl
+include effects.cfl
+
+// ---------- the variables a piece of code mentions ----------
+
+// Every variable e mentions, once for each mention, in order.
+fn vars_of(TExpr e, mut int[] out) {
+    switch e.kind {
+        case Load(p): out.add(ref_key(place_var(p)))
+        case Take(p): out.add(ref_key(place_var(p)))
+        case TakeField(p, sid, i): out.add(ref_key(place_var(p)))
+        case Await(p): out.add(ref_key(place_var(p)))
+        case AwaitAll(p): out.add(ref_key(place_var(p)))
+        case TaskDone(p): out.add(ref_key(place_var(p)))
+        case Address(p): out.add(ref_key(place_var(p)))
+        case Unary(op, a): vars_of(a, out)
+        case Cast(a): vars_of(a, out)
+        case StrLen(a): vars_of(a, out)
+        case OptValue(a): vars_of(a, out)
+        case Exit(a): vars_of(a, out)
+        case Wait(a, how): vars_of(a, out)
+        case Key(a): vars_of(a, out)
+        case Binary(op, a, b):
+            vars_of(a, out)
+            vars_of(b, out)
+        case StrEq(a, b):
+            vars_of(a, out)
+            vars_of(b, out)
+        case StrAt(a, b):
+            vars_of(a, out)
+            vars_of(b, out)
+        case StrDecode(a, b):
+            vars_of(a, out)
+            vars_of(b, out)
+        case StrNext(a, b):
+            vars_of(a, out)
+            vars_of(b, out)
+        case OptOr(a, b):
+            vars_of(a, out)
+            vars_of(b, out)
+        case RandRange(a, b):
+            vars_of(a, out)
+            vars_of(b, out)
+        case Call(f, args): args_vars(args, out)
+        case Spawn(f, args): args_vars(args, out)
+        case Thread(f, args): args_vars(args, out)
+        case Concat(ps): pieces_vars(ps, out)
+        case Method(m, xs): exprs_vars(xs, out)
+        case ListLit(xs): exprs_vars(xs, out)
+        case StructNew(id, xs): exprs_vars(xs, out)
+        case File(op, xs): exprs_vars(xs, out)
+        case Index(a, b):
+            vars_of(a, out)
+            vars_of(b, out)
+        case ListLen(a): vars_of(a, out)
+        case Parse(a): vars_of(a, out)
+        case Field(a, i): vars_of(a, out)
+        case ListPop(s): slot_vars(s, out)
+        case ListRemove(s, i):
+            slot_vars(s, out)
+            vars_of(i, out)
+        case Input(prompt, has_place, place, hidden):
+            pieces_vars(prompt, out)
+            if has_place {
+                out.add(ref_key(place_var(place)))
+            }
+        default:
+    }
+}
+
+fn exprs_vars(TExpr[] xs, mut int[] out) {
+    for x in xs {
+        vars_of(x, out)
+    }
+}
+
+fn args_vars(TArg[] args, mut int[] out) {
+    for a in args {
+        switch a {
+            case Val(v): vars_of(v, out)
+            case Ref(p, sp): out.add(ref_key(place_var(p)))
+        }
+    }
+}
+
+fn pieces_vars(Piece[] ps, mut int[] out) {
+    for p in ps {
+        switch p {
+            case Value(v): vars_of(v, out)
+            default:
+        }
+    }
+}
+
+fn slot_vars(Slot s, mut int[] out) {
+    out.add(ref_key(place_var(s.root)))
+    slot_index_vars(s, out)
+}
+
+fn slot_index_vars(Slot s, mut int[] out) {
+    for step in s.path {
+        switch step {
+            case ItemStep(i): vars_of(i, out)
+            default:
+        }
+    }
+}
+
+// Every variable the statements mention.
+fn stmts_vars(TStmt[] ss, mut int[] out) {
+    for s in ss {
+        stmt_vars(s, out)
+    }
+}
+
+fn stmt_vars(TStmt s, mut int[] out) {
+    switch s {
+        case Decl(r, e):
+            out.add(ref_key(r))
+            vars_of(e, out)
+        case Replace(r, e):
+            out.add(ref_key(r))
+            vars_of(e, out)
+        case Assign(p, e, sp):
+            out.add(ref_key(place_var(p)))
+            vars_of(e, out)
+        case OpAssign(p, op, e, sp):
+            out.add(ref_key(place_var(p)))
+            vars_of(e, out)
+        case IncDec(p, up, sp): out.add(ref_key(place_var(p)))
+        case Do(e): vars_of(e, out)
+        case ReturnStmt(e):
+            if e != none {
+                vars_of(e.value, out)
+            }
+        case IfStmt(arms, els):
+            for a in arms {
+                vars_of(a.cond, out)
+                stmts_vars(a.body, out)
+            }
+            if els.present {
+                stmts_vars(els.stmts, out)
+            }
+        case WhileStmt(c, b):
+            vars_of(c, out)
+            stmts_vars(b, out)
+        case ForStmt(fl):
+            out.add(ref_key(fl.var))
+            vars_of(fl.start, out)
+            vars_of(fl.end, out)
+            stmts_vars(fl.body, out)
+        case SwitchStmt(subject, cases, dflt):
+            if subject != none {
+                vars_of(subject.value, out)
+            }
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e): vars_of(e, out)
+                        default:
+                    }
+                }
+                stmts_vars(c.body, out)
+            }
+            if dflt.present {
+                stmts_vars(dflt.stmts, out)
+            }
+        case Destroy(r, ty, sp): out.add(ref_key(r))
+        case Print(ps): pieces_vars(ps, out)
+        case Assert(c, ps):
+            vars_of(c, out)
+            pieces_vars(ps, out)
+        case ListAdd(sl, v):
+            slot_vars(sl, out)
+            vars_of(v, out)
+        case SetField(sl, op, v, sp):
+            slot_vars(sl, out)
+            vars_of(v, out)
+        case ListClear(sl): slot_vars(sl, out)
+        case ListInsert(sl, index, value, sp):
+            slot_vars(sl, out)
+            vars_of(index, out)
+            vars_of(value, out)
+        default:
+    }
+}
+
+// `s += ...` (and `s = s + ...`): an assignment to a string variable of
+// its own string with more added, where nothing added reads it (ir.rs).
+fn is_self_append(int.long p, TExpr e) -> bool {
+    switch e.kind {
+        case Concat(ps):
+            if ps.len == 0 {
+                return false
+            }
+            switch ps[0] {
+                case Value(first):
+                    switch first.kind {
+                        case Load(q):
+                            if q != p {
+                                return false
+                            }
+                        default: return false
+                    }
+                default: return false
+            }
+            key := ref_key(place_var(p))
+            for k in 1..ps.len {
+                switch ps[k] {
+                    case Value(v):
+                        if mentions(v, key) {
+                            return false
+                        }
+                    default:
+                }
+            }
+            return true
+        default: return false
+    }
+}
+
+// `s += ...` reads s before the pieces: a function called in them that can
+// change s (a global, or a mut parameter's variable, which may be one)
+// would leave s's old block freed under the append. True if one can; that
+// assignment builds a new string instead.
+fn append_rest_writes(Writes[] w, int.long p, TExpr e) -> bool {
+    k := ref_key(place_var(p))
+    g := -1
+    if key_is_global(k) {
+        g = key_index(k)
+    } else if !place_is_deref(p) {
+        return false
+    }
+    switch e.kind {
+        case Concat(ps):
+            for i in 1..ps.len {
+                switch ps[i] {
+                    case Value(v):
+                        if expr_writes(w, v, g) {
+                            return true
+                        }
+                    default:
+                }
+            }
+        default:
+    }
+    return false
+}
+
+// Can `e` call something that changes global g (-1: any global)?
+fn expr_writes(Writes[] w, TExpr e, int g) -> bool {
+    switch e.kind {
+        case Call(f, args): return fn_writes(w, f, g) or args_write(w, args, g)
+        case Spawn(f, args): return fn_writes(w, f, g) or args_write(w, args, g)
+        case Thread(f, args): return fn_writes(w, f, g) or args_write(w, args, g)
+        // (other tasks may run while it waits)
+        case Await(p): return true
+        case AwaitAll(p): return true
+        case Wait(a, how): return true
+        case Key(a): return expr_writes(w, a, g)
+        case Input(prompt, has_place, place, secret): return pieces_write(w, prompt, g)
+        case ListRemove(s, i): return expr_writes(w, i, g)
+        case Unary(op, a): return expr_writes(w, a, g)
+        case Cast(a): return expr_writes(w, a, g)
+        case StrLen(a): return expr_writes(w, a, g)
+        case OptValue(a): return expr_writes(w, a, g)
+        case Exit(a): return expr_writes(w, a, g)
+        case ListLen(a): return expr_writes(w, a, g)
+        case Field(a, i): return expr_writes(w, a, g)
+        case Parse(a): return expr_writes(w, a, g)
+        case Binary(op, a, b): return expr_writes(w, a, g) or expr_writes(w, b, g)
+        case StrEq(a, b): return expr_writes(w, a, g) or expr_writes(w, b, g)
+        case StrAt(a, b): return expr_writes(w, a, g) or expr_writes(w, b, g)
+        case StrDecode(a, b): return expr_writes(w, a, g) or expr_writes(w, b, g)
+        case StrNext(a, b): return expr_writes(w, a, g) or expr_writes(w, b, g)
+        case OptOr(a, b): return expr_writes(w, a, g) or expr_writes(w, b, g)
+        case RandRange(a, b): return expr_writes(w, a, g) or expr_writes(w, b, g)
+        case Index(a, b): return expr_writes(w, a, g) or expr_writes(w, b, g)
+        case Method(m, xs): return exprs_write(w, xs, g)
+        case File(op, xs): return exprs_write(w, xs, g)
+        case ListLit(xs): return exprs_write(w, xs, g)
+        case StructNew(id, xs): return exprs_write(w, xs, g)
+        case Concat(ps): return pieces_write(w, ps, g)
+        default: return false
+    }
+}
+
+fn fn_writes(Writes[] w, int f, int g) -> bool {
+    if f < 0 or f >= w.len {
+        return true
+    }
+    if g >= 0 {
+        return w[f].changes(g)
+    }
+    if w[f].all {
+        return true
+    }
+    for b in w[f].globals {
+        if b {
+            return true
+        }
+    }
+    return false
+}
+
+fn exprs_write(Writes[] w, TExpr[] xs, int g) -> bool {
+    for x in xs {
+        if expr_writes(w, x, g) {
+            return true
+        }
+    }
+    return false
+}
+
+fn args_write(Writes[] w, TArg[] args, int g) -> bool {
+    for a in args {
+        switch a {
+            case Val(v):
+                if expr_writes(w, v, g) {
+                    return true
+                }
+            default:
+        }
+    }
+    return false
+}
+
+fn pieces_write(Writes[] w, Piece[] ps, int g) -> bool {
+    for p in ps {
+        switch p {
+            case Value(v):
+                if expr_writes(w, v, g) {
+                    return true
+                }
+            default:
+        }
+    }
+    return false
+}
+
+// ---------- the pass ----------
+//
+// Two walks. The first only reads the function: it works out which reads
+// can hand their value over, and notes them by statement. The second
+// changes just those statements (and what holds them); the rest of the
+// function, and a function with nothing to change, isn't touched.
+
+fn mv_heap(int t) -> bool {
+    return (t == T_STR or ty_is_list(t) or ty_is_struct(t)) and !ty_is_task(t) and !ty_is_threads(t)
+}
+
+struct Mover {
+    // Statements are numbered as the first walk meets them when it notes
+    // changes: the next number,
+    int n
+    // for each statement the number after the last one inside it,
+    int[] ends
+    // and the changes (the first `ne` of these lists): the statement's
+    // number, with the variable handed over there (-1: a change that
+    // isn't about one variable).
+    int ne
+    int[] ed_at
+    int[] ed_key
+    // the statement being looked at
+    int cur
+    // (second walk) the next change
+    int ei
+}
+
+fn moves_run(mut Program prog) {
+    moves_run_jobs(prog, 1)
+}
+
+// The same on up to `jobs` threads, for a program with enough functions:
+// function k goes to part k % parts, lent to it and given back after.
+// Each function is changed on its own, so the result is the same.
+fn moves_run_jobs(mut Program prog, int jobs) {
+    n := prog.funcs.len
+    parts := min(jobs, n / 256)
+    if parts < 2 {
+        mv := Mover()
+        for i in 0..n {
+            prog.funcs[i].moves_in(mv)
+        }
+        return
+    }
+    Func[][] pf := []
+    for q in 0..parts {
+        Func[] none_yet := []
+        pf.add(none_yet)
+    }
+    // (each part gets its functions last first)
+    k := n - 1
+    while k >= 0 {
+        pf[k % parts].add(prog.funcs.pop())
+        k -= 1
+    }
+    // (started last part first: done[j] is part parts - 1 - j)
+    thread MovedPart[] jobs_ := []
+    while pf.len > 0 {
+        jobs_.add(thread moves_part(pf.pop()))
+    }
+    done := await jobs_
+    // each part gives its functions back first first: the next pop of
+    // function k's part is function k, from the last down
+    Func[] back := []
+    k = n - 1
+    while k >= 0 {
+        back.add(done[parts - 1 - k % parts].funcs.pop())
+        k -= 1
+    }
+    back.reverse()
+    prog.funcs = back
+}
+
+struct MovedPart {
+    Func[] funcs
+}
+
+// Moves in functions given last first, on a thread of its own; they come
+// back first first. (Only ever started as a thread: the functions are its
+// own, moved, not copied.)
+fn moves_part(Func[] fs) -> MovedPart {
+    out := MovedPart()
+    mine := fs
+    mv := Mover()
+    while mine.len > 0 {
+        f := mine.pop()
+        f.moves_in(mv)
+        out.funcs.add(f)
+    }
+    return out
+}
+
+// Moves in one function.
+fn Func.moves_in(mut self, mut Mover mv) {
+    mv.n = 0
+    mv.ne = 0
+    mv.ei = 0
+    mv.find(self)
+    if mv.ne > 0 {
+        mv.n = 0
+        self.mv_apply(mv)
+    }
+}
+
+// Sets of local variables, a bit each. (Globals are never handed over, and
+// what's read later of one variable doesn't depend on another: they're
+// left out.)
+fn lv_new(int n) -> int.long[] {
+    return [int.long(0)].repeat((n + 63) / 64)
+}
+
+fn lv_has(int.long[] s, int k) -> bool {
+    return k >= 0 and (s[k / 64] >> (k % 64)) & 1 != 0
+}
+
+fn lv_add(mut int.long[] s, int k) {
+    if k >= 0 {
+        int.long one := 1
+        s[k / 64] = s[k / 64] | (one << (k % 64))
+    }
+}
+
+fn lv_del(mut int.long[] s, int k) {
+    if k >= 0 {
+        int.long one := 1
+        s[k / 64] = s[k / 64] & ~(one << (k % 64))
+    }
+}
+
+// (true if s grew)
+fn lv_or(mut int.long[] s, int.long[] o) -> bool {
+    grew := false
+    for i in 0..s.len {
+        n := s[i] | o[i]
+        if n != s[i] {
+            grew = true
+            s[i] = n
+        }
+    }
+    return grew
+}
+
+fn lv_add_all(mut int.long[] s, int[] ks) {
+    for k in ks {
+        lv_add(s, k)
+    }
+}
+
+fn Mover.find(mut self, Func f) {
+    ok := lv_new(f.locals.len)
+    for i, v in f.locals {
+        if v.dynamic {
+            continue
+        }
+        if v.kind == LocalKind.Normal {
+            lv_add(ok, key_local(i))
+        } else if f.owns_params {
+            // (a thread's own parameters, like its variables)
+            switch v.kind {
+                case Param(n): lv_add(ok, key_local(i))
+                default:
+            }
+        }
+    }
+    live := lv_new(f.locals.len)
+    none_live := lv_new(f.locals.len)
+    self.block(f.locals, f.body, live, ok, none_live, true)
+}
+
+fn Mover.edit(mut self, int key) {
+    if self.ne < self.ed_at.len {
+        self.ed_at[self.ne] = self.cur
+        self.ed_key[self.ne] = key
+    } else {
+        self.ed_at.add(self.cur)
+        self.ed_key.add(key)
+    }
+    self.ne += 1
+}
+
+// What's borrowed in this block: for each variable declared here that
+// borrows (a `for x in v` item, a switch case's names), the statements it
+// lasts for (from where it's made to where it's last mentioned) and the
+// variables it borrows from, which can't be emptied meanwhile.
+struct Held {
+    int from
+    int upto
+    int[] roots
+    int key
+}
+
+fn borrows(Var[] locals, TStmt[] ss) -> Held[] {
+    Held[] out := []
+    for d in 0..ss.len {
+        switch ss[d] {
+            case Decl(r, e):
+                me := ref_key(r)
+                if key_is_global(me) {
+                    continue
+                }
+                if locals[me].kind != LocalKind.Borrowed {
+                    continue
+                }
+                int[] roots := []
+                vars_of(e, roots)
+                out.add(Held(from = d, upto = d, roots = roots, key = me))
+            default:
+        }
+    }
+    if out.len == 0 {
+        return out
+    }
+    // where each is last mentioned: the statements are read once, last to
+    // first, until every one is found
+    left := out.len
+    bool[] found := [false].repeat(out.len)
+    int[] seen := []
+    u := ss.len - 1
+    while u > out[0].from and left > 0 {
+        seen.clear()
+        stmt_vars(ss[u], seen)
+        for j in 0..out.len {
+            if found[j] {
+                continue
+            }
+            if out[j].from >= u {
+                found[j] = true
+                left -= 1
+            } else if out[j].key in seen {
+                out[j].upto = u
+                found[j] = true
+                left -= 1
+            }
+        }
+        u -= 1
+    }
+    // (one that borrows from a borrower lasts as long as the longest)
+    for i in 0..out.len {
+        for j in 0..out.len {
+            if out[j].key in out[i].roots and out[i].upto > out[j].upto {
+                out[j].upto = out[i].upto
+            }
+        }
+    }
+    return out
+}
+
+// Walks the statements last to first. `live`: the variables read later
+// (comes in as those after the block, goes out as those before it). `lp`:
+// those read after a `break` or `continue` here. `note`: changes are noted
+// (else the walk is only for `live`, and `ok` isn't looked at).
+fn Mover.block(mut self, Var[] locals, TStmt[] ss, mut int.long[] live, int.long[] ok, int.long[] lp, bool note) {
+    touches := false
+    Held[] held := []
+    if note {
+        held = borrows(locals, ss)
+        for h in held {
+            for k in h.roots {
+                if lv_has(ok, k) {
+                    touches = true
+                }
+            }
+        }
+    }
+    i := ss.len - 1
+    while i >= 0 {
+        if !touches {
+            self.stmt(locals, ss[i], live, ok, lp, note)
+        } else {
+            inner := ok
+            for h in held {
+                if h.from <= i and i <= h.upto {
+                    for k in h.roots {
+                        lv_del(inner, k)
+                    }
+                }
+            }
+            self.stmt(locals, ss[i], live, inner, lp, note)
+        }
+        i -= 1
+    }
+}
+
+// Can working this out never stop the program? (Constants, variables and
+// their fields, and structs and lists made of those.)
+fn cant_fail(TExpr e) -> bool {
+    switch e.kind {
+        case Int(hi, lo): return true
+        case Float(b): return true
+        case Bool(b): return true
+        case Str(s): return true
+        case Load(p): return true
+        case Field(a, i): return cant_fail(a)
+        case StructNew(id, xs):
+            for x in xs {
+                if !cant_fail(x) {
+                    return false
+                }
+            }
+            return true
+        case ListLit(xs):
+            for x in xs {
+                if !cant_fail(x) {
+                    return false
+                }
+            }
+            return true
+        default: return false
+    }
+}
+
+// `p = Wrap(p)`: the one read of the mut parameter `p` in the value it's
+// given, where the new value will own it.
+fn rewrap(mut TExpr e, int.long p) -> bool {
+    switch e.kind {
+        case Load(q):
+            if place_is_deref(q) and ref_key(place_var(q)) == ref_key(place_var(p)) and mv_heap(e.ty) {
+                e.kind = EK.Take(place_deref(place_var(p)))
+                return true
+            }
+            return false
+        case StructNew(id, xs):
+            for k in 0..xs.len {
+                x := xs[k]
+                if rewrap(x, p) {
+                    xs[k] = x
+                    e.kind = EK.StructNew(id, xs)
+                    return true
+                }
+            }
+            return false
+        case ListLit(xs):
+            for k in 0..xs.len {
+                x := xs[k]
+                if rewrap(x, p) {
+                    xs[k] = x
+                    e.kind = EK.ListLit(xs)
+                    return true
+                }
+            }
+            return false
+        default: return false
+    }
+}
+
+// (would rewrap change e?)
+fn rewraps(TExpr e, int.long p) -> bool {
+    switch e.kind {
+        case Load(q): return place_is_deref(q) and ref_key(place_var(q)) == ref_key(place_var(p)) and mv_heap(e.ty)
+        case StructNew(id, xs):
+            for x in xs {
+                if rewraps(x, p) {
+                    return true
+                }
+            }
+            return false
+        case ListLit(xs):
+            for x in xs {
+                if rewraps(x, p) {
+                    return true
+                }
+            }
+            return false
+        default: return false
+    }
+}
+
+fn mark_uses(TExpr e, mut int.long[] live) {
+    int[] ks := []
+    vars_of(e, ks)
+    lv_add_all(live, ks)
+}
+
+fn local_ty(Var[] locals, int.long r) -> int {
+    k := ref_key(r)
+    if key_is_global(k) {
+        return -1
+    }
+    v := ref_ver(r)
+    if v >= locals[k].vers.len {
+        return -1
+    }
+    return locals[k].vers[v]
+}
+
+fn is_borrowed(Var[] locals, int.long r) -> bool {
+    k := ref_key(r)
+    return !key_is_global(k) and locals[k].kind == LocalKind.Borrowed
+}
+
+// `a, b := f()`: each part is taken out of what f gave back (kept in a
+// variable nothing else can name), not copied. Is e such a part?
+fn tuple_part(Var[] locals, TExpr e) -> bool {
+    if !mv_heap(e.ty) {
+        return false
+    }
+    switch e.kind {
+        case Field(inner, i):
+            switch inner.kind {
+                case Load(t):
+                    tk := ref_key(t)
+                    if !place_is_deref(t) and ty_is_struct(inner.ty) and !key_is_global(tk) {
+                        return locals[tk].name.starts_with("\x01tup") and locals[tk].kind == LocalKind.Normal and !locals[tk].dynamic
+                    }
+                default:
+            }
+        default:
+    }
+    return false
+}
+
+// A value something else will own, with what else the statement mentions
+// (`ks`: those variables; e's are added).
+fn Mover.owned(mut self, Var[] locals, TExpr e, mut int[] ks, mut int.long[] live, int.long[] ok, bool note) {
+    vars_of(e, ks)
+    if note {
+        self.take(locals, e, ks, live, ok)
+    }
+    lv_add_all(live, ks)
+}
+
+// Is k mentioned just once in the statement (ks: all it mentions)?
+fn once_in(int[] ks, int k) -> bool {
+    n := 0
+    for x in ks {
+        if x == k {
+            n += 1
+        }
+    }
+    return n == 1
+}
+
+// Notes the variables in e that can be handed over (take_now does it).
+fn Mover.take(mut self, Var[] locals, TExpr e, int[] ks, int.long[] live, int.long[] ok) {
+    if !mv_heap(e.ty) {
+        return
+    }
+    switch e.kind {
+        case Load(p):
+            if place_is_deref(p) {
+                return
+            }
+            k := ref_key(p)
+            if lv_has(ok, k) and !lv_has(live, k) and once_in(ks, k) {
+                self.edit(k)
+            }
+        // what a struct or list is made of is owned by it
+        case StructNew(id, xs):
+            for x in xs {
+                self.take(locals, x, ks, live, ok)
+            }
+        case ListLit(xs):
+            for x in xs {
+                self.take(locals, x, ks, live, ok)
+            }
+        // a part of a variable that's used for the last time: the part is
+        // handed over and the rest thrown away
+        case Field(inner, i): self.part_taken(locals, inner, ks, live, ok)
+        case OptValue(inner): self.part_taken(locals, inner, ks, live, ok)
+        default:
+    }
+}
+
+fn Mover.part_taken(mut self, Var[] locals, TExpr inner, int[] ks, int.long[] live, int.long[] ok) {
+    switch inner.kind {
+        case Load(r):
+            if place_is_deref(r) {
+                return
+            }
+            t := local_ty(locals, r)
+            k := ref_key(r)
+            if t >= 0 and mv_heap(t) and lv_has(ok, k) and !lv_has(live, k) and once_in(ks, k) {
+                self.edit(k)
+            }
+        default:
+    }
+}
+
+// A loop: what's read later at its top is what's read after it, by its
+// condition, and by its body before it's given a new value (worked out by
+// going round until nothing is added). Changes are noted each time round
+// and forgotten if something was added: the last round's are the ones.
+fn Mover.looped(mut self, Var[] locals, int.long[] head_uses, TStmt[] body, mut int.long[] live, int.long[] ok, bool note) {
+    lv_or(live, head_uses)
+    while true {
+        l := live
+        n := self.n
+        ne := self.ne
+        self.block(locals, body, l, ok, live, note)
+        if !lv_or(live, l) {
+            break
+        }
+        self.n = n
+        self.ne = ne
+    }
+}
+
+fn Mover.stmt(mut self, Var[] locals, TStmt s, mut int.long[] live, int.long[] ok, int.long[] lp, bool note) {
+    at := self.n
+    if note {
+        self.n += 1
+        if at < self.ends.len {
+            self.ends[at] = 0
+        } else {
+            self.ends.add(0)
+        }
+        self.cur = at
+    }
+    self.stmt_in(locals, s, live, ok, lp, note)
+    if note {
+        self.ends[at] = self.n
+    }
+}
+
+fn Mover.stmt_in(mut self, Var[] locals, TStmt s, mut int.long[] live, int.long[] ok, int.long[] lp, bool note) {
+    int[] ks := []
+    switch s {
+        case ReturnStmt(e):
+            for i in 0..live.len {
+                live[i] = 0
+            }
+            if e != none {
+                self.owned(locals, e.value, ks, live, ok, note)
+            }
+        case BreakStmt: live = lp
+        case ContinueStmt: live = lp
+        case Decl(r, e): self.decl(locals, r, e, live, ok, note)
+        case Replace(r, e): self.decl(locals, r, e, live, ok, note)
+        case Assign(p, e, sp):
+            k := ref_key(place_var(p))
+            if !place_is_deref(p) {
+                // (`s = s + ...` adds to the string where it is: s is read)
+                if is_self_append(p, e) {
+                    mark_uses(e, live)
+                    lv_add(live, k)
+                    return
+                }
+                lv_del(live, k)
+                self.owned(locals, e, ks, live, ok, note)
+            } else {
+                if note and rewrap_fits(e, k) and rewraps(e, p) {
+                    self.edit(-1)
+                }
+                ks.add(k)
+                self.owned(locals, e, ks, live, ok, note)
+            }
+        case SetField(sl, op, v, sp):
+            root := ref_key(place_var(sl.root))
+            slot_index_vars(sl, ks)
+            ks.add(root)
+            if op == none {
+                self.owned(locals, v, ks, live, ok, note)
+            } else {
+                mark_uses(v, live)
+                lv_add_all(live, ks)
+            }
+        case ListAdd(sl, v):
+            slot_index_vars(sl, ks)
+            ks.add(ref_key(place_var(sl.root)))
+            self.owned(locals, v, ks, live, ok, note)
+        case ListInsert(sl, index, value, sp):
+            slot_index_vars(sl, ks)
+            vars_of(index, ks)
+            ks.add(ref_key(place_var(sl.root)))
+            self.owned(locals, value, ks, live, ok, note)
+        case IfStmt(arms, els):
+            out := lv_new(locals.len)
+            for a in arms {
+                l := live
+                self.block(locals, a.body, l, ok, lp, note)
+                lv_or(out, l)
+            }
+            if els.present {
+                l := live
+                self.block(locals, els.stmts, l, ok, lp, note)
+                lv_or(out, l)
+            } else {
+                lv_or(out, live)
+            }
+            for a in arms {
+                mark_uses(a.cond, out)
+            }
+            live = out
+        case WhileStmt(c, body):
+            head := lv_new(locals.len)
+            mark_uses(c, head)
+            self.looped(locals, head, body, live, ok, note)
+        case ForStmt(fl):
+            head := lv_new(locals.len)
+            mark_uses(fl.start, head)
+            mark_uses(fl.end, head)
+            lv_add(head, ref_key(fl.var))
+            self.looped(locals, head, fl.body, live, ok, note)
+        case SwitchStmt(subject, cases, dflt):
+            // with a fallthrough, a case's end runs on into the next one:
+            // everything the cases mention counts as read later
+            falls := false
+            for c in cases {
+                if c.falls {
+                    falls = true
+                }
+            }
+            after := live
+            if falls {
+                for c in cases {
+                    stmts_vars(c.body, ks)
+                }
+                if dflt.present {
+                    stmts_vars(dflt.stmts, ks)
+                }
+                lv_add_all(after, ks)
+            }
+            out := lv_new(locals.len)
+            for c in cases {
+                l := after
+                self.block(locals, c.body, l, ok, lp, note)
+                lv_or(out, l)
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e): mark_uses(e, out)
+                        default:
+                    }
+                }
+            }
+            if dflt.present {
+                l := live
+                self.block(locals, dflt.stmts, l, ok, lp, note)
+                lv_or(out, l)
+            } else {
+                lv_or(out, live)
+            }
+            if subject != none {
+                mark_uses(subject.value, out)
+            }
+            live = out
+        default:
+            stmt_vars(s, ks)
+            lv_add_all(live, ks)
+    }
+}
+
+// `p = Wrap(p)` (p a mut parameter, key k): can rewrap be tried on e?
+fn rewrap_fits(TExpr e, int k) -> bool {
+    wraps := false
+    switch e.kind {
+        case StructNew(id, xs): wraps = true
+        case ListLit(xs): wraps = true
+        default:
+    }
+    if !wraps {
+        return false
+    }
+    int[] ks := []
+    vars_of(e, ks)
+    return once_in(ks, k) and cant_fail(e)
+}
+
+fn Mover.decl(mut self, Var[] locals, int.long r, TExpr e, mut int.long[] live, int.long[] ok, bool note) {
+    part := note and tuple_part(locals, e)
+    if part {
+        self.edit(-1)
+    }
+    lv_del(live, ref_key(r))
+    if is_borrowed(locals, r) {
+        mark_uses(e, live)
+    } else {
+        int[] ks := []
+        // (a tuple's part is taken as it is: nothing more to hand over)
+        self.owned(locals, e, ks, live, ok, note and !part)
+    }
+}
+
+// ---------- the second walk ----------
+
+// Is there nothing to change in the next statement? Then it's stepped over.
+fn Mover.skip(mut self) -> bool {
+    end := self.ends[self.n]
+    if self.ei < self.ne and self.ed_at[self.ei] < end {
+        return false
+    }
+    self.n = end
+    return true
+}
+
+// A block is changed where it is, a statement at a time (taken out and
+// put back, not copied). The same for everything that holds a block.
+fn Func.mv_apply(mut self, mut Mover mv) {
+    i := self.body.len - 1
+    while i >= 0 {
+        if !mv.skip() {
+            one := [self.body.remove(i)]
+            apply_block(mv, self.locals, one)
+            self.body.insert(i, one.pop())
+        }
+        i -= 1
+    }
+}
+
+fn ForLoop.mv_apply(mut self, mut Mover mv, Var[] locals) {
+    i := self.body.len - 1
+    while i >= 0 {
+        if !mv.skip() {
+            one := [self.body.remove(i)]
+            apply_block(mv, locals, one)
+            self.body.insert(i, one.pop())
+        }
+        i -= 1
+    }
+}
+
+fn TArm.mv_apply(mut self, mut Mover mv, Var[] locals) {
+    i := self.body.len - 1
+    while i >= 0 {
+        if !mv.skip() {
+            one := [self.body.remove(i)]
+            apply_block(mv, locals, one)
+            self.body.insert(i, one.pop())
+        }
+        i -= 1
+    }
+}
+
+fn TCase.mv_apply(mut self, mut Mover mv, Var[] locals) {
+    i := self.body.len - 1
+    while i >= 0 {
+        if !mv.skip() {
+            one := [self.body.remove(i)]
+            apply_block(mv, locals, one)
+            self.body.insert(i, one.pop())
+        }
+        i -= 1
+    }
+}
+
+fn Body.mv_apply(mut self, mut Mover mv, Var[] locals) {
+    i := self.stmts.len - 1
+    while i >= 0 {
+        if !mv.skip() {
+            one := [self.stmts.remove(i)]
+            apply_block(mv, locals, one)
+            self.stmts.insert(i, one.pop())
+        }
+        i -= 1
+    }
+}
+
+fn apply_block(mut Mover mv, Var[] locals, mut TStmt[] ss) {
+    i := ss.len - 1
+    while i >= 0 {
+        if !mv.skip() {
+            apply_at(mv, locals, ss, i)
+        }
+        i -= 1
+    }
+}
+
+// Changes statement i of ss, in the order the first walk numbered it and
+// what's inside it.
+fn apply_at(mut Mover mv, Var[] locals, mut TStmt[] ss, int i) {
+    at := mv.n
+    mv.n += 1
+    // the variables handed over in this statement
+    bool[int] ok := {}
+    while mv.ei < mv.ne and mv.ed_at[mv.ei] == at {
+        if mv.ed_key[mv.ei] >= 0 {
+            ok[mv.ed_key[mv.ei]] = true
+        }
+        mv.ei += 1
+    }
+    // Only the last thing a statement carries can be taken out of it
+    // without a copy (the block: the big one). What comes before is
+    // copied here, or by being changed (an if's arms, a switch's cases).
+    TExpr? first := none
+    switch ss[i] {
+        case WhileStmt(c, b): first = c
+        case SwitchStmt(subject, cases, dflt): first = subject
+        default:
+    }
+    st := ss.remove(i)
+    switch st {
+        case IfStmt(arms, els):
+            for k in 0..arms.len {
+                arms[k].mv_apply(mv, locals)
+            }
+            if els.present {
+                els.mv_apply(mv, locals)
+            }
+            ss.insert(i, TStmt.IfStmt(arms, els))
+        case WhileStmt(c, body):
+            apply_block(mv, locals, body)
+            ss.insert(i, TStmt.WhileStmt(first.value, body))
+        case ForStmt(fl):
+            fl.mv_apply(mv, locals)
+            ss.insert(i, TStmt.ForStmt(fl))
+        case SwitchStmt(subject, cases, dflt):
+            for k in 0..cases.len {
+                cases[k].mv_apply(mv, locals)
+            }
+            if dflt.present {
+                dflt.mv_apply(mv, locals)
+            }
+            ss.insert(i, TStmt.SwitchStmt(first, cases, dflt))
+        default:
+            apply_leaf(locals, st, ok)
+            ss.insert(i, st)
+    }
+}
+
+// A value something else will own: the reads in it of the variables in
+// `ok` become takes.
+fn take_now(Var[] locals, mut TExpr e, bool[int] ok) {
+    if !mv_heap(e.ty) {
+        return
+    }
+    switch e.kind {
+        case Load(p):
+            if place_is_deref(p) {
+                return
+            }
+            if ref_key(p) in ok {
+                e.kind = EK.Take(p)
+            }
+        case StructNew(id, xs):
+            for k in 0..xs.len {
+                x := xs[k]
+                take_now(locals, x, ok)
+                xs[k] = x
+            }
+            e.kind = EK.StructNew(id, xs)
+        case ListLit(xs):
+            for k in 0..xs.len {
+                x := xs[k]
+                take_now(locals, x, ok)
+                xs[k] = x
+            }
+            e.kind = EK.ListLit(xs)
+        case Field(inner, i):
+            if part_now(locals, inner, ok) {
+                e.kind = EK.Field(inner, i)
+            }
+        case OptValue(inner):
+            if part_now(locals, inner, ok) {
+                e.kind = EK.OptValue(inner)
+            }
+        default:
+    }
+}
+
+// (inner, a variable whose last use this is, becomes a Take)
+fn part_now(Var[] locals, mut TExpr inner, bool[int] ok) -> bool {
+    switch inner.kind {
+        case Load(r):
+            if place_is_deref(r) {
+                return false
+            }
+            t := local_ty(locals, r)
+            if t >= 0 and mv_heap(t) and ref_key(r) in ok {
+                inner.kind = EK.Take(r)
+                return true
+            }
+            return false
+        default: return false
+    }
+}
+
+fn decl_now(Var[] locals, int.long r, mut TExpr e, bool[int] ok) {
+    if tuple_part(locals, e) {
+        switch e.kind {
+            case Field(inner, i):
+                switch inner.kind {
+                    case Load(t): e.kind = EK.TakeField(t, ty_num(inner.ty), i)
+                    default:
+                }
+            default:
+        }
+    }
+    if !is_borrowed(locals, r) {
+        take_now(locals, e, ok)
+    }
+}
+
+fn apply_leaf(Var[] locals, mut TStmt s, bool[int] ok) {
+    switch s {
+        case ReturnStmt(e):
+            if e != none {
+                v := e.value
+                take_now(locals, v, ok)
+                s = TStmt.ReturnStmt(v)
+            }
+        case Decl(r, e):
+            decl_now(locals, r, e, ok)
+            s = TStmt.Decl(r, e)
+        case Replace(r, e):
+            decl_now(locals, r, e, ok)
+            s = TStmt.Replace(r, e)
+        case Assign(p, e, sp):
+            if place_is_deref(p) {
+                if rewrap_fits(e, ref_key(place_var(p))) {
+                    rewrap(e, p)
+                }
+            }
+            take_now(locals, e, ok)
+            s = TStmt.Assign(p, e, sp)
+        case SetField(sl, op, v, sp):
+            take_now(locals, v, ok)
+            s = TStmt.SetField(sl, op, v, sp)
+        case ListAdd(sl, v):
+            take_now(locals, v, ok)
+            s = TStmt.ListAdd(sl, v)
+        case ListInsert(sl, index, value, sp):
+            take_now(locals, value, ok)
+            s = TStmt.ListInsert(sl, index, value, sp)
+        default:
+    }
+}
+
+fn slot_indexes(Slot s) -> TExpr[] {
+    TExpr[] out := []
+    for step in s.path {
+        switch step {
+            case ItemStep(i): out.add(i)
+            default:
+        }
+    }
+    return out
+}
+
+// A list of statements handed over (what had it is left empty), so it can
+// be changed and put back without a copy.
+fn Func.take_body(mut self) -> TStmt[] {
+    TStmt[] out := []
+    while self.body.len > 0 {
+        out.add(self.body.pop())
+    }
+    out.reverse()
+    return out
+}

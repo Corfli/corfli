@@ -1,0 +1,2734 @@
+// gui: windows with buttons, text boxes, sliders and more, drawn alike
+// on Windows and Linux.
+//
+//     ui := Gui(title = "Shop", width = 360, height = 200)
+//     title := ui.label("title", "Welcome", x = 20, y = 20, style = Style.big)
+//     buy := ui.button("buy", "Buy", x = 20, y = 70)
+//     while ui.next() {
+//         if ui.clicked(buy) {
+//             ui.text(title, "Thanks!")
+//         }
+//     }
+//
+// Making a part gives back its handle; ui.get("buy") finds it by name.
+// ui.next() waits until something happens (no busy loop), and is false
+// once the window is closed. A program only gets the code of the kinds of
+// parts it makes (corfli leaves out switch cases for enum values a program
+// never makes), so a window with labels and buttons has no frame code.
+//
+// gui draws every pixel itself into one picture and only hands that to
+// the system, so a window looks the same everywhere: same letters (see
+// font.cfl), same sizes, same colors. The system parts are in x11.cfl
+// (Linux) and win32.cfl (Windows). This copy is yours: change it however
+// you like.
+
+include font.cfl
+include x11.cfl
+include win32.cfl
+
+// ---------- what a program uses ----------
+
+enum Kind { frame, label, button, slider, checkbox, textbox, dropdown }
+enum Style { normal, bold, big }
+enum Align { left, center, right }
+// How a frame places its parts: where each one says, one under the other,
+// or side by side.
+enum Layout { free, column, row }
+
+// How a window is drawn on a screen that's scaled (125%, 150%...):
+// stretched by the system (a bit blurry), or sharp, drawn by gui for the
+// screen's real pixels with letters made for that size. Sharp takes the
+// letters at twice the size into the program (30 to 45 KB a style).
+enum Scaling { stretch, sharp }
+
+// How a frame scrolls: not at all, or up and down (what's in it can be
+// taller than it). A program that never writes Scroll.vertical has none of
+// the scrolling code in it.
+enum Scroll { none, vertical }
+
+// A part of the window, as ui.button(...) and the like give it back.
+struct Part {
+    int at
+}
+
+struct Theme {
+    int window := 0xF3F3F3
+    int text := 0x1F1F1F
+    int faint := 0x9A9A9A
+    int frame := 0xFFFFFF
+    int line := 0xC9C9C9
+    int button := 0xE4E4E4
+    int button_hover := 0xD8D8D8
+    int button_down := 0xC6C6C6
+    int button_line := 0xA8A8A8
+    int accent := 0x2F66C8
+    int accent_hover := 0x2556AE
+    // behind selected text
+    int selection := 0xC5D8F5
+}
+
+// A theme for dark desktops: ui.set_theme(dark_theme()).
+fn dark_theme() -> Theme {
+    return Theme(window = 0x202124, text = 0xE8E8E8, faint = 0x7A7A7A, frame = 0x2A2B2E, line = 0x46474B, button = 0x3A3B3F, button_hover = 0x45464B, button_down = 0x55565C, button_line = 0x5C5D63, accent = 0x5B8DEF, accent_hover = 0x7AA3F2, selection = 0x264F78)
+}
+
+struct Gui {
+    string title := "Corfli"
+    int width := 640
+    int height := 480
+    // no window: draws all the same (for tests: draw(), click_at(), save())
+    bool headless
+    // the window: above other windows, without a title bar and border, not
+    // resizable, see-through (0 to 1), and letting clicks through to what's
+    // behind it. Change them later with set_on_top() and the like.
+    bool on_top
+    bool borderless
+    bool fixed_size
+    double opacity := 1.0
+    bool click_through
+    // more about the window: without the bar at the top (a border stays),
+    // which buttons that bar has, the smallest and biggest size it can be
+    // made (0: no limit), where it opens (-1: where the system puts it, or
+    // centered on the screen), opening maximized, and moving it by
+    // dragging any spot that isn't a control (handy without a title bar)
+    bool title_bar := true
+    bool minimize_button := true
+    bool maximize_button := true
+    int min_width
+    int min_height
+    int max_width
+    int max_height
+    int window_x := -1
+    int window_y := -1
+    bool centered
+    bool maximized
+    bool drag_anywhere
+    Theme theme
+    // every part, by its number (a Part's `at`)
+    string[] names
+    Kind[] kinds
+    int[] xs
+    int[] ys
+    int[] ws
+    int[] hs
+    int[] parents
+    string[] texts
+    bool[] shown
+    bool[] enabled
+    bool[] alive
+    // a slider's value and range; a checkbox's value is 1 when checked; a
+    // text box's is where its caret is (in letters), scrolls how far its
+    // text is moved left to show the caret, hints its gray text when empty
+    int[] values
+    // a text box's other end of the selection (the caret is one end; the
+    // same place: nothing selected)
+    int[] anchors
+    int[] scrolls
+    string[] hints
+    int[] lows
+    int[] highs
+    int[] backs
+    int[] fores
+    int[] lines
+    Style[] styles
+    Align[] aligns
+    // a frame's layout, the gap between its parts, the room inside its
+    // border, whether its parts are stretched across it, and whether it
+    // takes the size of what's in it (made with a width or height of 0)
+    // the size each part asks for (a layout may stretch it)
+    int[] nat_ws
+    int[] nat_hs
+    Layout[] layouts
+    int[] spacings
+    int[] paddings
+    bool[] fills
+    bool[] fit_ws
+    bool[] fit_hs
+    // a frame that scrolls: how far down it's scrolled, and how high what's
+    // in it is; the frame whose scrollbar is being dragged, and where on
+    // the bar's thumb it was taken
+    Scroll[] scroll_modes
+    int[] scroll_ys
+    int[] content_hs
+    int bar_drag := -1
+    int bar_grab
+    // a dropdown's choices, a line each (its value is the chosen one's
+    // number, its text that choice); the dropdown whose list is open (-1:
+    // none), where that list is, the choice the mouse or the arrows are on,
+    // and the first one showing (a long list scrolls)
+    string[] choices
+    int open_drop := -1
+    int drop_x
+    int drop_y
+    int drop_w
+    int drop_rows
+    int drop_hover
+    int drop_first
+    bool layout_dirty
+    // what happened since the last next()
+    int mouse_x
+    int mouse_y
+    int[] clicks
+    // parts whose value the user changed since the last next(), and text
+    // boxes Enter was pressed in
+    int[] changes
+    int[] submits
+    // the text box that takes the keys, or -1
+    int focus := -1
+    // the keys pressed since the last next(): letters as they're typed
+    // ("a", "A", "?"), others as words (enter, backspace, left, f1...);
+    // key is the last one
+    string[] keys
+    string key
+    // what was copied last (the system's clipboard has it too, with a
+    // window), and presses in a row on a text box (2: a word, 3: all)
+    string clipboard
+    int presses
+    int press_part := -1
+    int press_caret
+    int.long press_ns
+    bool closed
+    bool opened
+    // the part under the mouse, and the one pressed
+    int hover := -1
+    int down := -1
+    // drawing for a scaled screen: how (see Scaling), the scale in percent
+    // (Scaling.sharp sets it from the screen; headless it's what's given),
+    // the picture's real size, the letters made for the scale, and the
+    // picture rows a band being drawn has
+    Scaling scaling := Scaling.stretch
+    int scale := 100
+    int pic_w
+    int pic_h
+    Font[] scaled_fonts
+    bool[] scaled_loaded
+    int row0
+    int row1
+    // the picture, and the part of it that needs drawing again. With a
+    // window it's a band of rows (from band_y, band_h of them) that the
+    // window is drawn through a band at a time; headless, all of it
+    int[] pixels
+    int band_y
+    int band_h
+    int dirty_x0
+    int dirty_y0
+    int dirty_x1
+    int dirty_y1
+    int clip_x0
+    int clip_y0
+    int clip_x1
+    int clip_y1
+    Font[] fonts
+    bool[] font_loaded
+    // the style each font is (for the letters made for a scale)
+    Style[] font_styles
+    // how it went: frames drawn, time spent drawing them, the last one's
+    int draws
+    int.long draw_ns
+    int.long last_ns
+    string error
+    X11 x11
+    Win32 win32
+}
+
+// Part makers: each gives back the part's handle. x and y are from the
+// top left of the parent (named by `parent`; "" is the window); a width or
+// height of 0 fits the text.
+
+// A frame of width or height 0 takes the size of what's in it. With
+// layout = Layout.column (or row), it places its parts itself, in the
+// order they're made: `spacing` apart, `padding` in from its border, and
+// with `fill`, stretched across it.
+// With scroll = Scroll.vertical, what's in it can be taller than the
+// frame: the mouse wheel and a scrollbar move it up and down (give the
+// frame a height, or it just grows to fit).
+fn Gui.frame(mut self, string name, int x := 0, int y := 0, int w := 0, int h := 0, string parent := "", Layout layout := Layout.free, int spacing := 8, int padding := 0, bool fill := false, Scroll scroll := Scroll.none) -> Part {
+    p := self.make(name, Kind.frame, "", x, y, w, h, parent, Style.normal)
+    self.layouts[p.at] = layout
+    self.spacings[p.at] = spacing
+    self.paddings[p.at] = padding
+    self.fills[p.at] = fill
+    self.fit_ws[p.at] = w == 0
+    self.fit_hs[p.at] = h == 0
+    self.scroll_modes[p.at] = scroll
+    return p
+}
+
+// How far down a scrolling frame is scrolled (pixels).
+fn Gui.scroll_of(self, Part p) -> int {
+    return self.scroll_ys[self.check(p)]
+}
+
+// Scrolls a frame to y pixels down (kept between the top and the bottom).
+fn Gui.set_scroll(mut self, Part p, int y) {
+    self.scroll_to(self.check(p), y)
+}
+
+// As if the mouse wheel turned over (x, y): n notches, down when n > 0
+// (for tests and scripts).
+fn Gui.scroll_at(mut self, int x, int y, int n) {
+    self.draw()
+    self.mouse_move(x, y)
+    self.wheel(n * 120)
+}
+
+// A box showing one of `options`; a click (or Enter) opens the list of
+// them to pick from. ui.value(p) is the chosen one's number, ui.text_of(p)
+// its text. A width of 0 fits the longest option.
+fn Gui.dropdown(mut self, string name, string[] options, int selected := 0, int x := 0, int y := 0, int w := 0, int h := 28, string parent := "") -> Part {
+    p := self.make(name, Kind.dropdown, "", x, y, w, h, parent, Style.normal)
+    self.set_choices(p.at, options, selected)
+    if w == 0 {
+        self.fit(p.at)
+    }
+    return p
+}
+
+// New options for a dropdown (the chosen one stays if it's still there).
+fn Gui.set_options(mut self, Part p, string[] options) {
+    i := self.check(p)
+    if self.open_drop == i {
+        self.close_drop()
+    }
+    keep := options.find(self.texts[i])
+    self.set_choices(i, options, max(keep, 0))
+    if self.fit_ws[i] {
+        self.fit(i)
+        self.layout_dirty = true
+    }
+}
+
+fn Gui.set_choices(mut self, int i, string[] options, int selected) {
+    self.choices[i] = options.join("\n")
+    self.highs[i] = max(options.len - 1, 0)
+    self.fit_ws[i] = self.ws[i] == 0 or self.fit_ws[i]
+    self.choose(i, selected)
+}
+
+fn Gui.options_of(self, int i) -> string[] {
+    if self.choices[i] == "" {
+        return []
+    }
+    return self.choices[i].split("\n")
+}
+
+// Option k of dropdown i chosen (shown, and its text the part's text).
+fn Gui.choose(mut self, int i, int k) {
+    opts := self.options_of(i)
+    self.values[i] = min(max(k, 0), max(opts.len - 1, 0))
+    if opts.len > 0 {
+        self.texts[i] = opts[self.values[i]]
+    } else {
+        self.texts[i] = ""
+    }
+    self.mark_part(i)
+}
+
+fn Gui.label(mut self, string name, string text, int x := 0, int y := 0, int w := 0, int h := 0, string parent := "", Style style := Style.normal) -> Part {
+    return self.make(name, Kind.label, text, x, y, w, h, parent, style)
+}
+
+fn Gui.button(mut self, string name, string text, int x := 0, int y := 0, int w := 0, int h := 0, string parent := "", Style style := Style.normal) -> Part {
+    p := self.make(name, Kind.button, text, x, y, w, h, parent, style)
+    self.aligns[p.at] = Align.center
+    if w == 0 {
+        self.want(p.at, max(self.text_width(p.at) + 24, 80), self.hs[p.at])
+    }
+    if h == 0 {
+        self.want(p.at, self.ws[p.at], 30)
+    }
+    self.mark_part(p.at)
+    return p
+}
+
+// A group: a frame with no background or border, to arrange parts with.
+fn Gui.group(mut self, string name, int x := 0, int y := 0, int w := 0, int h := 0, string parent := "", Layout layout := Layout.column, int spacing := 8, int padding := 0, bool fill := false) -> Part {
+    p := self.frame(name, x, y, w, h, parent, layout, spacing, padding, fill)
+    self.backs[p.at] = -2
+    self.lines[p.at] = -2
+    return p
+}
+
+// A slider: a value from `low` to `high` set by dragging.
+fn Gui.slider(mut self, string name, int low := 0, int high := 100, int value := 0, int x := 0, int y := 0, int w := 160, int h := 22, string parent := "") -> Part {
+    p := self.make(name, Kind.slider, "", x, y, w, h, parent, Style.normal)
+    self.lows[p.at] = low
+    self.highs[p.at] = max(high, low)
+    self.values[p.at] = min(max(value, low), max(high, low))
+    return p
+}
+
+// A box to tick, with its text next to it.
+fn Gui.checkbox(mut self, string name, string text, bool checked := false, int x := 0, int y := 0, int w := 0, int h := 0, string parent := "") -> Part {
+    p := self.make(name, Kind.checkbox, text, x, y, w, h, parent, Style.normal)
+    if checked {
+        self.values[p.at] = 1
+    }
+    return p
+}
+
+// A box to type text into. `hint` is shown in gray while it's empty.
+fn Gui.textbox(mut self, string name, string text := "", string hint := "", int x := 0, int y := 0, int w := 200, int h := 28, string parent := "") -> Part {
+    p := self.make(name, Kind.textbox, text, x, y, w, h, parent, Style.normal)
+    self.hints[p.at] = hint
+    self.values[p.at] = text.len
+    self.anchors[p.at] = text.len
+    return p
+}
+
+// Was Enter pressed in the text box since the last next()?
+fn Gui.submitted(self, Part p) -> bool {
+    return self.submits.contains(self.check(p))
+}
+
+// The text box that takes the keys now: ui.focus_on(box), or Part(at = -1)
+// for none.
+fn Gui.focus_on(mut self, Part p) {
+    i := -1
+    if p.at >= 0 {
+        i = self.check(p)
+    }
+    self.set_focus(i)
+}
+
+fn Gui.focused(self, Part p) -> bool {
+    return self.focus == self.check(p)
+}
+
+// The part with this name.
+fn Gui.get(self, string name) -> Part {
+    for i in 0..self.names.len {
+        if self.alive[i] and self.names[i] == name {
+            return Part(at = i)
+        }
+    }
+    assert(false, "gui: there's no part named \"{name}\"")
+    return Part(at = -1)
+}
+
+fn Gui.has(self, string name) -> bool {
+    for i in 0..self.names.len {
+        if self.alive[i] and self.names[i] == name {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------- changing parts (each draws just what changed) ----------
+
+fn Gui.text(mut self, Part p, string text) {
+    i := self.check(p)
+    if self.texts[i] == text {
+        return
+    }
+    self.mark_part(i)
+    self.texts[i] = text
+    switch self.kinds[i] {
+        case Kind.textbox:
+            self.values[i] = text.len
+            self.anchors[i] = text.len
+        default:
+            self.fit(i)
+            self.layout_dirty = true
+    }
+    self.mark_part(i)
+}
+
+fn Gui.move(mut self, Part p, int x, int y) {
+    i := self.check(p)
+    self.mark_part(i)
+    self.xs[i] = x
+    self.ys[i] = y
+    self.mark_part(i)
+}
+
+fn Gui.size(mut self, Part p, int w, int h) {
+    i := self.check(p)
+    self.mark_part(i)
+    self.want(i, max(w, 0), max(h, 0))
+    self.fit_ws[i] = false
+    self.fit_hs[i] = false
+    self.mark_part(i)
+    self.layout_dirty = true
+}
+
+fn Gui.show(mut self, Part p, bool on) {
+    i := self.check(p)
+    self.shown[i] = on
+    self.mark_part(i)
+    self.layout_dirty = true
+}
+
+fn Gui.enable(mut self, Part p, bool on) {
+    i := self.check(p)
+    self.enabled[i] = on
+    self.mark_part(i)
+}
+
+// Colors as 0xRRGGBB (see rgb()); -1 keeps the theme's.
+fn Gui.colors(mut self, Part p, int back := -1, int text := -1, int line := -1) {
+    i := self.check(p)
+    self.backs[i] = back
+    self.fores[i] = text
+    self.lines[i] = line
+    self.mark_part(i)
+}
+
+fn Gui.style(mut self, Part p, Style style) {
+    i := self.check(p)
+    self.mark_part(i)
+    self.styles[i] = style
+    self.fit(i)
+    self.mark_part(i)
+    self.layout_dirty = true
+}
+
+fn Gui.align(mut self, Part p, Align a) {
+    i := self.check(p)
+    self.aligns[i] = a
+    self.mark_part(i)
+}
+
+// Removes the part and everything in it.
+fn Gui.remove(mut self, Part p) {
+    i := self.check(p)
+    self.mark_part(i)
+    for k in i..self.names.len {
+        if self.alive[k] and self.inside(k, i) {
+            self.alive[k] = false
+        }
+    }
+    if self.hover >= 0 and !self.alive[self.hover] {
+        self.hover = -1
+    }
+    if self.down >= 0 and !self.alive[self.down] {
+        self.down = -1
+    }
+    if self.focus >= 0 and !self.alive[self.focus] {
+        self.focus = -1
+    }
+    self.layout_dirty = true
+}
+
+fn Gui.set_theme(mut self, Theme t) {
+    self.theme = t
+    self.mark(0, 0, self.width, self.height)
+    if os == "windows" {
+        if self.opened and !self.headless and !self.closed {
+            self.win_background()
+        }
+    }
+}
+
+// A slider's value (a checkbox's: 1 when checked).
+fn Gui.value(self, Part p) -> int {
+    return self.values[self.check(p)]
+}
+
+fn Gui.set_value(mut self, Part p, int v) {
+    i := self.check(p)
+    switch self.kinds[i] {
+        case Kind.checkbox:
+            self.values[i] = min(max(v, 0), 1)
+        case Kind.dropdown:
+            self.choose(i, v)
+        default:
+            self.values[i] = min(max(v, self.lows[i]), self.highs[i])
+    }
+    self.mark_part(i)
+}
+
+fn Gui.checked(self, Part p) -> bool {
+    return self.values[self.check(p)] != 0
+}
+
+fn Gui.set_checked(mut self, Part p, bool on) {
+    i := self.check(p)
+    if on {
+        self.values[i] = 1
+    } else {
+        self.values[i] = 0
+    }
+    self.mark_part(i)
+}
+
+fn Gui.text_of(self, Part p) -> string {
+    return self.texts[self.check(p)]
+}
+
+fn Gui.name_of(self, Part p) -> string {
+    return self.names[self.check(p)]
+}
+
+// ---------- what happened ----------
+
+// Any part (the top one under the mouse) can be:
+//
+//     clicked   pressed and let go on it, since the last next()
+//     held      pressed now: while ui.held(b) { ... } runs until it's let go
+//     hovered   under the mouse now
+//     changed   its value changed by the user since the last next()
+//               (a slider dragged, a checkbox ticked)
+
+fn Gui.clicked(self, Part p) -> bool {
+    return self.clicks.contains(self.check(p))
+}
+
+fn Gui.changed(self, Part p) -> bool {
+    return self.changes.contains(self.check(p))
+}
+
+// (held and hovered take in what happened just now, without waiting, so
+// a loop on them sees the mouse move and let go)
+fn Gui.held(mut self, Part p) -> bool {
+    i := self.check(p)
+    self.pump()
+    return self.down == i
+}
+
+fn Gui.hovered(mut self, Part p) -> bool {
+    i := self.check(p)
+    self.pump()
+    return self.hover == i
+}
+
+// Takes in what has happened, without waiting, and draws it.
+fn Gui.pump(mut self) {
+    if self.opened and !self.headless and !self.closed {
+        if os == "windows" {
+            self.win_wait(0)
+        } else {
+            self.x11_wait(0)
+        }
+    }
+    self.draw()
+}
+
+// Draws what changed, waits until something happens and takes it in.
+// Closes the window; next() gives false from then on.
+fn Gui.close(mut self) {
+    if self.closed {
+        return
+    }
+    self.closed = true
+    if !self.opened or self.headless {
+        return
+    }
+    if os == "windows" {
+        unsafe win("user32.DestroyWindow", self.win32.hwnd)
+    } else {
+        self.x11_close()
+    }
+}
+
+// False once the window is closed (or couldn't be opened: see ui.error).
+fn Gui.next(mut self, int wait_ms := -1) -> bool {
+    self.clicks.clear()
+    self.changes.clear()
+    self.submits.clear()
+    self.keys.clear()
+    self.key = ""
+    if self.closed {
+        return false
+    }
+    if !self.opened {
+        self.opened = true
+        if !self.headless and !self.open_window() {
+            self.closed = true
+            return false
+        }
+        self.start()
+    }
+    self.draw()
+    if self.headless {
+        return true
+    }
+    if os == "windows" {
+        self.win_wait(wait_ms)
+    } else {
+        self.x11_wait(wait_ms)
+    }
+    self.draw()
+    return !self.closed
+}
+
+// Draws what changed now (next() does it too).
+fn Gui.draw(mut self) {
+    if !self.opened {
+        self.opened = true
+        self.start()
+    }
+    if self.layout_dirty {
+        self.relayout()
+    }
+    if self.dirty_x1 <= self.dirty_x0 or self.dirty_y1 <= self.dirty_y0 {
+        return
+    }
+    t0 := clock()
+    x0 := max(self.dirty_x0, 0)
+    y0 := max(self.dirty_y0, 0)
+    x1 := min(self.dirty_x1, self.width)
+    y1 := min(self.dirty_y1, self.height)
+    self.dirty_x0 = 0
+    self.dirty_x1 = 0
+    if x1 <= x0 or y1 <= y0 {
+        return
+    }
+    // the picture's rows those are (the same ones unless it's scaled)
+    py0 := y0
+    py1 := min(y1, self.pic_h)
+    switch self.scaling {
+        case Scaling.sharp:
+            py0 = y0 * self.scale / 100
+            py1 = min((y1 * self.scale + 99) / 100, self.pic_h)
+        default:
+    }
+    if self.band_h >= self.pic_h {
+        self.band_y = 0
+        self.paint_rows(x0, x1, py0, py1)
+        self.to_window(py0, py1)
+    } else {
+        y := py0
+        while y < py1 {
+            self.band_y = y
+            end := min(y + self.band_h, py1)
+            self.paint_rows(x0, x1, y, end)
+            self.to_window(y, end)
+            y = end
+        }
+    }
+    self.last_ns = clock() - t0
+    self.draw_ns += self.last_ns
+    self.draws += 1
+}
+
+// Draws picture rows r0 up to r1 again, between gui's x0 and x1.
+fn Gui.paint_rows(mut self, int x0, int x1, int r0, int r1) {
+    self.row0 = r0
+    self.row1 = r1
+    // (the last gui row reaching into the band: rounded up)
+    y1 := r1
+    switch self.scaling {
+        case Scaling.sharp:
+            y1 = (r1 * 100 + self.scale - 1) / self.scale
+        default:
+    }
+    self.paint(x0, self.unpx(r0), x1, y1)
+}
+
+// Draws what's in (x0, y0)-(x1, y1) of the picture again.
+fn Gui.paint(mut self, int x0, int y0, int x1, int y1) {
+    self.clip(x0, y0, x1, y1)
+    self.fill(x0, y0, x1 - x0, y1 - y0, self.theme.window)
+    for i in 0..self.names.len {
+        if !self.alive[i] or !self.visible(i) {
+            continue
+        }
+        x := self.abs_x(i)
+        y := self.abs_y(i)
+        if x >= x1 or y >= y1 or x + self.ws[i] <= x0 or y + self.hs[i] <= y0 {
+            continue
+        }
+        self.clip_to(i, x0, y0, x1, y1)
+        self.draw_part(i, x, y)
+    }
+    // an open dropdown's list, over everything
+    if self.open_drop >= 0 {
+        switch self.kinds[self.open_drop] {
+            case Kind.dropdown:
+                self.clip(x0, y0, x1, y1)
+                self.draw_drop_list()
+            default:
+        }
+    }
+}
+
+// Rows y0 up to y1 of the picture (in the band) to the window.
+fn Gui.to_window(mut self, int y0, int y1) {
+    if self.headless or self.closed {
+        return
+    }
+    if os == "windows" {
+        self.win_show(y0, y1)
+    } else {
+        self.x11_show(y0, y1)
+    }
+}
+
+// As if the mouse clicked here (for tests and scripts).
+fn Gui.click_at(mut self, int x, int y) {
+    self.draw()
+    self.mouse_move(x, y)
+    self.mouse_button(true)
+    self.mouse_button(false)
+}
+
+// ---------- the window ----------
+
+fn Gui.open_window(mut self) -> bool {
+    if os == "windows" {
+        return self.win_open()
+    }
+    return self.x11_open()
+}
+
+// Window options, for an open window (or the one about to open): false if
+// the system can't do it (ui.error says why).
+fn Gui.set_on_top(mut self, bool on) -> bool {
+    self.on_top = on
+    return self.window_options()
+}
+
+fn Gui.set_borderless(mut self, bool on) -> bool {
+    self.borderless = on
+    return self.window_options()
+}
+
+fn Gui.set_fixed_size(mut self, bool on) -> bool {
+    self.fixed_size = on
+    return self.window_options()
+}
+
+fn Gui.set_opacity(mut self, double o) -> bool {
+    self.opacity = min(max(o, 0.0), 1.0)
+    return self.window_options()
+}
+
+fn Gui.set_click_through(mut self, bool on) -> bool {
+    self.click_through = on
+    return self.window_options()
+}
+
+fn Gui.set_title_bar(mut self, bool on) -> bool {
+    self.title_bar = on
+    return self.window_options()
+}
+
+fn Gui.set_min_size(mut self, int w, int h) -> bool {
+    self.min_width = w
+    self.min_height = h
+    return self.window_options()
+}
+
+fn Gui.set_max_size(mut self, int w, int h) -> bool {
+    self.max_width = w
+    self.max_height = h
+    return self.window_options()
+}
+
+// A new title, shown at once.
+fn Gui.set_title(mut self, string title) {
+    self.title = title
+    if !self.opened or self.headless or self.closed {
+        return
+    }
+    if os == "windows" {
+        t := utf16(title)
+        unsafe win("user32.SetWindowTextW", self.win32.hwnd, unsafe memory(t))
+    } else {
+        self.x11_title()
+        self.x11_send()
+    }
+}
+
+// Moves the window (its top left corner on the screen).
+fn Gui.move_window(mut self, int x, int y) {
+    self.window_x = x
+    self.window_y = y
+    if !self.opened or self.headless or self.closed {
+        return
+    }
+    if os == "windows" {
+        // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        unsafe win("user32.SetWindowPos", self.win32.hwnd, 0, x, y, 0, 0, 0x15)
+    } else {
+        self.x11_place(x, y)
+    }
+}
+
+// The size the picture is kept to: the smallest and biggest allowed.
+fn Gui.size_limited(self, int w, int h) -> bool {
+    return self.min_width > 0 and w < self.min_width or self.min_height > 0 and h < self.min_height or self.max_width > 0 and w > self.max_width or self.max_height > 0 and h > self.max_height
+}
+
+fn Gui.window_options(mut self) -> bool {
+    if !self.opened or self.headless or self.closed {
+        return true
+    }
+    if os == "windows" {
+        return self.win_options()
+    }
+    return self.x11_options()
+}
+
+fn Gui.key_pressed(mut self, string name) {
+    if name == "" {
+        return
+    }
+    self.keys.add(name)
+    self.key = name
+    if self.focus >= 0 and self.alive[self.focus] and self.enabled[self.focus] and self.visible(self.focus) {
+        self.typed(self.focus, name)
+    }
+}
+
+// A key in the text box with the focus.
+fn Gui.typed(mut self, int i, string name) {
+    switch self.kinds[i] {
+        case Kind.textbox:
+            self.edit(i, name)
+        case Kind.dropdown:
+            self.drop_key(i, name)
+        default:
+            return
+    }
+}
+
+fn Gui.edit(mut self, int i, string key) {
+    n := self.texts[i].len
+    caret := min(self.values[i], n)
+    anchor := min(self.anchors[i], n)
+    lo := min(caret, anchor)
+    hi := max(caret, anchor)
+    if key.len == 1 {
+        self.put_text(i, key)
+        return
+    }
+    // ctrl+ and shift+ in front of a key's name
+    base := key
+    ctrl := false
+    shift := false
+    if base.starts_with("ctrl+") and base.len > 5 {
+        ctrl = true
+        base = base.slice(5, base.len)
+    }
+    if base.starts_with("shift+") and base.len > 6 {
+        shift = true
+        base = base.slice(6, base.len)
+    }
+    if ctrl and !shift and base.len == 1 {
+        if base == "a" {
+            self.select_in(i, 0, n)
+        } else if base == "c" or base == "x" {
+            if lo < hi {
+                self.copy(self.texts[i].slice(lo, hi))
+                if base == "x" {
+                    self.put_text(i, "")
+                }
+            }
+        } else if base == "v" {
+            self.paste_into(i)
+        }
+        return
+    }
+    cs := self.texts[i].chars()
+    // in right to left text, the arrows go the other way
+    back := "left"
+    ahead := "right"
+    order := bidi_order(cs)
+    if cs.len > 0 and order[0] != 0 and is_rtl(int(cs[order[order.len - 1]])) {
+        back = "right"
+        ahead = "left"
+    }
+    if base == "backspace" or base == "delete" {
+        if lo == hi {
+            // nothing selected: the letter (with Ctrl, the word) before or
+            // after the caret
+            if base == "backspace" {
+                lo = caret - 1
+                if ctrl {
+                    lo = word_back(cs, caret)
+                }
+                hi = caret
+            } else {
+                hi = caret + 1
+                if ctrl {
+                    hi = word_ahead(cs, caret)
+                }
+                lo = caret
+            }
+            if lo < 0 or hi > n or lo == hi {
+                return
+            }
+            self.anchors[i] = lo
+            self.values[i] = hi
+        }
+        self.put_text(i, "")
+        return
+    }
+    dest := caret
+    if base == back {
+        if lo < hi and !shift {
+            dest = lo
+        } else if ctrl {
+            dest = word_back(cs, caret)
+        } else {
+            dest = max(caret - 1, 0)
+        }
+    } else if base == ahead {
+        if lo < hi and !shift {
+            dest = hi
+        } else if ctrl {
+            dest = word_ahead(cs, caret)
+        } else {
+            dest = min(caret + 1, n)
+        }
+    } else if base == "home" {
+        dest = 0
+    } else if base == "end" {
+        dest = n
+    } else if base == "enter" {
+        self.submits.add(i)
+        return
+    } else if base == "tab" {
+        self.next_focus(i, shift)
+        return
+    } else {
+        return
+    }
+    // with Shift the selection grows from where it started
+    self.values[i] = dest
+    if !shift {
+        self.anchors[i] = dest
+    }
+    self.mark_part(i)
+}
+
+// Where Ctrl+left goes: the start of this word (or the one before).
+fn word_back(char[] cs, int at) -> int {
+    k := at
+    while k > 0 and cs[k - 1] == ' ' {
+        k -= 1
+    }
+    while k > 0 and cs[k - 1] != ' ' {
+        k -= 1
+    }
+    return k
+}
+
+// Where Ctrl+right goes: the start of the next word.
+fn word_ahead(char[] cs, int at) -> int {
+    k := at
+    while k < cs.len and cs[k] != ' ' {
+        k += 1
+    }
+    while k < cs.len and cs[k] == ' ' {
+        k += 1
+    }
+    return k
+}
+
+// s in place of what's selected in text box i (or at its caret).
+fn Gui.put_text(mut self, int i, string s) {
+    t := self.texts[i]
+    n := t.len
+    caret := min(self.values[i], n)
+    anchor := min(self.anchors[i], n)
+    lo := min(caret, anchor)
+    hi := max(caret, anchor)
+    text := t.slice(0, lo) + s + t.slice(hi, n)
+    self.values[i] = lo + s.len
+    self.anchors[i] = self.values[i]
+    if text != t {
+        self.texts[i] = text
+        if !self.changes.contains(i) {
+            self.changes.add(i)
+        }
+    }
+    self.mark_part(i)
+}
+
+fn Gui.select_in(mut self, int i, int from, int upto) {
+    n := self.texts[i].len
+    self.anchors[i] = min(max(from, 0), n)
+    self.values[i] = min(max(upto, 0), n)
+    self.mark_part(i)
+}
+
+// Selects letters `from` up to `upto` of a text box (the caret goes there).
+fn Gui.select(mut self, Part p, int from, int upto) {
+    self.select_in(self.check(p), from, upto)
+}
+
+// What's selected in a text box ("" if nothing is).
+fn Gui.selection(self, Part p) -> string {
+    i := self.check(p)
+    n := self.texts[i].len
+    lo := min(min(self.values[i], self.anchors[i]), n)
+    hi := min(max(self.values[i], self.anchors[i]), n)
+    return self.texts[i].slice(lo, hi)
+}
+
+// Puts text on the clipboard, for this program and others to paste.
+fn Gui.copy(mut self, string text) {
+    self.clipboard = text
+    if !self.opened or self.headless or self.closed {
+        return
+    }
+    if os == "windows" {
+        self.win_copy(text)
+    } else {
+        self.x11_copy()
+    }
+}
+
+// Ctrl+V in text box i: what's on the clipboard (on Linux it comes a
+// moment later, from the program that has it: see x11_event).
+fn Gui.paste_into(mut self, int i) {
+    if !self.opened or self.headless or self.closed {
+        text := self.clipboard
+        self.pasted(i, text)
+        return
+    }
+    if os == "windows" {
+        self.pasted(i, self.win_paste())
+    } else {
+        self.x11_paste(i)
+    }
+}
+
+// Pasted text into text box i, on one line, in place of what's selected.
+fn Gui.pasted(mut self, int i, string s) {
+    one := s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if one != "" {
+        self.put_text(i, one)
+    }
+}
+
+
+// ---------- seeing what's there ----------
+
+// Every part, and how drawing has gone.
+fn Gui.report(self) -> string {
+    out := "{self.title}: {self.width}x{self.height}, {self.draws} draws, {self.draw_ns / 1000} us in all, the last {self.last_ns / 1000} us\n"
+    for i in 0..self.names.len {
+        if !self.alive[i] {
+            continue
+        }
+        depth := 0
+        p := self.parents[i]
+        while p >= 0 {
+            depth += 1
+            p = self.parents[p]
+        }
+        flags := ""
+        if !self.shown[i] {
+            flags += " hidden"
+        }
+        if !self.enabled[i] {
+            flags += " off"
+        }
+        out += "{"  ".repeat(depth + 1)}{self.kinds[i]} {self.names[i]} at {self.xs[i]},{self.ys[i]} {self.ws[i]}x{self.hs[i]}{flags}"
+        if self.texts[i] != "" {
+            out += " \"{self.texts[i]}\""
+        }
+        out += "\n"
+    }
+    return out
+}
+
+// Writes the picture as a PPM file (to compare, or look at).
+fn Gui.save(mut self, string path) {
+    // (with a window: drawn whole for this, then a band again)
+    band := self.band_h < self.pic_h
+    if band {
+        self.picture(self.pic_h)
+        self.mark(0, 0, self.width, self.height)
+    }
+    self.draw()
+    out := "P3\n{self.pic_w} {self.pic_h}\n255\n"
+    for y in 0..self.pic_h {
+        row := ""
+        for x in 0..self.pic_w {
+            c := self.pixels[y * self.pic_w + x]
+            row += "{c >> 16 & 255} {c >> 8 & 255} {c & 255} "
+        }
+        out += row + "\n"
+    }
+    write_file(path, out)
+    if band {
+        self.picture(self.band_rows())
+    }
+}
+
+fn rgb(int r, int g, int b) -> int {
+    return (r & 255) << 16 | (g & 255) << 8 | b & 255
+}
+
+// ---------- inside ----------
+
+fn Gui.start(mut self) {
+    self.resized(self.px(self.width), self.px(self.height))
+}
+
+// The picture is now w x h (its real pixels; gui's are fewer when it's
+// scaled): all of it needs drawing.
+fn Gui.resized(mut self, int w, int h) {
+    self.pic_w = max(w, 1)
+    self.pic_h = max(h, 1)
+    self.width = self.pic_w
+    self.height = self.pic_h
+    switch self.scaling {
+        case Scaling.sharp:
+            self.width = max((self.pic_w * 100 + self.scale / 2) / self.scale, 1)
+            self.height = max((self.pic_h * 100 + self.scale / 2) / self.scale, 1)
+        default:
+    }
+    self.picture(self.band_rows())
+    self.mark(0, 0, self.width, self.height)
+}
+
+// A length or place in gui's pixels as the picture's (the same unless the
+// window is drawn scaled), and back (rounded down).
+// (Only Scaling.sharp changes the scale: other programs have none of this.)
+fn Gui.px(self, int v) -> int {
+    switch self.scaling {
+        case Scaling.sharp:
+            if v >= 0 {
+                return (v * self.scale + 50) / 100
+            }
+            return -((50 - v * self.scale) / 100)
+        default:
+            return v
+    }
+}
+
+fn Gui.unpx(self, int v) -> int {
+    switch self.scaling {
+        case Scaling.sharp:
+            if v >= 0 {
+                return v * 100 / self.scale
+            }
+            return -((99 - v * 100) / self.scale)
+        default:
+            return v
+    }
+}
+
+// Picture pixels x0..x1, y0..y1 need drawing again: the gui pixels that
+// cover them.
+fn Gui.mark_px(mut self, int x0, int y0, int x1, int y1) {
+    switch self.scaling {
+        case Scaling.sharp:
+            gx0 := x0 * 100 / self.scale
+            gy0 := y0 * 100 / self.scale
+            self.mark(gx0, gy0, (x1 * 100 + self.scale - 1) / self.scale - gx0, (y1 * 100 + self.scale - 1) / self.scale - gy0)
+        default:
+            self.mark(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+// A new scale (in percent): everything is drawn again for it, with
+// letters made for it.
+fn Gui.set_scale(mut self, int pct) {
+    if pct == self.scale or pct < 50 {
+        return
+    }
+    self.scale = pct
+    for k in 0..self.scaled_loaded.len {
+        self.scaled_loaded[k] = false
+    }
+}
+
+// How many rows of the picture are kept: all of them headless (ui.pixels
+// is the whole picture there), else about 32 thousand pixels' worth, so a
+// big window takes no more memory than a small one.
+fn Gui.band_rows(self) -> int {
+    if self.headless {
+        return self.pic_h
+    }
+    return min(max(32768 / self.pic_w, 1), self.pic_h)
+}
+
+// The picture as rows rows of the window's width.
+fn Gui.picture(mut self, int rows) {
+    self.band_h = rows
+    self.band_y = 0
+    n := self.pic_w * rows
+    if self.pixels.len != n {
+        self.pixels = [self.theme.window].repeat(n)
+    }
+}
+
+fn Gui.make(mut self, string name, Kind kind, string text, int x, int y, int w, int h, string parent, Style style) -> Part {
+    up := -1
+    if parent != "" {
+        up = self.get(parent).at
+    }
+    if self.has(name) {
+        assert(false, "gui: there's a part named \"{name}\" already")
+    }
+    self.names.add(name)
+    self.kinds.add(kind)
+    self.xs.add(x)
+    self.ys.add(y)
+    self.ws.add(w)
+    self.hs.add(h)
+    self.parents.add(up)
+    self.texts.add(text)
+    self.shown.add(true)
+    self.enabled.add(true)
+    self.alive.add(true)
+    self.values.add(0)
+    self.anchors.add(0)
+    self.scrolls.add(0)
+    self.hints.add("")
+    self.lows.add(0)
+    self.highs.add(0)
+    self.backs.add(-1)
+    self.fores.add(-1)
+    self.lines.add(-1)
+    self.styles.add(style)
+    self.aligns.add(Align.left)
+    self.layouts.add(Layout.free)
+    self.spacings.add(0)
+    self.paddings.add(0)
+    self.fills.add(false)
+    self.fit_ws.add(false)
+    self.fit_hs.add(false)
+    self.scroll_modes.add(Scroll.none)
+    self.scroll_ys.add(0)
+    self.content_hs.add(0)
+    self.choices.add("")
+    self.nat_ws.add(w)
+    self.nat_hs.add(h)
+    self.layout_dirty = true
+    i := self.names.len - 1
+    if w == 0 or h == 0 {
+        self.fit(i)
+    }
+    self.mark_part(i)
+    return Part(at = i)
+}
+
+// The size part i asks for (and has, until a layout says otherwise).
+fn Gui.want(mut self, int i, int w, int h) {
+    self.ws[i] = w
+    self.hs[i] = h
+    self.nat_ws[i] = w
+    self.nat_hs[i] = h
+}
+
+// Frames place their parts (inner frames first: their sizes count).
+fn Gui.relayout(mut self) {
+    self.layout_dirty = false
+    k := self.names.len - 1
+    while k >= 0 {
+        if self.alive[k] and self.kinds[k] == Kind.frame {
+            self.arrange(k)
+        }
+        k -= 1
+    }
+}
+
+fn Gui.arrange(mut self, int f) {
+    pad := self.paddings[f]
+    gap := self.spacings[f]
+    lay := self.layouts[f]
+    // how far what's in it reaches (to fit the frame to)
+    far_w := 0
+    far_h := 0
+    for c in f + 1..self.names.len {
+        if !self.alive[c] or self.parents[c] != f or !self.shown[c] {
+            continue
+        }
+        far_w = max(far_w, self.nat_ws[c])
+        far_h = max(far_h, self.nat_hs[c])
+    }
+    at := pad
+    for c in f + 1..self.names.len {
+        if !self.alive[c] or self.parents[c] != f or !self.shown[c] {
+            continue
+        }
+        switch lay {
+            case Layout.column:
+                w := self.nat_ws[c]
+                if self.fills[f] {
+                    w = far_w
+                    if !self.fit_ws[f] {
+                        w = self.ws[f] - 2 * pad - self.bar_room(f)
+                    }
+                }
+                self.place(c, pad, at, w, self.nat_hs[c])
+                at += self.nat_hs[c] + gap
+            case Layout.row:
+                h := self.nat_hs[c]
+                if self.fills[f] {
+                    h = far_h
+                    if !self.fit_hs[f] {
+                        h = self.hs[f] - 2 * pad
+                    }
+                }
+                self.place(c, at, pad, self.nat_ws[c], h)
+                at += self.nat_ws[c] + gap
+            default:
+                at = 0
+        }
+    }
+    // the frame's own size, when it takes that of its parts
+    want_w := self.ws[f]
+    want_h := self.hs[f]
+    switch lay {
+        case Layout.column:
+            want_w = far_w + 2 * pad
+            want_h = max(at - gap, pad) + pad
+        case Layout.row:
+            want_w = max(at - gap, pad) + pad
+            want_h = far_h + 2 * pad
+        default:
+            want_w = pad
+            want_h = pad
+            for c in f + 1..self.names.len {
+                if self.alive[c] and self.parents[c] == f and self.shown[c] {
+                    want_w = max(want_w, self.xs[c] + self.nat_ws[c] + pad)
+                    want_h = max(want_h, self.ys[c] + self.nat_hs[c] + pad)
+                }
+            }
+    }
+    // (a frame that scrolls keeps its height; what's in it is scrolled)
+    self.content_hs[f] = want_h
+    if self.fit_ws[f] {
+        self.nat_ws[f] = want_w + self.bar_room(f)
+    }
+    if self.fit_hs[f] {
+        self.nat_hs[f] = want_h
+    }
+    // (a frame inside a layout is placed by that one)
+    up := self.parents[f]
+    if up < 0 or self.layouts[up] == Layout.free {
+        self.place(f, self.xs[f], self.ys[f], self.nat_ws[f], self.nat_hs[f])
+    }
+}
+
+// Puts part i there, marking where it was and where it is if that moved.
+fn Gui.place(mut self, int i, int x, int y, int w, int h) {
+    if self.xs[i] == x and self.ys[i] == y and self.ws[i] == w and self.hs[i] == h {
+        return
+    }
+    self.mark_part(i)
+    self.xs[i] = x
+    self.ys[i] = y
+    self.ws[i] = w
+    self.hs[i] = h
+    self.mark_part(i)
+}
+
+// A part made to fit its text: as wide and as high as the text needs.
+fn Gui.fit(mut self, int i) {
+    switch self.kinds[i] {
+        case Kind.label:
+            self.want(i, self.text_width(i), self.fonts[self.load_font(self.styles[i])].height)
+        case Kind.checkbox:
+            self.want(i, 24 + self.text_width(i), max(self.fonts[self.load_font(self.styles[i])].height, 20))
+        case Kind.dropdown:
+            k := self.load_font(self.styles[i])
+            widest := 40
+            for o in self.options_of(i) {
+                widest = max(widest, text_width(self.fonts[k], o))
+            }
+            self.want(i, widest + 36, self.hs[i])
+        default:
+            return
+    }
+}
+
+fn Gui.check(self, Part p) -> int {
+    assert(p.at >= 0 and p.at < self.names.len, "gui: that isn't a part of this window")
+    assert(self.alive[p.at], "gui: the part \"{self.names[p.at]}\" was removed")
+    return p.at
+}
+
+fn Gui.visible(self, int i) -> bool {
+    k := i
+    while k >= 0 {
+        if !self.shown[k] or !self.alive[k] {
+            return false
+        }
+        k = self.parents[k]
+    }
+    return true
+}
+
+// Is k inside part p (or p itself)?
+fn Gui.inside(self, int k, int p) -> bool {
+    q := k
+    while q >= 0 {
+        if q == p {
+            return true
+        }
+        q = self.parents[q]
+    }
+    return false
+}
+
+fn Gui.abs_x(self, int i) -> int {
+    x := 0
+    k := i
+    while k >= 0 {
+        x += self.xs[k]
+        k = self.parents[k]
+    }
+    return x
+}
+
+fn Gui.abs_y(self, int i) -> int {
+    y := 0
+    k := i
+    while k >= 0 {
+        y += self.ys[k]
+        up := self.parents[k]
+        if up >= 0 {
+            y -= self.scroll_ys[up]
+        }
+        k = up
+    }
+    return y
+}
+
+// Needs drawing again: this part of the window.
+fn Gui.mark(mut self, int x, int y, int w, int h) {
+    if w <= 0 or h <= 0 {
+        return
+    }
+    if self.dirty_x1 <= self.dirty_x0 {
+        self.dirty_x0 = x
+        self.dirty_y0 = y
+        self.dirty_x1 = x + w
+        self.dirty_y1 = y + h
+        return
+    }
+    self.dirty_x0 = min(self.dirty_x0, x)
+    self.dirty_y0 = min(self.dirty_y0, y)
+    self.dirty_x1 = max(self.dirty_x1, x + w)
+    self.dirty_y1 = max(self.dirty_y1, y + h)
+}
+
+fn Gui.mark_part(mut self, int i) {
+    self.mark(self.abs_x(i), self.abs_y(i), self.ws[i], self.hs[i])
+}
+
+// Drawing only inside the dirty box and the part's parents.
+fn Gui.clip_to(mut self, int i, int x0, int y0, int x1, int y1) {
+    cx0 := x0
+    cy0 := y0
+    cx1 := x1
+    cy1 := y1
+    p := self.parents[i]
+    while p >= 0 {
+        px := self.abs_x(p)
+        py := self.abs_y(p)
+        cx0 = max(cx0, px)
+        cy0 = max(cy0, py)
+        cx1 = min(cx1, px + self.ws[p])
+        cy1 = min(cy1, py + self.hs[p])
+        switch self.scroll_modes[p] {
+            case Scroll.vertical:
+                // inside its border, and off its scrollbar
+                cy0 = max(cy0, py + 1)
+                cy1 = min(cy1, py + self.hs[p] - 1)
+                cx1 = min(cx1, px + self.ws[p] - 1 - self.bar_shown(p))
+            default:
+        }
+        p = self.parents[p]
+    }
+    self.clip(cx0, cy0, cx1, cy1)
+}
+
+fn Gui.clip(mut self, int x0, int y0, int x1, int y1) {
+    self.clip_x0 = max(x0, 0)
+    self.clip_y0 = max(y0, 0)
+    self.clip_x1 = min(x1, self.width)
+    self.clip_y1 = min(y1, self.height)
+}
+
+// ---------- each kind of part ----------
+
+fn Gui.draw_part(mut self, int i, int x, int y) {
+    switch self.kinds[i] {
+        case Kind.frame:
+            self.draw_frame(i, x, y)
+        case Kind.label:
+            self.draw_label(i, x, y)
+        case Kind.button:
+            self.draw_button(i, x, y)
+        case Kind.slider:
+            self.draw_slider(i, x, y)
+        case Kind.checkbox:
+            self.draw_checkbox(i, x, y)
+        case Kind.textbox:
+            self.draw_textbox(i, x, y)
+        case Kind.dropdown:
+            self.draw_dropdown(i, x, y)
+    }
+}
+
+// Does the part look different under the mouse or pressed?
+fn Gui.reacts(self, int i) -> bool {
+    switch self.kinds[i] {
+        case Kind.button, Kind.slider, Kind.checkbox, Kind.textbox, Kind.dropdown:
+            return true
+        default:
+            return false
+    }
+}
+
+fn Gui.draw_frame(mut self, int i, int x, int y) {
+    // (-2: none, for a group)
+    if self.backs[i] != -2 {
+        self.fill(x, y, self.ws[i], self.hs[i], pick(self.backs[i], self.theme.frame))
+    }
+    if self.lines[i] != -2 {
+        self.border(x, y, self.ws[i], self.hs[i], pick(self.lines[i], self.theme.line))
+    }
+    switch self.scroll_modes[i] {
+        case Scroll.vertical:
+            self.draw_bar(i, x, y)
+        default:
+    }
+}
+
+fn Gui.draw_bar(mut self, int i, int x, int y) {
+    if self.bar_shown(i) > 0 {
+        bx := x + self.ws[i] - 1 - BAR
+        self.fill(bx, y + 1, BAR, self.hs[i] - 2, self.theme.window)
+        ty := self.thumb_y(i)
+        thumb := self.theme.button_line
+        if self.bar_drag == i {
+            thumb = self.theme.accent
+        } else if self.hover == i and self.mouse_x >= bx {
+            thumb = self.theme.text
+        }
+        self.fill(bx + 2, y + ty, BAR - 4, self.thumb_h(i), thumb)
+    }
+}
+
+// ---------- dropdowns ----------
+
+// The rows an open list has, a row's height.
+const ROW := 24
+
+fn Gui.draw_dropdown(mut self, int i, int x, int y) {
+    back := pick(self.backs[i], self.theme.button)
+    if self.enabled[i] and (self.hover == i or self.open_drop == i) {
+        back = self.theme.button_hover
+    }
+    line := pick(self.lines[i], self.theme.button_line)
+    color := pick(self.fores[i], self.theme.text)
+    if !self.enabled[i] {
+        color = self.theme.faint
+        line = self.theme.line
+    }
+    w := self.ws[i]
+    h := self.hs[i]
+    self.fill(x, y, w, h, back)
+    if self.focus == i {
+        line = self.theme.accent
+        self.border(x + 1, y + 1, w - 2, h - 2, line)
+    }
+    self.border(x, y, w, h, line)
+    // the choice, cut before the arrow
+    old_x1 := self.clip_x1
+    self.clip_x1 = min(self.clip_x1, x + w - 24)
+    k := self.load_font(self.styles[i])
+    text := self.texts[i]
+    self.draw_text(k, text, x + 8, y + (h - self.fonts[k].height) / 2, color)
+    self.clip_x1 = old_x1
+    // the arrow: down, or up while the list is open
+    ax := x + w - 16
+    ay := y + h / 2 - 2
+    for r in 0..4 {
+        if self.open_drop == i {
+            self.fill(ax + r, ay + 3 - r, 9 - 2 * r, 1, color)
+        } else {
+            self.fill(ax + r, ay + r, 9 - 2 * r, 1, color)
+        }
+    }
+}
+
+// Opens dropdown i's list: below it, or above if there's more room there,
+// as many rows as fit (the rest scroll), the chosen one showing.
+fn Gui.open_list(mut self, int i) {
+    n := self.options_of(i).len
+    if n == 0 {
+        return
+    }
+    if self.open_drop >= 0 {
+        self.close_drop()
+    }
+    top := self.abs_y(i)
+    below := self.height - (top + self.hs[i]) - 2
+    above := top - 2
+    room := below
+    if n * ROW + 2 > below and above > below {
+        room = above
+    }
+    rows := min(n, max((room - 2) / ROW, 1))
+    self.drop_rows = rows
+    self.drop_x = self.abs_x(i)
+    self.drop_w = self.ws[i]
+    self.drop_y = top + self.hs[i]
+    if room == above and room != below {
+        self.drop_y = top - rows * ROW - 2
+    }
+    self.drop_hover = self.values[i]
+    self.drop_first = min(max(self.values[i] - rows / 2, 0), n - rows)
+    self.open_drop = i
+    self.mark_drop()
+    self.mark_part(i)
+}
+
+fn Gui.close_drop(mut self) {
+    if self.open_drop < 0 {
+        return
+    }
+    self.mark_drop()
+    self.mark_part(self.open_drop)
+    self.open_drop = -1
+}
+
+fn Gui.mark_drop(mut self) {
+    self.mark(self.drop_x, self.drop_y, self.drop_w, self.drop_rows * ROW + 2)
+}
+
+// Which row of the open list (x, y) is on, or -1.
+fn Gui.drop_row(self, int x, int y) -> int {
+    if x < self.drop_x or x >= self.drop_x + self.drop_w or y < self.drop_y + 1 or y >= self.drop_y + 1 + self.drop_rows * ROW {
+        return -1
+    }
+    return (y - self.drop_y - 1) / ROW
+}
+
+fn Gui.draw_drop_list(mut self) {
+    i := self.open_drop
+    opts := self.options_of(i)
+    x := self.drop_x
+    y := self.drop_y
+    w := self.drop_w
+    h := self.drop_rows * ROW + 2
+    self.fill(x, y, w, h, self.theme.frame)
+    self.border(x, y, w, h, self.theme.button_line)
+    k := self.load_font(self.styles[i])
+    scrolls := self.drop_rows < opts.len
+    for r in 0..self.drop_rows {
+        c := self.drop_first + r
+        ry := y + 1 + r * ROW
+        if c == self.drop_hover {
+            self.fill(x + 1, ry, w - 2, ROW, self.theme.selection)
+        }
+        color := self.theme.text
+        if c == self.values[i] {
+            color = self.theme.accent
+        }
+        old_x1 := self.clip_x1
+        self.clip_x1 = min(self.clip_x1, x + w - 6)
+        self.draw_text(k, opts[c], x + 8, ry + (ROW - self.fonts[k].height) / 2, color)
+        self.clip_x1 = old_x1
+    }
+    if scrolls {
+        // where the rows showing are in the whole list
+        inner := h - 2
+        th := max(inner * self.drop_rows / opts.len, 12)
+        ty := (inner - th) * self.drop_first / (opts.len - self.drop_rows)
+        self.fill(x + w - 5, y + 1 + ty, 3, th, self.theme.button_line)
+    }
+}
+
+// A key on a dropdown with the focus: up and down pick (in the open list,
+// move), Enter or Space opens the list or takes the choice, Escape closes it.
+fn Gui.drop_key(mut self, int i, string key) {
+    n := self.options_of(i).len
+    open := self.open_drop == i
+    if key == "tab" or key == "shift+tab" {
+        self.close_drop()
+        self.next_focus(i, key == "shift+tab")
+        return
+    }
+    if open {
+        pick_at := self.drop_hover
+        if key == "up" {
+            pick_at -= 1
+        } else if key == "down" {
+            pick_at += 1
+        } else if key == "home" {
+            pick_at = 0
+        } else if key == "end" {
+            pick_at = n - 1
+        } else if key == "enter" or key == " " {
+            self.close_drop()
+            if self.drop_hover != self.values[i] {
+                self.choose(i, self.drop_hover)
+                self.changes.add(i)
+            }
+            return
+        } else if key == "escape" {
+            self.close_drop()
+            return
+        } else {
+            return
+        }
+        pick_at = min(max(pick_at, 0), n - 1)
+        self.drop_hover = pick_at
+        // kept in the rows that show
+        if pick_at < self.drop_first {
+            self.drop_first = pick_at
+        } else if pick_at >= self.drop_first + self.drop_rows {
+            self.drop_first = pick_at - self.drop_rows + 1
+        }
+        self.mark_drop()
+        return
+    }
+    if key == "enter" or key == " " {
+        self.open_list(i)
+        return
+    }
+    k := self.values[i]
+    if key == "up" {
+        k -= 1
+    } else if key == "down" {
+        k += 1
+    } else if key == "home" {
+        k = 0
+    } else if key == "end" {
+        k = n - 1
+    } else {
+        return
+    }
+    k = min(max(k, 0), n - 1)
+    if k != self.values[i] {
+        self.choose(i, k)
+        self.changes.add(i)
+    }
+}
+
+// The focus to the next part that takes keys (a text box, a dropdown), or
+// with back the one before.
+fn Gui.next_focus(mut self, int i, bool back) {
+    count := self.names.len
+    for k in 1..count {
+        j := (i + k) % count
+        if back {
+            j = (i - k + count) % count
+        }
+        if self.alive[j] and self.enabled[j] and self.visible(j) and (self.kinds[j] == Kind.textbox or self.kinds[j] == Kind.dropdown) {
+            self.set_focus(j)
+            return
+        }
+    }
+}
+
+// ---------- scrolling frames ----------
+
+// The scrollbar's width.
+const BAR := 10
+
+// Room kept for the scrollbar in a frame that scrolls.
+fn Gui.bar_room(self, int f) -> int {
+    switch self.scroll_modes[f] {
+        case Scroll.vertical:
+            return BAR
+        default:
+            return 0
+    }
+}
+
+// The scrollbar's width when it shows (what's in the frame is taller
+// than it), else 0.
+fn Gui.bar_shown(self, int f) -> int {
+    switch self.scroll_modes[f] {
+        case Scroll.vertical:
+            if self.content_hs[f] > self.hs[f] {
+                return BAR
+            }
+        default:
+    }
+    return 0
+}
+
+fn Gui.most_scroll(self, int f) -> int {
+    return max(self.content_hs[f] - self.hs[f], 0)
+}
+
+// The thumb's height and where it starts (from the frame's top).
+fn Gui.thumb_h(self, int f) -> int {
+    inner := self.hs[f] - 2
+    return min(max(inner * self.hs[f] / max(self.content_hs[f], 1), 20), inner)
+}
+
+fn Gui.thumb_y(self, int f) -> int {
+    room := self.hs[f] - 2 - self.thumb_h(f)
+    most := self.most_scroll(f)
+    if most == 0 {
+        return 1
+    }
+    return 1 + room * self.scroll_ys[f] / most
+}
+
+fn Gui.scroll_to(mut self, int f, int y) {
+    to_y := min(max(y, 0), self.most_scroll(f))
+    if to_y == self.scroll_ys[f] {
+        return
+    }
+    self.scroll_ys[f] = to_y
+    self.mark_part(f)
+    // what's under the mouse moved
+    self.mouse_move(self.mouse_x, self.mouse_y)
+}
+
+// The mouse wheel turned (120 a notch, down when positive): the nearest
+// frame under the mouse that can scroll that way scrolls 3 lines a notch.
+fn Gui.wheel(mut self, int delta) {
+    if self.layout_dirty {
+        self.relayout()
+    }
+    if self.open_drop >= 0 {
+        switch self.kinds[self.open_drop] {
+            case Kind.dropdown:
+                if self.drop_row(self.mouse_x, self.mouse_y) >= 0 {
+                n := self.options_of(self.open_drop).len
+                first := min(max(self.drop_first + delta / 40, 0), n - self.drop_rows)
+                if first != self.drop_first {
+                    self.drop_hover += first - self.drop_first
+                    self.drop_first = first
+                    self.mark_drop()
+                }
+                return
+                }
+            default:
+        }
+    }
+    k := self.part_at(self.mouse_x, self.mouse_y)
+    while k >= 0 {
+        switch self.scroll_modes[k] {
+            case Scroll.vertical:
+                if self.bar_shown(k) > 0 {
+                    before := self.scroll_ys[k]
+                    self.scroll_to(k, before + delta * 48 / 120)
+                    if self.scroll_ys[k] != before {
+                        return
+                    }
+                }
+            default:
+        }
+        k = self.parents[k]
+    }
+}
+
+// A press on a scrollbar: on the thumb it's taken (see mouse_move),
+// above or below it a page goes by. False when it's not on a bar.
+fn Gui.bar_press(mut self, int f) -> bool {
+    k := f
+    while k >= 0 {
+        switch self.scroll_modes[k] {
+            case Scroll.vertical:
+                if self.bar_shown(k) > 0 {
+                    return self.bar_hit(k)
+                }
+            default:
+        }
+        k = self.parents[k]
+    }
+    return false
+}
+
+// A press on frame k's scrollbar? (Then it's taken or pages.)
+fn Gui.bar_hit(mut self, int k) -> bool {
+    bx := self.abs_x(k) + self.ws[k] - 1 - BAR
+    if self.mouse_x < bx or self.mouse_x >= bx + BAR {
+        return false
+    }
+    at := self.mouse_y - self.abs_y(k)
+    ty := self.thumb_y(k)
+    if at >= ty and at < ty + self.thumb_h(k) {
+        self.bar_drag = k
+        self.bar_grab = at - ty
+        self.mark_part(k)
+    } else if at < ty {
+        self.scroll_to(k, self.scroll_ys[k] - self.hs[k] + 20)
+    } else {
+        self.scroll_to(k, self.scroll_ys[k] + self.hs[k] - 20)
+    }
+    return true
+}
+
+// The thumb dragged to the mouse.
+fn Gui.bar_dragged(mut self) {
+    f := self.bar_drag
+    room := self.hs[f] - 2 - self.thumb_h(f)
+    if room > 0 {
+        top := self.mouse_y - self.abs_y(f) - self.bar_grab - 1
+        self.scroll_to(f, top * self.most_scroll(f) / room)
+    }
+}
+
+// A part in a scrolling frame scrolled into view (like a text box Tab
+// went to).
+fn Gui.reveal(mut self, int i) {
+    k := i
+    while self.parents[k] >= 0 {
+        f := self.parents[k]
+        switch self.scroll_modes[f] {
+            case Scroll.vertical:
+                if self.bar_shown(f) > 0 {
+                    top := self.abs_y(i) - self.abs_y(f)
+                    if top < 0 {
+                        self.scroll_to(f, self.scroll_ys[f] + top - 4)
+                    } else if top + self.hs[i] > self.hs[f] {
+                        self.scroll_to(f, self.scroll_ys[f] + top + self.hs[i] - self.hs[f] + 4)
+                    }
+                }
+            default:
+        }
+        k = f
+    }
+}
+
+fn Gui.draw_label(mut self, int i, int x, int y) {
+    if self.backs[i] >= 0 {
+        self.fill(x, y, self.ws[i], self.hs[i], self.backs[i])
+    }
+    color := pick(self.fores[i], self.theme.text)
+    if !self.enabled[i] {
+        color = self.theme.faint
+    }
+    self.text_in(i, x, y, color)
+}
+
+fn Gui.draw_button(mut self, int i, int x, int y) {
+    back := pick(self.backs[i], self.theme.button)
+    if self.enabled[i] and self.down == i and self.hover == i {
+        back = self.theme.button_down
+    } else if self.enabled[i] and self.hover == i {
+        back = self.theme.button_hover
+    }
+    line := pick(self.lines[i], self.theme.button_line)
+    color := pick(self.fores[i], self.theme.text)
+    if !self.enabled[i] {
+        color = self.theme.faint
+        line = self.theme.line
+    }
+    self.fill(x, y, self.ws[i], self.hs[i], back)
+    self.border(x, y, self.ws[i], self.hs[i], line)
+    self.text_in(i, x, y, color)
+}
+
+fn Gui.draw_slider(mut self, int i, int x, int y) {
+    w := self.ws[i]
+    h := self.hs[i]
+    accent := pick(self.fores[i], self.theme.accent)
+    track := pick(self.backs[i], self.theme.line)
+    if !self.enabled[i] {
+        accent = self.theme.faint
+    }
+    if self.enabled[i] and (self.hover == i or self.down == i) {
+        accent = self.theme.accent_hover
+    }
+    // the track, filled up to the thumb
+    tx := x + 6 + self.slider_pos(i)
+    ty := y + h / 2 - 2
+    self.fill(x + 6, ty, tx - x - 6, 4, accent)
+    self.fill(tx, ty, x + w - 6 - tx, 4, track)
+    // the thumb
+    self.fill(tx - 6, y + 2, 12, h - 4, self.theme.frame)
+    self.border(tx - 6, y + 2, 12, h - 4, accent)
+}
+
+// How far along the track (in pixels) the thumb is.
+fn Gui.slider_pos(self, int i) -> int {
+    span := self.highs[i] - self.lows[i]
+    if span <= 0 {
+        return 0
+    }
+    return int(int.long(self.values[i] - self.lows[i]) * (self.ws[i] - 12) / span)
+}
+
+// The slider's value for the mouse at x.
+fn Gui.slide(mut self, int i, int x) {
+    span := self.highs[i] - self.lows[i]
+    room := max(self.ws[i] - 12, 1)
+    along := min(max(x - self.abs_x(i) - 6, 0), room)
+    v := self.lows[i] + int((int.long(along) * span + room / 2) / room)
+    if v != self.values[i] {
+        self.values[i] = v
+        if !self.changes.contains(i) {
+            self.changes.add(i)
+        }
+        self.mark_part(i)
+    }
+}
+
+fn Gui.draw_checkbox(mut self, int i, int x, int y) {
+    size := 16
+    by := y + (self.hs[i] - size) / 2
+    on := self.values[i] != 0
+    line := pick(self.lines[i], self.theme.button_line)
+    back := self.theme.frame
+    if on {
+        back = self.theme.accent
+        line = self.theme.accent
+        if self.hover == i and self.enabled[i] {
+            back = self.theme.accent_hover
+            line = back
+        }
+    } else if self.hover == i and self.enabled[i] {
+        back = self.theme.button_hover
+    }
+    if !self.enabled[i] {
+        line = self.theme.line
+        if on {
+            back = self.theme.faint
+        }
+    }
+    self.fill(x, by, size, size, back)
+    self.border(x, by, size, size, line)
+    if on {
+        // a tick: down from the left, up to the right (on a scaled picture,
+        // stepped in its own pixels, so it stays a smooth line)
+        sharp := false
+        switch self.scaling {
+            case Scaling.sharp:
+                if self.scale != 100 {
+                    sharp = true
+                    t := max(self.px(2), 2)
+                    for k in 0..self.px(4) {
+                        self.fill_clipped(self.px(x + 3) + k, self.px(by + 7) + k, t, t, self.theme.frame)
+                    }
+                    for k in 0..self.px(7) {
+                        self.fill_clipped(self.px(x + 7) + k, self.px(by + 9) - k, t, t, self.theme.frame)
+                    }
+                }
+            default:
+        }
+        if !sharp {
+            for k in 0..4 {
+                self.fill(x + 3 + k, by + 7 + k, 2, 2, self.theme.frame)
+            }
+            for k in 0..7 {
+                self.fill(x + 7 + k, by + 9 - k, 2, 2, self.theme.frame)
+            }
+        }
+    }
+    color := pick(self.fores[i], self.theme.text)
+    if !self.enabled[i] {
+        color = self.theme.faint
+    }
+    k := self.load_font(self.styles[i])
+    text := self.texts[i]
+    self.draw_text(k, text, x + size + 8, y + (self.hs[i] - self.fonts[k].height) / 2, color)
+}
+
+fn Gui.draw_textbox(mut self, int i, int x, int y) {
+    w := self.ws[i]
+    h := self.hs[i]
+    on := self.focus == i
+    line := pick(self.lines[i], self.theme.button_line)
+    if on {
+        line = self.theme.accent
+    } else if self.hover == i and self.enabled[i] {
+        line = self.theme.text
+    }
+    if !self.enabled[i] {
+        line = self.theme.line
+    }
+    self.fill(x, y, w, h, pick(self.backs[i], self.theme.frame))
+    self.border(x, y, w, h, line)
+    if on {
+        // a second line inside: the focus shows clearly, without color only
+        self.border(x + 1, y + 1, w - 2, h - 2, line)
+    }
+    // the text, moved left as far as it takes to show the caret
+    k := self.load_font(self.styles[i])
+    inner := w - 12
+    shift := self.text_shift(i)
+    cx := self.caret_x(i) + shift
+    if cx - self.scrolls[i] > inner {
+        self.scrolls[i] = cx - inner
+    }
+    if cx < self.scrolls[i] {
+        self.scrolls[i] = cx
+    }
+    old_x0 := self.clip_x0
+    old_x1 := self.clip_x1
+    self.clip_x0 = max(self.clip_x0, x + 4)
+    self.clip_x1 = min(self.clip_x1, x + w - 4)
+    ty := y + (h - self.fonts[k].height) / 2
+    text := self.texts[i]
+    // what's selected, behind its letters
+    lo := min(self.values[i], self.anchors[i])
+    hi := max(self.values[i], self.anchors[i])
+    if on and lo < hi {
+        cs := text.chars()
+        order := bidi_order(cs)
+        fx := x + 6 + shift - self.scrolls[i]
+        for v in 0..order.len {
+            gw := self.fonts[k].metrics[glyph(int(cs[order[v]])) * 6]
+            if order[v] >= lo and order[v] < hi {
+                self.fill(fx, ty, gw, self.fonts[k].height, self.theme.selection)
+            }
+            fx += gw
+        }
+    }
+    if text == "" and !on {
+        hint := self.hints[i]
+        self.draw_text(k, hint, x + 6, ty, self.theme.faint)
+    } else {
+        color := pick(self.fores[i], self.theme.text)
+        if !self.enabled[i] {
+            color = self.theme.faint
+        }
+        self.draw_text(k, text, x + 6 + shift - self.scrolls[i], ty, color)
+    }
+    if on {
+        self.fill(x + 6 + cx - self.scrolls[i], ty, 1, self.fonts[k].height, self.theme.text)
+    }
+    self.clip_x0 = old_x0
+    self.clip_x1 = old_x1
+}
+
+// Right to left text that fits sits at the box's right edge.
+fn Gui.text_shift(mut self, int i) -> int {
+    cs := self.texts[i].chars()
+    if cs.len == 0 {
+        return 0
+    }
+    order := bidi_order(cs)
+    if order[0] == 0 or !is_rtl(int(cs[order[order.len - 1]])) {
+        return 0
+    }
+    k := self.load_font(self.styles[i])
+    return max(self.ws[i] - 12 - text_width(self.fonts[k], self.texts[i]), 0)
+}
+
+// Where the caret goes (pixels from the text's start), right to left text
+// included.
+fn Gui.caret_x(mut self, int i) -> int {
+    k := self.load_font(self.styles[i])
+    return caret_place(self.fonts[k], self.texts[i], self.values[i])
+}
+
+// The caret place nearest to the mouse at x.
+fn Gui.caret_at(mut self, int i, int x) -> int {
+    k := self.load_font(self.styles[i])
+    want := x - self.abs_x(i) - 6 + self.scrolls[i] - self.text_shift(i)
+    n := self.texts[i].len
+    best := 0
+    far := 1000000
+    for c in 0..n + 1 {
+        d := abs(caret_place(self.fonts[k], self.texts[i], c) - want)
+        if d < far {
+            far = d
+            best = c
+        }
+    }
+    return best
+}
+
+// Pixels from the start of s (as shown) to the caret before letter `at`.
+fn caret_place(Font f, string s, int at) -> int {
+    cs := s.chars()
+    order := bidi_order(cs)
+    if at >= cs.len {
+        // after the last letter: its right edge (left, in right to left text)
+        if cs.len > 0 and order[0] != 0 and is_rtl(int(cs[order[order.len - 1]])) {
+            return 0
+        }
+        return text_width(f, s)
+    }
+    x := 0
+    for v in 0..order.len {
+        w := f.metrics[glyph(int(cs[order[v]])) * 6]
+        if order[v] == at {
+            if is_rtl(int(cs[at])) {
+                return x + w
+            }
+            return x
+        }
+        x += w
+    }
+    return x
+}
+
+fn pick(int own, int theme) -> int {
+    if own >= 0 {
+        return own
+    }
+    return theme
+}
+
+// ---------- input ----------
+
+fn Gui.mouse_move(mut self, int x, int y) {
+    self.mouse_x = x
+    self.mouse_y = y
+    if self.open_drop >= 0 {
+        switch self.kinds[self.open_drop] {
+            case Kind.dropdown:
+                row := self.drop_row(x, y)
+                if row >= 0 {
+                    // over the open list: nothing under it reacts
+                    if self.drop_first + row != self.drop_hover {
+                        self.drop_hover = self.drop_first + row
+                        self.mark_drop()
+                    }
+                    if self.hover >= 0 {
+                        self.mark_if_reacts(self.hover)
+                        self.hover = -1
+                    }
+                    return
+                }
+            default:
+        }
+    }
+    over := self.part_at(x, y)
+    if over != self.hover {
+        self.mark_if_reacts(self.hover)
+        self.hover = over
+        self.mark_if_reacts(over)
+    }
+    if self.bar_drag >= 0 {
+        switch self.scroll_modes[self.bar_drag] {
+            case Scroll.vertical:
+                self.bar_dragged()
+            default:
+        }
+        return
+    }
+    if self.down >= 0 {
+        self.dragged(self.down, x)
+    }
+}
+
+fn Gui.mouse_button(mut self, bool down) {
+    if self.open_drop >= 0 {
+        switch self.kinds[self.open_drop] {
+            case Kind.dropdown:
+                row := self.drop_row(self.mouse_x, self.mouse_y)
+                if row >= 0 {
+                    // let go on a choice: that one
+                    if !down {
+                        i := self.open_drop
+                        k := self.drop_first + row
+                        self.close_drop()
+                        if k != self.values[i] {
+                            self.choose(i, k)
+                            self.changes.add(i)
+                        }
+                    }
+                    return
+                }
+                if down and self.hover != self.open_drop {
+                    // a press anywhere else closes the list (and does nothing else)
+                    self.close_drop()
+                    return
+                }
+            default:
+        }
+    }
+    if !down and self.bar_drag >= 0 {
+        f := self.bar_drag
+        self.bar_drag = -1
+        self.mark_part(f)
+        return
+    }
+    if down and self.bar_press(self.hover) {
+        return
+    }
+    if down and self.drag_anywhere and self.opened and !self.headless and (self.hover < 0 or !self.reacts(self.hover)) {
+        // not on a control (a button, slider...): moving the window
+        self.press(-1)
+        if os == "windows" {
+            self.win_drag()
+        } else {
+            self.x11_drag()
+        }
+        return
+    }
+    if down {
+        self.press(self.hover)
+        self.down = self.hover
+        if self.down >= 0 {
+            self.mark_if_reacts(self.down)
+            self.dragged(self.down, self.mouse_x)
+        }
+        return
+    }
+    if self.down >= 0 {
+        i := self.down
+        self.down = -1
+        self.mark_if_reacts(i)
+        if i == self.hover {
+            self.clicks.add(i)
+            self.let_go(i)
+        }
+    }
+}
+
+// The mouse button went down on part i (or on nothing: -1).
+fn Gui.press(mut self, int i) {
+    if i >= 0 {
+        switch self.kinds[i] {
+            case Kind.dropdown:
+                self.set_focus(i)
+                if self.open_drop == i {
+                    self.close_drop()
+                } else {
+                    self.open_list(i)
+                }
+                return
+            case Kind.textbox:
+                self.set_focus(i)
+                at := self.caret_at(i, self.mouse_x)
+                // presses in a row at one place: a word, then all of it
+                now := clock()
+                if self.press_part == i and now - self.press_ns < 400000000 and abs(at - self.press_caret) <= 1 {
+                    self.presses += 1
+                } else {
+                    self.presses = 1
+                }
+                self.press_part = i
+                self.press_ns = now
+                self.press_caret = at
+                if self.presses == 2 {
+                    cs := self.texts[i].chars()
+                    lo := at
+                    while lo > 0 and cs[lo - 1] != ' ' {
+                        lo -= 1
+                    }
+                    hi := at
+                    while hi < cs.len and cs[hi] != ' ' {
+                        hi += 1
+                    }
+                    self.select_in(i, lo, hi)
+                } else if self.presses >= 3 {
+                    self.select_in(i, 0, self.texts[i].len)
+                } else {
+                    self.select_in(i, at, at)
+                }
+                return
+            default:
+        }
+    }
+    self.set_focus(-1)
+}
+
+fn Gui.set_focus(mut self, int i) {
+    if i == self.focus {
+        return
+    }
+    if self.focus >= 0 and self.alive[self.focus] {
+        self.mark_part(self.focus)
+    }
+    self.focus = i
+    if i >= 0 {
+        self.mark_part(i)
+        self.reveal(i)
+    }
+}
+
+// The mouse moved with part i held.
+fn Gui.dragged(mut self, int i, int x) {
+    switch self.kinds[i] {
+        case Kind.slider:
+            self.slide(i, x)
+        case Kind.textbox:
+            // dragging selects (not after a double press: that kept a word)
+            if self.presses == 1 {
+                at := self.caret_at(i, x)
+                if at != self.values[i] {
+                    self.values[i] = at
+                    self.mark_part(i)
+                }
+            }
+        default:
+            return
+    }
+}
+
+// Part i was clicked.
+fn Gui.let_go(mut self, int i) {
+    switch self.kinds[i] {
+        case Kind.checkbox:
+            self.values[i] = 1 - self.values[i]
+            self.changes.add(i)
+            self.mark_part(i)
+        default:
+            return
+    }
+}
+
+fn Gui.mark_if_reacts(mut self, int i) {
+    if i >= 0 and self.alive[i] and self.reacts(i) {
+        self.mark_part(i)
+    }
+}
+
+fn Gui.mouse_left(mut self) {
+    self.mark_if_reacts(self.hover)
+    self.hover = -1
+}
+
+// The top part under (x, y), or -1.
+fn Gui.part_at(self, int x, int y) -> int {
+    k := self.names.len - 1
+    while k >= 0 {
+        if self.alive[k] and self.enabled[k] and self.visible(k) {
+            px := self.abs_x(k)
+            py := self.abs_y(k)
+            if x >= px and y >= py and x < px + self.ws[k] and y < py + self.hs[k] and self.not_cut(k, x, y) {
+                return k
+            }
+        }
+        k -= 1
+    }
+    return -1
+}
+
+// Isn't (x, y) cut off part k by a frame it's in (its edges, a scrolling
+// frame's border and scrollbar)?
+fn Gui.not_cut(self, int k, int x, int y) -> bool {
+    p := self.parents[k]
+    while p >= 0 {
+        px := self.abs_x(p)
+        py := self.abs_y(p)
+        right := px + self.ws[p]
+        top := py
+        bottom := py + self.hs[p]
+        switch self.scroll_modes[p] {
+            case Scroll.vertical:
+                right = right - 1 - self.bar_shown(p)
+                top += 1
+                bottom -= 1
+            default:
+        }
+        if x < px or x >= right or y < top or y >= bottom {
+            return false
+        }
+        p = self.parents[p]
+    }
+    return true
+}
+
+// ---------- drawing ----------
+
+fn Gui.fill(mut self, int x, int y, int w, int h, int color) {
+    x0 := max(x, self.clip_x0)
+    y0 := max(y, self.clip_y0)
+    x1 := min(x + w, self.clip_x1)
+    y1 := min(y + h, self.clip_y1)
+    switch self.scaling {
+        case Scaling.sharp:
+            if self.scale != 100 {
+                // in the picture's pixels (each edge rounded the same way,
+                // so what's next to each other stays so), in the band
+                self.fill_px(self.px(x0), max(self.px(y0), self.row0), self.px(x1), min(self.px(y1), self.row1), color)
+                return
+            }
+        default:
+    }
+    y0 = max(y0, self.row0)
+    y1 = min(y1, self.row1)
+    for yy in y0..y1 {
+        row := (yy - self.band_y) * self.pic_w
+        for xx in x0..x1 {
+            self.pixels[row + xx] = color
+        }
+    }
+}
+
+// A box in the picture's own pixels, cut to what may be drawn.
+fn Gui.fill_clipped(mut self, int x, int y, int w, int h, int color) {
+    self.fill_px(max(x, self.px(self.clip_x0)), max(max(y, self.px(self.clip_y0)), self.row0), min(x + w, self.px(self.clip_x1)), min(min(y + h, self.px(self.clip_y1)), self.row1), color)
+}
+
+fn Gui.fill_px(mut self, int x0, int y0, int x1, int y1, int color) {
+    for yy in y0..y1 {
+        row := (yy - self.band_y) * self.pic_w
+        for xx in x0..x1 {
+            self.pixels[row + xx] = color
+        }
+    }
+}
+
+fn Gui.border(mut self, int x, int y, int w, int h, int color) {
+    self.fill(x, y, w, 1, color)
+    self.fill(x, y + h - 1, w, 1, color)
+    self.fill(x, y + 1, 1, h - 2, color)
+    self.fill(x + w - 1, y + 1, 1, h - 2, color)
+}
+
+// The font for a style, made the first time it's needed.
+fn Gui.load_font(mut self, Style s) -> int {
+    k := int(s)
+    while self.fonts.len <= k {
+        self.fonts.add(Font())
+        self.font_loaded.add(false)
+        self.font_styles.add(s)
+    }
+    if !self.font_loaded[k] {
+        self.font_styles[k] = s
+        switch s {
+            case Style.normal:
+                self.fonts[k] = font_normal()
+            case Style.bold:
+                self.fonts[k] = font_bold()
+            case Style.big:
+                self.fonts[k] = font_big()
+        }
+        self.font_loaded[k] = true
+    }
+    return k
+}
+
+fn Gui.text_width(mut self, int i) -> int {
+    k := self.load_font(self.styles[i])
+    return text_width(self.fonts[k], self.texts[i])
+}
+
+// The part's text, lined up in it as its Align says, in the middle from
+// top to bottom.
+fn Gui.text_in(mut self, int i, int x, int y, int color) {
+    k := self.load_font(self.styles[i])
+    tw := text_width(self.fonts[k], self.texts[i])
+    tx := x
+    switch self.aligns[i] {
+        case Align.center:
+            tx = x + (self.ws[i] - tw) / 2
+        case Align.right:
+            tx = x + self.ws[i] - tw
+        default:
+            tx = x
+    }
+    ty := y + (self.hs[i] - self.fonts[k].height) / 2
+    text := self.texts[i]
+    self.draw_text(k, text, tx, ty, color)
+}
+
+fn Gui.draw_text(mut self, int k, string s, int x, int y, int color) {
+    switch self.scaling {
+        case Scaling.sharp:
+            if self.scale != 100 {
+                self.draw_text_px(k, s, x, y, color)
+                return
+            }
+        default:
+    }
+    pen := x
+    for c in bidi(s).chars() {
+        m := glyph(int(c)) * 6
+        adv := self.fonts[k].metrics[m]
+        gw := self.fonts[k].metrics[m + 3]
+        gh := self.fonts[k].metrics[m + 4]
+        if gw > 0 {
+            self.glyph(k, m, pen + self.fonts[k].metrics[m + 1], y + self.fonts[k].metrics[m + 2], gw, gh, color)
+        }
+        pen += adv
+    }
+}
+
+// draw_text on a scaled picture: each letter where gui's layout puts it
+// (by the plain letters' widths), drawn with the letters made for the
+// scale.
+fn Gui.draw_text_px(mut self, int k, string s, int x, int y, int color) {
+    f := self.scaled_font(k)
+    pen := x
+    py := self.px(y)
+    for c in bidi(s).chars() {
+        m := glyph(int(c)) * 6
+        gw := self.scaled_fonts[f].metrics[m + 3]
+        if gw > 0 {
+            self.glyph_px(f, m, self.px(pen) + self.scaled_fonts[f].metrics[m + 1], py + self.scaled_fonts[f].metrics[m + 2], gw, self.scaled_fonts[f].metrics[m + 4], color)
+        }
+        pen += self.fonts[k].metrics[m]
+    }
+}
+
+// The letters of font k made for the scale (from the ones twice the
+// plain size), the first time they're needed.
+fn Gui.scaled_font(mut self, int k) -> int {
+    while self.scaled_fonts.len <= k {
+        self.scaled_fonts.add(Font())
+        self.scaled_loaded.add(false)
+    }
+    if !self.scaled_loaded[k] {
+        big := Font()
+        switch self.font_styles[k] {
+            case Style.normal:
+                big = font_normal2()
+            case Style.bold:
+                big = font_bold2()
+            case Style.big:
+                big = font_big2()
+        }
+        if self.scale == 200 {
+            self.scaled_fonts[k] = big
+        } else {
+            self.scaled_fonts[k] = font_scaled(big, self.scale)
+        }
+        self.scaled_loaded[k] = true
+    }
+    return k
+}
+
+// glyph() on a scaled picture: in its pixels, cut to the band's rows.
+fn Gui.glyph_px(mut self, int k, int m, int gx, int gy, int gw, int gh, int color) {
+    off := self.scaled_fonts[k].metrics[m + 5]
+    x0 := max(gx, self.px(self.clip_x0))
+    y0 := max(max(gy, self.px(self.clip_y0)), self.row0)
+    x1 := min(gx + gw, self.px(self.clip_x1))
+    y1 := min(min(gy + gh, self.px(self.clip_y1)), self.row1)
+    cr := color >> 16 & 255
+    cg := color >> 8 & 255
+    cb := color & 255
+    for yy in y0..y1 {
+        src := off + (yy - gy) * gw - gx
+        row := (yy - self.band_y) * self.pic_w
+        for xx in x0..x1 {
+            a := int(self.scaled_fonts[k].alpha[src + xx])
+            if a == 0 {
+                continue
+            }
+            at := row + xx
+            if a == 15 {
+                self.pixels[at] = color
+                continue
+            }
+            d := self.pixels[at]
+            r := ((cr * a) + (d >> 16 & 255) * (15 - a)) / 15
+            g := ((cg * a) + (d >> 8 & 255) * (15 - a)) / 15
+            b := ((cb * a) + (d & 255) * (15 - a)) / 15
+            self.pixels[at] = r << 16 | g << 8 | b
+        }
+    }
+}
+
+// One letter's picture at (gx, gy), its coverage mixing color in.
+fn Gui.glyph(mut self, int k, int m, int gx, int gy, int gw, int gh, int color) {
+    off := self.fonts[k].metrics[m + 5]
+    x0 := max(gx, self.clip_x0)
+    y0 := max(gy, self.clip_y0)
+    x1 := min(gx + gw, self.clip_x1)
+    y1 := min(gy + gh, self.clip_y1)
+    cr := color >> 16 & 255
+    cg := color >> 8 & 255
+    cb := color & 255
+    for yy in y0..y1 {
+        src := off + (yy - gy) * gw - gx
+        row := (yy - self.band_y) * self.pic_w
+        for xx in x0..x1 {
+            a := int(self.fonts[k].alpha[src + xx])
+            if a == 0 {
+                continue
+            }
+            at := row + xx
+            if a == 15 {
+                self.pixels[at] = color
+                continue
+            }
+            d := self.pixels[at]
+            r := ((cr * a) + (d >> 16 & 255) * (15 - a)) / 15
+            g := ((cg * a) + (d >> 8 & 255) * (15 - a)) / 15
+            b := ((cb * a) + (d & 255) * (15 - a)) / 15
+            self.pixels[at] = r << 16 | g << 8 | b
+        }
+    }
+}

@@ -1,0 +1,27 @@
+// linux only
+// args: one "two words" 9223372036854775807 -4294967296 é שלום "" x
+// arguments, environment and commands that get them on
+print(args.len, args)
+int.long total := 0
+for a in args {
+    v := try int.long(a)
+    if v != none {
+        total = wrap_add(total, v.value)
+    }
+}
+print(total)
+print(env("HOME") != "", env("NO_SUCH_VAR_X86") == "", env("PATH").len > 0)
+tm := term
+code := tm.run("printf '%s|' \"$0\" a 'b c'; echo; echo $((4294967296 * 3)); test -n \"$PATH\" && echo path; exit 3")
+print(code, tm.output.trim())
+tm.clear()
+string cmd := "echo"
+for i in 0..300 {
+    cmd += " w{i}"
+}
+tm.run(cmd)
+words := tm.output.trim().words()
+print(words.len, words[0], words[299])
+tm.clear()
+tm.run("for i in $(seq 1 3000); do echo line $i; done")
+print(tm.output.lines().len, tm.output.len)

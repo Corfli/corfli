@@ -1,0 +1,24 @@
+outer sees 113 113 22
+113 22
+two 124 43 124 43
+124 43
+two 64 135 135 64
+135 64
+1184
+rect 2 3
+Rect(2, 3)
+opt 5
+none
+26
+9
+[Pt(x = 6, y = 6), Pt(x = 9, y = 0), Pt(x = 9, y = 0), Pt(x = 9, y = 0), Pt(x = 9, y = 0), Pt(x = 9, y = 0), Pt(x = 9, y = 0), Pt(x = 9, y = 0), Pt(x = 9, y = 0)]
+tries none 1225 1225
+1226
+outer sees 107 1236 184
+local 107
+two 108 1247 1247 204
+local 108 1247
+tries none 109 1247
+local 110
+slow sees 3001 3001
+3002

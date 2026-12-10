@@ -1,0 +1,7 @@
+text := "<b>bold</b> and <i>italic</i> & more; ".repeat(5000)
+total := 0
+for r in 0..100 {
+    t := text.replace("<", "&lt;").replace(">", "&gt;").replace("&", "&amp;")
+    total += t.len
+}
+print(total)

@@ -1,0 +1,17 @@
+a := [0].repeat(5)
+b := [7].repeat(4)
+c := [1, 2].repeat(3)
+d := [false].repeat(3)
+e := [true].repeat(9)
+f := ["ab"].repeat(3)
+g := [2.5].repeat(3)
+h := [0].repeat(0)
+int.long[] l := [0]
+m := l.repeat(5000)
+int.long[] l2 := [-9]
+m2 := l2.repeat(70)
+z := [0].repeat(5000)
+char[] cs := ['x']
+c2 := cs.repeat(11)
+print(a); print(b); print(c); print(d); print(e); print(f); print(g); print(h)
+print(m.len + m[4999] + sum(m2) + z[4999] + z.len); print(c2)

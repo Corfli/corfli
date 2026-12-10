@@ -1,0 +1,2699 @@
+// regex: patterns that find things in text, in the usual syntax (the one
+// Python, JavaScript, Go and Rust share).
+//
+//     re := regex(r"(\d+)-(\d+)")       made once, used as often as you like
+//     re.matches("call 555-1234")      true: it's somewhere in there
+//     re.full("555-1234")              true: the whole text is one
+//     m := re.find("call 555-1234")    the first one: m.found m.text m.start m.end
+//     m.group(1)  m.named("year")      what a ( ) caught: "555"
+//     re.find_all(s)  re.all(s)        every one (Match[]; their texts)
+//     re.count(s)                      how many
+//     re.replace(s, "$2-$1")           every one replaced ($1, $<name>, $& the
+//     re.replace_first(s, "...")       whole match, $$ a $); or the first only
+//     re.split(s)                      the text between them
+//
+//     matches(r"^\d[1-9]", text)       once only: regex(...).matches(text)
+//
+// Write patterns as raw strings, r"...": then \d stays \d and {2,5} isn't
+// a value put in. A pattern that's wrong gives re.ok false, re.error why,
+// and finds nothing.
+//
+//   .            any letter but a new line ((?s): any at all)
+//   [abc] [a-z]  one of these; [^...] anything but these
+//   \d \w \s     a digit, a word letter (letters of any alphabet, digits,
+//                _), a space; \D \W \S anything but
+//   ^ $          the start and end of the text ((?m): of each line)
+//   \b \B        between a word letter and something else / not
+//   \A \z        the start and the very end of the text
+//   a* a+ a?     0 or more, 1 or more, 0 or 1 (as many as can be)
+//   a{2} a{2,} a{2,5}   that many
+//   a*? a+? a?? a{2,5}? as few as can be
+//   a|b          either
+//   (a)          a group: m.group(1); (?:a) only groups; (?<name>a) or
+//                (?P<name>a) named: m.named("name")
+//   (?i) (?m) (?s)   from here on: any case, ^ $ per line, . takes new
+//                    lines; (?i:a) for a part only
+//   \t \n \r \x41 \u{5D0} \. \\ ...   a letter written out
+//
+// Positions count letters, like .len and slice. The matching runs in
+// time proportional to text times pattern (a Pike VM, as in Go and Rust),
+// so no pattern can make it hang; the price is no backreferences (\1) and
+// no lookaround ((?=...)). When a search of a long text turns out to be
+// a lot of work, the rest of it is done with a table made as it goes (a
+// lazy DFA: one look-up a letter, its size capped); the Pike VM still
+// works out the groups, and takes over again if the table keeps filling
+// up (a pattern with too many states for it). Both find the same
+// matches. A megabyte of text takes about 2 to 15 milliseconds. To search
+// with the Pike VM only, set re.dfa = false. This copy is yours: change it
+// however you like.
+
+const RX_CHAR := 0
+const RX_ANY := 1
+const RX_ANYNL := 2
+const RX_CLASS := 3
+const RX_SPLIT := 4
+const RX_JMP := 5
+const RX_SAVE := 6
+const RX_MATCH := 7
+const RX_ASSERT := 8
+const RX_CHARI := 9
+
+// assertions
+const RA_BOL := 0
+const RA_EOL := 1
+const RA_BOLM := 2
+const RA_EOLM := 3
+const RA_WORD := 4
+const RA_NWORD := 5
+const RA_START := 6
+const RA_END := 7
+
+// the parse tree
+const RN_EMPTY := 0
+const RN_CHAR := 1
+const RN_ANY := 2
+const RN_CLASS := 3
+const RN_CAT := 4
+const RN_ALT := 5
+const RN_REP := 6
+const RN_GROUP := 7
+const RN_ASSERT := 8
+
+struct Regex {
+    bool ok
+    string error
+    string pattern
+    // the program: what each step is, and its numbers
+    int[] op
+    int[] a
+    int[] b
+    // the classes: ranges lo, hi, lo, hi...
+    int[][] classes
+    // groups, the whole match being group 0; their names ("": none)
+    int groups
+    string[] names
+    // the letters a match can start with (ranges), when that's known:
+    // the search skips the others
+    bool has_first
+    int[] first
+    // the same for letters below 128, as tables: the first letters, and
+    // each class (class k, letter c: cls_ascii[128 * k + c])
+    bool[] first_ascii
+    bool[] cls_ascii
+    // where a thread at step pc goes without taking a letter, worked out
+    // once (clo[clo_at[pc] ..+ clo_n[pc]]; clo_dyn[pc]: it passes an
+    // assertion, so it's walked each time)
+    int[] clo_at
+    int[] clo_n
+    int[] clo
+    bool[] clo_dyn
+    // the lazy DFA (see below) can be used; set it to false to search
+    // with the Pike VM only
+    bool dfa
+    // the program of the pattern read backwards, for the DFA (rev: it's
+    // being made)
+    bool rev
+    int[] rop
+    int[] ra
+    int[] rb
+}
+
+struct Match {
+    bool found
+    string text
+    int start
+    int end
+    // each group's text, start and end (-1: it took no part)
+    string[] texts
+    int[] starts
+    int[] ends
+    string[] names
+}
+
+// What group i caught ("" if nothing).
+fn Match.group(self, int i) -> string {
+    if i < 0 or i >= self.texts.len {
+        return ""
+    }
+    return self.texts[i]
+}
+
+// What the group called name caught.
+fn Match.named(self, string name) -> string {
+    for i, n in self.names {
+        if n == name {
+            return self.group(i)
+        }
+    }
+    return ""
+}
+
+// ---------- reading the pattern ----------
+
+struct RxParser {
+    char[] p
+    int at
+    string error
+    bool icase
+    bool multi
+    bool dotall
+    int groups
+    string[] names
+    // the tree: each node's kind, numbers and children
+    int[] kind
+    int[] na
+    int[] nb
+    int[] nc
+    int[][] kids
+    int[][] classes
+}
+
+fn RxParser.node(mut self, int kind, int a, int b, int c) -> int {
+    self.kind.add(kind)
+    self.na.add(a)
+    self.nb.add(b)
+    self.nc.add(c)
+    int[] none := []
+    self.kids.add(none)
+    return self.kind.len - 1
+}
+
+fn RxParser.fail(mut self, string why) {
+    if self.error == "" {
+        self.error = "{why} (at letter {self.at} of the pattern)"
+    }
+}
+
+fn RxParser.more(self) -> bool {
+    return self.at < self.p.len
+}
+
+fn RxParser.peek(self) -> int {
+    if self.at < self.p.len {
+        return int(self.p[self.at])
+    }
+    return -1
+}
+
+// a | b | ...
+fn RxParser.alt(mut self) -> int {
+    first := self.cat()
+    if self.peek() != int('|') {
+        return first
+    }
+    n := self.node(RN_ALT, 0, 0, 0)
+    self.kids[n].add(first)
+    while self.peek() == int('|') and self.error == "" {
+        self.at += 1
+        k := self.cat()
+        self.kids[n].add(k)
+    }
+    return n
+}
+
+// a b c ...
+fn RxParser.cat(mut self) -> int {
+    n := self.node(RN_CAT, 0, 0, 0)
+    while self.more() and self.error == "" {
+        c := self.peek()
+        if c == int('|') or c == int(')') {
+            break
+        }
+        x := self.repeat()
+        if x >= 0 {
+            self.kids[n].add(x)
+        }
+    }
+    return n
+}
+
+// an atom and what repeats it
+fn RxParser.repeat(mut self) -> int {
+    x := self.atom()
+    if x < 0 {
+        return x
+    }
+    while self.more() and self.error == "" {
+        c := self.peek()
+        lo := 0
+        hi := -1
+        if c == int('*') {
+            self.at += 1
+        } else if c == int('+') {
+            lo = 1
+            self.at += 1
+        } else if c == int('?') {
+            hi = 1
+            self.at += 1
+        } else if c == int('{') {
+            save := self.at
+            self.at += 1
+            n1 := self.number()
+            if n1 < 0 {
+                // not a count: a { by itself
+                self.at = save
+                return x
+            }
+            lo = n1
+            hi = n1
+            if self.peek() == int(',') {
+                self.at += 1
+                hi = -1
+                if self.peek() != int('}') {
+                    hi = self.number()
+                    if hi < 0 {
+                        self.fail("a {{n,m}} count needs a number after the ,")
+                        return x
+                    }
+                }
+            }
+            if self.peek() != int('}') {
+                self.fail("a {{n,m}} count needs its }}")
+                return x
+            }
+            self.at += 1
+            if hi >= 0 and hi < lo {
+                self.fail("in {{n,m}}, m is smaller than n")
+                return x
+            }
+            if lo > 1000 or hi > 1000 {
+                self.fail("a count over 1000")
+                return x
+            }
+        } else {
+            break
+        }
+        if self.kind[x] == RN_ASSERT or self.kind[x] == RN_EMPTY {
+            self.fail("there's nothing to repeat")
+            return x
+        }
+        greedy := 1
+        if self.peek() == int('?') {
+            greedy = 0
+            self.at += 1
+        }
+        r := self.node(RN_REP, lo, hi, greedy)
+        self.kids[r].add(x)
+        x = r
+    }
+    return x
+}
+
+fn RxParser.number(mut self) -> int {
+    n := -1
+    while self.more() {
+        c := self.peek()
+        if c < int('0') or c > int('9') {
+            break
+        }
+        if n < 0 {
+            n = 0
+        }
+        n = n * 10 + c - int('0')
+        if n > 100000 {
+            n = 100000
+        }
+        self.at += 1
+    }
+    return n
+}
+
+fn RxParser.lit(mut self, int c) -> int {
+    if self.icase and (rx_fold(c) != c or rx_upper(c) != c) {
+        return self.node(RN_CHAR, rx_fold(c), 1, 0)
+    }
+    return self.node(RN_CHAR, c, 0, 0)
+}
+
+fn RxParser.class_node(mut self, int[] ranges) -> int {
+    rs := ranges
+    if self.icase {
+        rs = rx_fold_ranges(rs)
+    }
+    self.classes.add(rx_norm(rs))
+    return self.node(RN_CLASS, self.classes.len - 1, 0, 0)
+}
+
+fn RxParser.atom(mut self) -> int {
+    c := self.peek()
+    self.at += 1
+    if c == int('.') {
+        if self.dotall {
+            return self.node(RN_ANY, 1, 0, 0)
+        }
+        return self.node(RN_ANY, 0, 0, 0)
+    }
+    if c == int('^') {
+        if self.multi {
+            return self.node(RN_ASSERT, RA_BOLM, 0, 0)
+        }
+        return self.node(RN_ASSERT, RA_BOL, 0, 0)
+    }
+    if c == int('$') {
+        if self.multi {
+            return self.node(RN_ASSERT, RA_EOLM, 0, 0)
+        }
+        return self.node(RN_ASSERT, RA_EOL, 0, 0)
+    }
+    if c == int('(') {
+        return self.group()
+    }
+    if c == int(')') {
+        self.fail("a ) without its (")
+        return -1
+    }
+    if c == int('[') {
+        return self.bracket()
+    }
+    if c == int('*') or c == int('+') or c == int('?') {
+        self.fail("there's nothing before this {char(c)} to repeat")
+        return -1
+    }
+    if c == int('\\') {
+        return self.escape()
+    }
+    return self.lit(c)
+}
+
+fn RxParser.group(mut self) -> int {
+    // (?flags) (?flags:...) (?:...) (?<name>...) (?P<name>...)
+    index := -1
+    name := ""
+    scoped := false
+    oi := self.icase
+    om := self.multi
+    od := self.dotall
+    if self.peek() == int('?') {
+        self.at += 1
+        if self.peek() == int('P') {
+            self.at += 1
+        }
+        if self.peek() == int('<') and self.at + 1 < self.p.len and self.p[self.at + 1] != '=' and self.p[self.at + 1] != '!' {
+            self.at += 1
+            while self.more() and self.peek() != int('>') {
+                c := self.peek()
+                if !(rx_is_word(c)) {
+                    self.fail("a group's name is letters, digits and _")
+                    return -1
+                }
+                name += "{char(c)}"
+                self.at += 1
+            }
+            if !self.more() or name == "" {
+                self.fail("a named group needs a name and its >")
+                return -1
+            }
+            self.at += 1
+            self.groups += 1
+            index = self.groups
+        } else if self.peek() == int('=') or self.peek() == int('!') or self.peek() == int('<') {
+            self.fail("lookaround ((?=...), (?!...)) isn't supported: patterns here run in linear time")
+            return -1
+        } else {
+            // flags, then ) or :
+            on := true
+            while self.more() and self.peek() != int(')') and self.peek() != int(':') {
+                f := self.peek()
+                self.at += 1
+                if f == int('-') {
+                    on = false
+                } else if f == int('i') {
+                    self.icase = on
+                } else if f == int('m') {
+                    self.multi = on
+                } else if f == int('s') {
+                    self.dotall = on
+                } else {
+                    self.fail("unknown flag {char(f)} (i, m and s are known)")
+                    return -1
+                }
+            }
+            if !self.more() {
+                self.fail("a ( without its )")
+                return -1
+            }
+            if self.peek() == int(')') {
+                // (?i): for the rest of this group
+                self.at += 1
+                return self.node(RN_EMPTY, 0, 0, 0)
+            }
+            self.at += 1
+            scoped = true
+        }
+    } else {
+        self.groups += 1
+        index = self.groups
+    }
+    while self.names.len <= index {
+        self.names.add("")
+    }
+    if index >= 0 {
+        self.names[index] = name
+    }
+    inner := self.alt()
+    if self.peek() != int(')') {
+        self.fail("a ( without its )")
+        return -1
+    }
+    self.at += 1
+    // ((?i) inside a group lasts to the group's end)
+    self.icase = oi
+    self.multi = om
+    self.dotall = od
+    g := self.node(RN_GROUP, index, 0, 0)
+    self.kids[g].add(inner)
+    return g
+}
+
+// A \ sequence outside [ ]: a letter, a class or an assertion.
+fn RxParser.escape(mut self) -> int {
+    if !self.more() {
+        self.fail("a \\ at the very end")
+        return -1
+    }
+    c := self.peek()
+    self.at += 1
+    if c == int('b') {
+        return self.node(RN_ASSERT, RA_WORD, 0, 0)
+    }
+    if c == int('B') {
+        return self.node(RN_ASSERT, RA_NWORD, 0, 0)
+    }
+    if c == int('A') {
+        return self.node(RN_ASSERT, RA_START, 0, 0)
+    }
+    if c == int('z') or c == int('Z') {
+        return self.node(RN_ASSERT, RA_END, 0, 0)
+    }
+    rs := rx_named_class(c)
+    if rs.len > 0 {
+        return self.class_node(rs)
+    }
+    if c >= int('1') and c <= int('9') {
+        self.fail("backreferences (\\1) aren't supported: patterns here run in linear time")
+        return -1
+    }
+    v := self.escaped(c)
+    if v < 0 {
+        return -1
+    }
+    return self.lit(v)
+}
+
+// The letter a \ sequence stands for (c: the letter after the \).
+fn RxParser.escaped(mut self, int c) -> int {
+    if c == int('n') {
+        return 10
+    } else if c == int('t') {
+        return 9
+    } else if c == int('r') {
+        return 13
+    } else if c == int('f') {
+        return 12
+    } else if c == int('v') {
+        return 11
+    } else if c == int('0') {
+        return 0
+    } else if c == int('x') or c == int('u') {
+        braces := self.peek() == int('{')
+        if braces {
+            self.at += 1
+        }
+        digits := 2
+        if c == int('u') {
+            digits = 4
+        }
+        v := 0
+        n := 0
+        while self.more() and (braces or n < digits) {
+            h := rx_hex(self.peek())
+            if h < 0 {
+                break
+            }
+            v = v * 16 + h
+            n += 1
+            self.at += 1
+            if v > 0x10FFFF {
+                self.fail("a letter past U+10FFFF")
+                return -1
+            }
+        }
+        if braces {
+            if self.peek() != int('}') {
+                self.fail("\\{char(c)}{{...}} needs its }}")
+                return -1
+            }
+            self.at += 1
+        }
+        if n == 0 or (!braces and n < digits) {
+            self.fail("\\{char(c)} needs hex digits")
+            return -1
+        }
+        return v
+    }
+    if rx_is_word(c) {
+        self.fail("unknown escape \\{char(c)}")
+        return -1
+    }
+    // \. \\ \( \[ \/ ...: the letter itself
+    return c
+}
+
+// [...]: one letter of a set
+fn RxParser.bracket(mut self) -> int {
+    neg := false
+    if self.peek() == int('^') {
+        neg = true
+        self.at += 1
+    }
+    int[] rs := []
+    first := true
+    while self.more() and (self.peek() != int(']') or first) and self.error == "" {
+        first = false
+        c := self.peek()
+        self.at += 1
+        lo := c
+        if c == int('\\') {
+            if !self.more() {
+                break
+            }
+            e := self.peek()
+            self.at += 1
+            named := rx_named_class(e)
+            if named.len > 0 {
+                rs.extend(named)
+                continue
+            }
+            if e == int('b') {
+                lo = 8
+            } else {
+                lo = self.escaped(e)
+                if lo < 0 {
+                    return -1
+                }
+            }
+        } else if c == int('[') and self.peek() == int(':') {
+            // [:alpha:] and the like
+            end := self.at
+            while end < self.p.len and self.p[end] != ']' {
+                end += 1
+            }
+            name := ""
+            for k in self.at + 1..end - 1 {
+                name += "{self.p[k]}"
+            }
+            named := rx_posix_class(name)
+            if named.len == 0 or end - 1 < self.at or self.p[end - 1] != ':' {
+                self.fail("unknown class [:{name}:]")
+                return -1
+            }
+            rs.extend(named)
+            self.at = end + 1
+            continue
+        }
+        hi := lo
+        if self.peek() == int('-') and self.at + 1 < self.p.len and self.p[self.at + 1] != ']' {
+            self.at += 1
+            h := self.peek()
+            self.at += 1
+            if h == int('\\') {
+                if !self.more() {
+                    break
+                }
+                e := self.peek()
+                self.at += 1
+                h = self.escaped(e)
+                if h < 0 {
+                    return -1
+                }
+            }
+            hi = h
+            if hi < lo {
+                self.fail("a range [{char(lo)}-{char(hi)}] that goes backwards")
+                return -1
+            }
+        }
+        rs.add(lo)
+        rs.add(hi)
+    }
+    if !self.more() {
+        self.fail("a [ without its ]")
+        return -1
+    }
+    self.at += 1
+    if self.icase {
+        rs = rx_fold_ranges(rs)
+    }
+    rs = rx_norm(rs)
+    if neg {
+        rs = rx_not(rs)
+    }
+    self.classes.add(rs)
+    return self.node(RN_CLASS, self.classes.len - 1, 0, 0)
+}
+
+// ---------- letters and sets of them ----------
+
+fn rx_hex(int c) -> int {
+    if c >= int('0') and c <= int('9') {
+        return c - int('0')
+    }
+    if c >= int('a') and c <= int('f') {
+        return c - int('a') + 10
+    }
+    if c >= int('A') and c <= int('F') {
+        return c - int('A') + 10
+    }
+    return -1
+}
+
+// The letters \w takes outside ASCII: those of the common alphabets.
+fn rx_word_ranges() -> int[] {
+    return [int('0'), int('9'), int('A'), int('Z'), int('_'), int('_'), int('a'), int('z'), 0xAA, 0xAA, 0xB5, 0xB5, 0xBA, 0xBA, 0xC0, 0xD6, 0xD8, 0xF6, 0xF8, 0x2FF, 0x370, 0x3FF, 0x400, 0x52F, 0x531, 0x587, 0x591, 0x5F2, 0x610, 0x6FF, 0x900, 0xDFF, 0xE00, 0xEFF, 0x1E00, 0x1FFF, 0x3040, 0x30FF, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xAC00, 0xD7A3, 0xF900, 0xFAFF]
+}
+
+fn rx_is_word(int c) -> bool {
+    rs := rx_word_ranges()
+    k := 0
+    while k < rs.len {
+        if c >= rs[k] and c <= rs[k + 1] {
+            return true
+        }
+        k += 2
+    }
+    return false
+}
+
+fn rx_space_ranges() -> int[] {
+    return [9, 13, 32, 32, 0x85, 0x85, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F, 0x205F, 0x205F, 0x3000, 0x3000]
+}
+
+// \d \w \s \D \W \S (empty: not one of them)
+fn rx_named_class(int c) -> int[] {
+    if c == int('d') {
+        return [int('0'), int('9')]
+    } else if c == int('w') {
+        return rx_word_ranges()
+    } else if c == int('s') {
+        return rx_space_ranges()
+    } else if c == int('D') {
+        return rx_not([int('0'), int('9')])
+    } else if c == int('W') {
+        return rx_not(rx_norm(rx_word_ranges()))
+    } else if c == int('S') {
+        return rx_not(rx_norm(rx_space_ranges()))
+    }
+    int[] none := []
+    return none
+}
+
+fn rx_posix_class(string name) -> int[] {
+    switch name {
+        case "alpha":
+            return [int('A'), int('Z'), int('a'), int('z')]
+        case "digit":
+            return [int('0'), int('9')]
+        case "alnum":
+            return [int('0'), int('9'), int('A'), int('Z'), int('a'), int('z')]
+        case "upper":
+            return [int('A'), int('Z')]
+        case "lower":
+            return [int('a'), int('z')]
+        case "space":
+            return [9, 13, 32, 32]
+        case "punct":
+            return [33, 47, 58, 64, 91, 96, 123, 126]
+        case "xdigit":
+            return [int('0'), int('9'), int('A'), int('F'), int('a'), int('f')]
+        case "word":
+            return rx_word_ranges()
+        default:
+    }
+    int[] none := []
+    return none
+}
+
+// Ranges sorted, with those that touch joined.
+fn rx_norm(int[] rs) -> int[] {
+    int[] lo := []
+    int[] hi := []
+    k := 0
+    while k + 1 < rs.len {
+        lo.add(rs[k])
+        hi.add(rs[k + 1])
+        k += 2
+    }
+    // (insertion sort: classes are small)
+    for i in 1..lo.len {
+        j := i
+        while j > 0 and lo[j - 1] > lo[j] {
+            t := lo[j - 1]
+            lo[j - 1] = lo[j]
+            lo[j] = t
+            t2 := hi[j - 1]
+            hi[j - 1] = hi[j]
+            hi[j] = t2
+            j -= 1
+        }
+    }
+    int[] out := []
+    for i in 0..lo.len {
+        if out.len > 0 and lo[i] <= out[out.len - 1] + 1 {
+            if hi[i] > out[out.len - 1] {
+                out[out.len - 1] = hi[i]
+            }
+        } else {
+            out.add(lo[i])
+            out.add(hi[i])
+        }
+    }
+    return out
+}
+
+// Everything the (sorted) ranges don't take.
+fn rx_not(int[] rs) -> int[] {
+    int[] out := []
+    next := 0
+    k := 0
+    while k + 1 < rs.len {
+        if rs[k] > next {
+            out.add(next)
+            out.add(rs[k] - 1)
+        }
+        next = rs[k + 1] + 1
+        k += 2
+    }
+    if next <= 0x10FFFF {
+        out.add(next)
+        out.add(0x10FFFF)
+    }
+    return out
+}
+
+// Small letters for capitals: A-Z, Latin-1, Greek, Cyrillic.
+fn rx_fold(int c) -> int {
+    if c >= int('A') and c <= int('Z') {
+        return c + 32
+    }
+    if c >= 0xC0 and c <= 0xDE and c != 0xD7 {
+        return c + 32
+    }
+    if c >= 0x391 and c <= 0x3A9 and c != 0x3A2 {
+        return c + 32
+    }
+    if c >= 0x410 and c <= 0x42F {
+        return c + 32
+    }
+    if c >= 0x400 and c <= 0x40F {
+        return c + 80
+    }
+    return c
+}
+
+fn rx_upper(int c) -> int {
+    if c >= int('a') and c <= int('z') {
+        return c - 32
+    }
+    if c >= 0xE0 and c <= 0xFE and c != 0xF7 {
+        return c - 32
+    }
+    if c >= 0x3B1 and c <= 0x3C9 and c != 0x3C2 {
+        return c - 32
+    }
+    if c >= 0x430 and c <= 0x44F {
+        return c - 32
+    }
+    if c >= 0x450 and c <= 0x45F {
+        return c - 80
+    }
+    return c
+}
+
+// The ranges with each letter's other case added (for (?i)).
+fn rx_fold_ranges(int[] rs) -> int[] {
+    int[] out := rs
+    // the alphabets with cases: their two halves
+    blocks := [int('A'), int('Z'), int('a'), int('z'), 0xC0, 0xDE, 0xE0, 0xFE, 0x391, 0x3A9, 0x3B1, 0x3C9, 0x400, 0x42F, 0x430, 0x45F]
+    k := 0
+    while k + 1 < rs.len {
+        lo := rs[k]
+        hi := rs[k + 1]
+        b := 0
+        while b < blocks.len {
+            a := max(lo, blocks[b])
+            z := min(hi, blocks[b + 1])
+            if a <= z {
+                for c in a to z {
+                    f := rx_fold(c)
+                    u := rx_upper(c)
+                    if f != c {
+                        out.add(f)
+                        out.add(f)
+                    }
+                    if u != c {
+                        out.add(u)
+                        out.add(u)
+                    }
+                }
+            }
+            b += 2
+        }
+        k += 2
+    }
+    return out
+}
+
+// ---------- the program ----------
+
+fn Regex.emit(mut self, int op, int a, int b) -> int {
+    self.op.add(op)
+    self.a.add(a)
+    self.b.add(b)
+    return self.op.len - 1
+}
+
+// Node n of the tree as steps of the program.
+fn Regex.compile(mut self, RxParser t, int n) {
+    k := t.kind[n]
+    if k == RN_EMPTY {
+        return
+    }
+    if k == RN_CHAR {
+        if t.nb[n] == 1 {
+            self.emit(RX_CHARI, t.na[n], 0)
+        } else {
+            self.emit(RX_CHAR, t.na[n], 0)
+        }
+        return
+    }
+    if k == RN_ANY {
+        if t.na[n] == 1 {
+            self.emit(RX_ANYNL, 0, 0)
+        } else {
+            self.emit(RX_ANY, 0, 0)
+        }
+        return
+    }
+    if k == RN_CLASS {
+        self.emit(RX_CLASS, t.na[n], 0)
+        return
+    }
+    if k == RN_ASSERT {
+        self.emit(RX_ASSERT, t.na[n], 0)
+        return
+    }
+    if k == RN_CAT {
+        if self.rev {
+            i := t.kids[n].len - 1
+            while i >= 0 {
+                self.compile(t, t.kids[n][i])
+                i -= 1
+            }
+            return
+        }
+        for x in t.kids[n] {
+            self.compile(t, x)
+        }
+        return
+    }
+    if k == RN_GROUP {
+        g := t.na[n]
+        if g >= 0 {
+            self.emit(RX_SAVE, 2 * g, 0)
+        }
+        self.compile(t, t.kids[n][0])
+        if g >= 0 {
+            self.emit(RX_SAVE, 2 * g + 1, 0)
+        }
+        return
+    }
+    if k == RN_ALT {
+        // split L1, next; L1: a; jmp end; next: split ... ; last
+        int[] jumps := []
+        kids := t.kids[n]
+        for i, x in kids {
+            if i + 1 < kids.len {
+                s := self.emit(RX_SPLIT, 0, 0)
+                self.a[s] = self.op.len
+                self.compile(t, x)
+                jumps.add(self.emit(RX_JMP, 0, 0))
+                self.b[s] = self.op.len
+            } else {
+                self.compile(t, x)
+            }
+        }
+        for j in jumps {
+            self.a[j] = self.op.len
+        }
+        return
+    }
+    if k == RN_REP {
+        x := t.kids[n][0]
+        lo := t.na[n]
+        hi := t.nb[n]
+        greedy := t.nc[n] == 1
+        if hi < 0 and lo > 0 {
+            // x{n,}: n - 1 copies, then x+ as one loop (L: x; split L, out)
+            for i in 0..lo - 1 {
+                self.compile(t, x)
+            }
+            body := self.op.len
+            self.compile(t, x)
+            s := self.emit(RX_SPLIT, 0, 0)
+            self.rx_branch(s, body, self.op.len, greedy)
+            return
+        }
+        for i in 0..lo {
+            self.compile(t, x)
+        }
+        if hi < 0 and rx_empty_ok(t, x) {
+            // x* where x can match nothing: (x+)? (as Go does): one empty
+            // round is taken and counts, then the loop stops there
+            s := self.emit(RX_SPLIT, 0, 0)
+            body := self.op.len
+            self.compile(t, x)
+            s2 := self.emit(RX_SPLIT, 0, 0)
+            self.rx_branch(s2, body, self.op.len, greedy)
+            self.rx_branch(s, body, self.op.len, greedy)
+            return
+        }
+        if hi < 0 {
+            // x*: L: split body, out; body: x; jmp L
+            s := self.emit(RX_SPLIT, 0, 0)
+            self.compile(t, x)
+            self.emit(RX_JMP, s, 0)
+            self.rx_branch(s, s + 1, self.op.len, greedy)
+            return
+        }
+        // up to hi - lo more, each one optional
+        int[] splits := []
+        for i in lo..hi {
+            s := self.emit(RX_SPLIT, 0, 0)
+            splits.add(s)
+            self.compile(t, x)
+        }
+        for s in splits {
+            self.rx_branch(s, s + 1, self.op.len, greedy)
+        }
+        return
+    }
+}
+
+// Can node n match without taking a letter?
+fn rx_empty_ok(RxParser t, int n) -> bool {
+    k := t.kind[n]
+    if k == RN_EMPTY or k == RN_ASSERT {
+        return true
+    }
+    if k == RN_CHAR or k == RN_ANY or k == RN_CLASS {
+        return false
+    }
+    if k == RN_CAT {
+        for x in t.kids[n] {
+            if !rx_empty_ok(t, x) {
+                return false
+            }
+        }
+        return true
+    }
+    if k == RN_ALT {
+        for x in t.kids[n] {
+            if rx_empty_ok(t, x) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == RN_REP {
+        return t.na[n] == 0 or rx_empty_ok(t, t.kids[n][0])
+    }
+    return rx_empty_ok(t, t.kids[n][0])
+}
+
+// split s: the first way tried is `take` when greedy, else `leave`
+fn Regex.rx_branch(mut self, int s, int take, int leave, bool greedy) {
+    if greedy {
+        self.a[s] = take
+        self.b[s] = leave
+    } else {
+        self.a[s] = leave
+        self.b[s] = take
+    }
+}
+
+// The pattern, ready to use (re.ok false and re.error if it's wrong).
+fn regex(string pattern) -> Regex {
+    re := Regex(pattern = pattern)
+    t := RxParser(p = pattern.chars())
+    t.names.add("")
+    root := t.alt()
+    if t.error == "" and t.more() {
+        t.fail("a ) without its (")
+    }
+    if t.error != "" {
+        re.error = t.error
+        return re
+    }
+    re.groups = t.groups + 1
+    re.names = t.names
+    while re.names.len < re.groups {
+        re.names.add("")
+    }
+    re.classes = t.classes
+    re.emit(RX_SAVE, 0, 0)
+    re.compile(t, root)
+    re.emit(RX_SAVE, 1, 0)
+    re.emit(RX_MATCH, 0, 0)
+    if re.op.len > 200000 {
+        re.error = "the pattern is too big (its counts make over 200000 steps)"
+        return re
+    }
+    re.ok = true
+    re.rx_first()
+    re.rx_tables()
+    if re.op.len <= RX_DFA_PROG {
+        back := Regex(rev = true)
+        back.emit(RX_SAVE, 0, 0)
+        back.compile(t, root)
+        back.emit(RX_SAVE, 1, 0)
+        back.emit(RX_MATCH, 0, 0)
+        re.rop = back.op
+        re.ra = back.a
+        re.rb = back.b
+        re.dfa = true
+    }
+    return re
+}
+
+// The ASCII tables and the closures (see the struct).
+fn Regex.rx_tables(mut self) {
+    np := self.op.len
+    self.first_ascii = [false].repeat(128)
+    if self.has_first {
+        // (the ranges are in order: stop at the first past ASCII)
+        r := 0
+        while r + 1 < self.first.len and self.first[r] < 128 {
+            for c in self.first[r] to min(self.first[r + 1], 127) {
+                self.first_ascii[c] = true
+            }
+            r += 2
+        }
+    }
+    self.cls_ascii = [false].repeat(128 * self.classes.len)
+    for k in 0..self.classes.len {
+        rs := self.classes[k]
+        r := 0
+        while r + 1 < rs.len and rs[r] < 128 {
+            for c in rs[r] to min(rs[r + 1], 127) {
+                self.cls_ascii[128 * k + c] = true
+            }
+            r += 2
+        }
+    }
+    self.clo_at = [0].repeat(np)
+    self.clo_n = [0].repeat(np)
+    self.clo_dyn = [true].repeat(np)
+    // the steps a thread starts at: 0, and the one after each that takes
+    // a letter
+    bool[] root := [false].repeat(np)
+    root[0] = true
+    for pc in 0..np {
+        op := self.op[pc]
+        if (op == RX_CHAR or op == RX_CHARI or op == RX_ANY or op == RX_ANYNL or op == RX_CLASS) and pc + 1 < np {
+            root[pc + 1] = true
+        }
+    }
+    int[] mark := [-1].repeat(np)
+    int[] stack := []
+    for r in 0..np {
+        if !root[r] or self.clo.len > 4000000 {
+            continue
+        }
+        at := self.clo.len
+        dyn := false
+        stack.clear()
+        stack.add(r)
+        while stack.len > 0 {
+            pc := stack.pop()
+            if mark[pc] == r {
+                continue
+            }
+            mark[pc] = r
+            op := self.op[pc]
+            if op == RX_JMP {
+                stack.add(self.a[pc])
+            } else if op == RX_SPLIT {
+                stack.add(self.b[pc])
+                stack.add(self.a[pc])
+            } else if op == RX_SAVE {
+                stack.add(pc + 1)
+            } else if op == RX_ASSERT {
+                dyn = true
+                break
+            } else {
+                self.clo.add(pc)
+            }
+        }
+        if dyn {
+            while self.clo.len > at {
+                self.clo.pop()
+            }
+            continue
+        }
+        self.clo_at[r] = at
+        self.clo_n[r] = self.clo.len - at
+        self.clo_dyn[r] = false
+    }
+}
+
+// Works out which letters a match can start with (none known when it can
+// match nothing, or start with any letter).
+fn Regex.rx_first(mut self) {
+    int[] rs := []
+    bool[] seen := [false].repeat(self.op.len)
+    int[] stack := [0]
+    while stack.len > 0 {
+        pc := stack.pop()
+        if seen[pc] {
+            continue
+        }
+        seen[pc] = true
+        op := self.op[pc]
+        if op == RX_JMP {
+            stack.add(self.a[pc])
+        } else if op == RX_SPLIT {
+            stack.add(self.a[pc])
+            stack.add(self.b[pc])
+        } else if op == RX_SAVE or op == RX_ASSERT {
+            stack.add(pc + 1)
+        } else if op == RX_CHAR {
+            rs.add(self.a[pc])
+            rs.add(self.a[pc])
+        } else if op == RX_CHARI {
+            for c in [self.a[pc], rx_upper(self.a[pc])] {
+                rs.add(c)
+                rs.add(c)
+            }
+            // (a capital that folds to it: À-Þ, Greek, Cyrillic)
+            rs.extend(rx_fold_ranges([self.a[pc], self.a[pc]]))
+        } else if op == RX_CLASS {
+            rs.extend(self.classes[self.a[pc]])
+        } else {
+            // . or a match of nothing
+            return
+        }
+    }
+    self.first = rx_norm(rs)
+    self.has_first = true
+}
+
+// ---------- matching (a Pike VM) ----------
+
+fn rx_in_class(int[] rs, int c) -> bool {
+    // (binary search over the ranges)
+    lo := 0
+    hi := rs.len / 2 - 1
+    while lo <= hi {
+        mid := (lo + hi) / 2
+        if c < rs[2 * mid] {
+            hi = mid - 1
+        } else if c > rs[2 * mid + 1] {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+fn Regex.rx_assert(self, int kind, char[] s, int at) -> bool {
+    n := s.len
+    if kind == RA_BOL or kind == RA_START {
+        return at == 0
+    }
+    if kind == RA_EOL or kind == RA_END {
+        return at == n
+    }
+    if kind == RA_BOLM {
+        return at == 0 or int(s[at - 1]) == 10
+    }
+    if kind == RA_EOLM {
+        return at == n or int(s[at]) == 10
+    }
+    before := at > 0 and rx_is_word(int(s[at - 1]))
+    after := at < n and rx_is_word(int(s[at]))
+    if kind == RA_WORD {
+        return before != after
+    }
+    return before == after
+}
+
+fn rx_copy(int[] xs) -> int[] {
+    int[] out := []
+    for x in xs {
+        out.add(x)
+    }
+    return out
+}
+
+// Adds the thread at step pc to the threads (pcs, capss), and every step
+// it leads to without taking a letter, in order: the first way of each
+// split first. seen[step] == gen: already there.
+fn Regex.rx_add(self, mut int[] pcs, mut int[][] capss, mut int[] seen, int pc0, int[] caps0, int gen, char[] s, int at) {
+    int[] stack := [pc0]
+    int[][] stack_caps := [caps0]
+    while stack.len > 0 {
+        pc := stack.pop()
+        caps := stack_caps.pop()
+        if seen[pc] == gen {
+            continue
+        }
+        seen[pc] = gen
+        op := self.op[pc]
+        if op == RX_JMP {
+            stack.add(self.a[pc])
+            stack_caps.add(caps)
+        } else if op == RX_SPLIT {
+            // (the second way pushed first: the first is looked at first)
+            stack.add(self.b[pc])
+            stack_caps.add(caps)
+            stack.add(self.a[pc])
+            stack_caps.add(caps)
+        } else if op == RX_SAVE {
+            c2 := rx_copy(caps)
+            c2[self.a[pc]] = at
+            stack.add(pc + 1)
+            stack_caps.add(c2)
+        } else if op == RX_ASSERT {
+            if self.rx_assert(self.a[pc], s, at) {
+                stack.add(pc + 1)
+                stack_caps.add(caps)
+            }
+        } else {
+            pcs.add(pc)
+            capss.add(caps)
+        }
+    }
+}
+
+// The first match at or after letter `from` (leftmost, and of those the
+// one the pattern prefers): its group marks, or empty.
+fn Regex.rx_run(self, char[] s, int from, bool anchored, bool whole) -> int[] {
+    int[] none := []
+    if !self.ok {
+        return none
+    }
+    int[] seen := [-1].repeat(self.op.len)
+    int[] cpc := []
+    int[][] ccaps := []
+    int[] npc := []
+    int[][] ncaps := []
+    int[] blank := [-1].repeat(2 * self.groups)
+    int[] best := []
+    gen := 0
+    at := from
+    while true {
+        // a new start here, after the ones already going (they're
+        // further left, so they come first)
+        if best.len == 0 and (!anchored or at == from) {
+            self.rx_add(cpc, ccaps, seen, 0, blank, gen, s, at)
+        }
+        if cpc.len == 0 {
+            if best.len > 0 or anchored or at >= s.len {
+                break
+            }
+            // nothing going: a match can still start further on, at a
+            // letter one can start with
+            gen += 1
+            at += 1
+            if self.has_first {
+                while at < s.len and !rx_in_class(self.first, int(s[at])) {
+                    at += 1
+                }
+                if at >= s.len {
+                    break
+                }
+            }
+            continue
+        }
+        npc.clear()
+        ncaps.clear()
+        c := -1
+        if at < s.len {
+            c = int(s[at])
+        }
+        for k in 0..cpc.len {
+            pc := cpc[k]
+            op := self.op[pc]
+            if op == RX_MATCH {
+                if !whole or at == s.len {
+                    best = ccaps[k]
+                    // the threads after this one are worse
+                    break
+                }
+                continue
+            }
+            if c < 0 {
+                continue
+            }
+            ok := false
+            if op == RX_CHAR {
+                ok = c == self.a[pc]
+            } else if op == RX_CHARI {
+                ok = rx_fold(c) == self.a[pc]
+            } else if op == RX_ANY {
+                ok = c != 10
+            } else if op == RX_ANYNL {
+                ok = true
+            } else if op == RX_CLASS {
+                ok = rx_in_class(self.classes[self.a[pc]], c)
+            }
+            if ok {
+                self.rx_add(npc, ncaps, seen, pc + 1, ccaps[k], gen + 1, s, at + 1)
+            }
+        }
+        gen += 1
+        if at >= s.len {
+            break
+        }
+        cpc = npc
+        ccaps = ncaps
+        at += 1
+    }
+    return best
+}
+
+// ---------- the fast search (where matches are, not their groups) ----------
+
+// A search's working space, made once and used for every match in a text:
+// the threads now and next (two halves of pcs/starts), the step each was
+// last added for (seen; gen goes up each time), a stack for walks.
+struct RxVM {
+    int[] pcs
+    int[] starts
+    int[] seen
+    int gen
+    int[] stack
+    // the match found: its start and end (-1: none; me -2: the search
+    // stopped for the DFA to take over)
+    int ms
+    int me
+    // watch: rx_scan stops once the DFA looks worth it (see rx_dfa_now),
+    // from how many places it has been at since letter `since` (gen counts
+    // them, from gen0)
+    bool watch
+    int since
+    int gen0
+}
+
+fn Regex.rx_vm(self) -> RxVM {
+    np := self.op.len
+    return RxVM(pcs = [0].repeat(2 * np + 2), starts = [0].repeat(2 * np + 2), seen = [-1].repeat(np + 1), stack = [0].repeat(2 * np + 4))
+}
+
+// Adds a thread that's at step root and began at `start` to the threads
+// at pcs[base ..], n of them so far, with where it goes without taking a
+// letter, in order; gives back how many there are now.
+fn Regex.rx_put(self, mut RxVM vm, int base, int n0, int gen, int root, int start, char[] s, int at) -> int {
+    n := n0
+    if !self.clo_dyn[root] {
+        e := self.clo_at[root] + self.clo_n[root]
+        for k in self.clo_at[root]..e {
+            pc := self.clo[k]
+            if vm.seen[pc] != gen {
+                vm.seen[pc] = gen
+                vm.pcs[base + n] = pc
+                vm.starts[base + n] = start
+                n += 1
+            }
+        }
+        return n
+    }
+    sp := 1
+    vm.stack[0] = root
+    while sp > 0 {
+        sp -= 1
+        pc := vm.stack[sp]
+        if vm.seen[pc] == gen {
+            continue
+        }
+        vm.seen[pc] = gen
+        op := self.op[pc]
+        if op == RX_JMP {
+            vm.stack[sp] = self.a[pc]
+            sp += 1
+        } else if op == RX_SPLIT {
+            vm.stack[sp] = self.b[pc]
+            vm.stack[sp + 1] = self.a[pc]
+            sp += 2
+        } else if op == RX_SAVE {
+            vm.stack[sp] = pc + 1
+            sp += 1
+        } else if op == RX_ASSERT {
+            if self.rx_assert(self.a[pc], s, at) {
+                vm.stack[sp] = pc + 1
+                sp += 1
+            }
+        } else {
+            vm.pcs[base + n] = pc
+            vm.starts[base + n] = start
+            n += 1
+        }
+    }
+    return n
+}
+
+// The first match at or after `from` (the one rx_run finds): vm.ms and
+// vm.me, or -1.
+fn Regex.rx_scan(self, mut RxVM vm, char[] s, int from, bool anchored, bool whole) {
+    vm.ms = -1
+    vm.me = -1
+    if !self.ok {
+        return
+    }
+    np := self.op.len + 1
+    cur := 0
+    nxt := np
+    nc := 0
+    vm.gen += 1
+    cg := vm.gen
+    at := from
+    n := s.len
+    // (watching: the next place to look at whether to stop, see
+    // rx_dfa_now)
+    lim := n
+    if vm.watch {
+        lim = min(n, at + RX_DFA_EVERY)
+    }
+    while true {
+        if vm.ms < 0 and (!anchored or at == from) {
+            if nc == 0 and !anchored and self.has_first {
+                // nothing going: on to a letter a match can start with
+                at0 := at
+                while at < n {
+                    c := int(s[at])
+                    if c < 128 {
+                        if self.first_ascii[c] {
+                            break
+                        }
+                    } else if rx_in_class(self.first, c) {
+                        break
+                    }
+                    at += 1
+                }
+                if at >= n {
+                    return
+                }
+                if at > at0 {
+                    // (a new place: steps marked seen at the old one,
+                    // such as an assertion that failed there, aren't)
+                    vm.gen += 1
+                    cg = vm.gen
+                }
+            }
+            nc = self.rx_put(vm, cur, nc, cg, 0, at, s, at)
+        }
+        if nc == 0 {
+            if vm.ms >= 0 or anchored or at >= n {
+                return
+            }
+            vm.gen += 1
+            cg = vm.gen
+            at += 1
+            continue
+        }
+        vm.gen += 1
+        ng := vm.gen
+        nn := 0
+        c := -1
+        if at < n {
+            c = int(s[at])
+        }
+        for k in 0..nc {
+            pc := vm.pcs[cur + k]
+            op := self.op[pc]
+            if op == RX_MATCH {
+                if !whole or at == n {
+                    vm.ms = vm.starts[cur + k]
+                    vm.me = at
+                    // the threads after this one are worse
+                    break
+                }
+                continue
+            }
+            if c < 0 {
+                continue
+            }
+            ok := false
+            if op == RX_CHAR {
+                ok = c == self.a[pc]
+            } else if op == RX_CLASS {
+                if c < 128 {
+                    ok = self.cls_ascii[128 * self.a[pc] + c]
+                } else {
+                    ok = rx_in_class(self.classes[self.a[pc]], c)
+                }
+            } else if op == RX_CHARI {
+                ok = rx_fold(c) == self.a[pc]
+            } else if op == RX_ANY {
+                ok = c != 10
+            } else if op == RX_ANYNL {
+                ok = true
+            }
+            if ok {
+                nn = self.rx_put(vm, nxt, nn, ng, pc + 1, vm.starts[cur + k], s, at + 1)
+            }
+        }
+        if at >= lim {
+            if at >= n {
+                return
+            }
+            if rx_dfa_now(vm, n, at) {
+                vm.ms = -1
+                vm.me = -2
+                return
+            }
+            lim = min(n, at + RX_DFA_EVERY)
+        }
+        t := cur
+        cur = nxt
+        nxt = t
+        nc = nn
+        cg = ng
+        at += 1
+    }
+}
+
+// Should the Pike VM, at letter `at` of n, stop for the DFA to take over?
+// (Asked every few letters and after each match: does the work so far, at
+// this rate to the end, make enough for the DFA's tables to pay for
+// themselves?)
+fn rx_dfa_now(RxVM vm, int n, int at) -> bool {
+    work := vm.gen - vm.gen0
+    return vm.watch and work >= RX_DFA_AFTER and int.long(work) * (n - at) > int.long(RX_DFA_LEFT) * (at + 1 - vm.since)
+}
+
+// ---------- the lazy DFA ----------
+//
+// The Pike VM's threads at one place in the text, in their order, are one
+// state; where a state goes on a letter is worked out the first time and
+// kept in a table, so most letters cost one look-up. Going forwards over
+// the text this gives where the first match ends, just as the Pike VM
+// finds it (the threads after one that matched are dropped, and no new
+// ones start). The program of the pattern read backwards, run from that
+// end towards the start for the longest match, gives where it starts.
+// A state is the steps its threads are at right after a letter was
+// taken, and what that letter was (for ^ $ \b); the assertions are looked
+// at when the next letter is known. The tables are made for each search
+// of a long text (their size has a cap); when they are full they are
+// emptied and made again from where the search is, and if that happens
+// too often (fewer than RX_DFA_PAY letters for each state made), the
+// search goes back to the Pike VM.
+
+// no DFA for programs longer than this, or texts shorter than this
+const RX_DFA_PROG := 20000
+const RX_DFA_MIN := 100
+// and only once the Pike VM has been at this many places in a text with
+// threads going, and would be at this many more at the same rate to the
+// text's end
+const RX_DFA_AFTER := 100
+const RX_DFA_LEFT := 400
+// (asked every this many letters)
+const RX_DFA_EVERY := 20
+// the most states, numbers in their lists, and table entries
+const RX_DFA_STATES := 2000
+const RX_DFA_POOL := 400000
+const RX_DFA_TABLE := 600000
+const RX_DFA_SLOTS := 4096
+// (tables that fill up again before going this many letters for each
+// state: the search goes back to the Pike VM)
+const RX_DFA_PAY := 10
+
+// What a letter is for the assertions (words: rx_word_ranges()).
+fn rx_kind(int[] words, int c) -> int {
+    if c == 10 {
+        return 1
+    }
+    if rx_in_class(words, c) {
+        return 2
+    }
+    return 3
+}
+
+// Does an assertion hold between a letter of kind `before` and one of
+// kind `after` (0: the text's edge)?
+fn rx_kind_ok(int kind, int before, int after) -> bool {
+    if kind == RA_BOL or kind == RA_START {
+        return before == 0
+    }
+    if kind == RA_EOL or kind == RA_END {
+        return after == 0
+    }
+    if kind == RA_BOLM {
+        return before < 2
+    }
+    if kind == RA_EOLM {
+        return after < 2
+    }
+    if kind == RA_WORD {
+        return (before == 2) != (after == 2)
+    }
+    return (before == 2) == (after == 2)
+}
+
+// Does step (op, a) take letter c? (What the Pike VM asks.)
+fn Regex.rx_takes(self, int op, int a, int c) -> bool {
+    if op == RX_CHAR {
+        return c == a
+    }
+    if op == RX_CLASS {
+        return rx_in_class(self.classes[a], c)
+    }
+    if op == RX_CHARI {
+        return rx_fold(c) == a
+    }
+    if op == RX_ANY {
+        return c != 10
+    }
+    return op == RX_ANYNL
+}
+
+// Sorted, each number once.
+fn rx_uniq(int[] xs) -> int[] {
+    ys := xs
+    if ys.len > 400 {
+        ys.sort()
+    } else {
+        // (short: an insertion sort is quicker)
+        for i in 1..ys.len {
+            x := ys[i]
+            j := i
+            while j > 0 and ys[j - 1] > x {
+                ys[j] = ys[j - 1]
+                j -= 1
+            }
+            ys[j] = x
+        }
+    }
+    int[] out := []
+    for y in ys {
+        if out.len == 0 or out[out.len - 1] != y {
+            out.add(y)
+        }
+    }
+    return out
+}
+
+// What the two DFAs of a search share: the letters in classes (ok false:
+// too many classes, no DFA). Letters the program can't tell apart are one
+// class: ncls of them (class ncls stands for the text's edge). A
+// letter's class: cls_low below 128, else the last of cuts at or under
+// it, in cut_cls. Each class's first letter, and what it is for ^ $ \b
+// (1 a new line, 2 a word letter, 3 another; all 0 without assertions).
+struct RxAlpha {
+    bool ok
+    bool has_assert
+    int ncls
+    int[] cls_low
+    int[] cuts
+    int[] cut_cls
+    int[] cls_rep
+    int[] cls_kind
+}
+
+// For each class, the first one with the same letters.
+fn Regex.rx_same_classes(self) -> int[] {
+    int[] out := []
+    for k in 0..self.classes.len {
+        rs := self.classes[k]
+        same := k
+        for j in 0..k {
+            o := self.classes[j]
+            if out[j] == j and o.len == rs.len {
+                eq := true
+                for i in 0..o.len {
+                    if o[i] != rs[i] {
+                        eq = false
+                        break
+                    }
+                }
+                if eq {
+                    same = j
+                    break
+                }
+            }
+        }
+        out.add(same)
+    }
+    return out
+}
+
+// Is a text of n letters worth a DFA? (A short one is done before the
+// tables pay for themselves.)
+fn Regex.rx_fast(self, int n) -> bool {
+    return self.ok and self.dfa and n >= RX_DFA_MIN and self.op.len <= RX_DFA_PROG
+}
+
+// The DFAs' shared part (worked out for each search that uses them: the
+// Regex can't keep it, as searching doesn't change the Regex).
+fn Regex.rx_alpha(self) -> RxAlpha {
+    al := RxAlpha()
+    // the different tests of a letter in the program: op * 2^21 + a (a
+    // class the same as one before it is that one: \w \w)
+    int[] keys := []
+    same := self.rx_same_classes()
+    for pc in 0..self.op.len {
+        op := self.op[pc]
+        if op == RX_ASSERT {
+            al.has_assert = true
+        } else if op == RX_CLASS {
+            keys.add(op * 0x200000 + same[self.a[pc]])
+        } else if op == RX_CHAR or op == RX_CHARI {
+            keys.add(op * 0x200000 + self.a[pc])
+        } else if op == RX_ANY {
+            keys.add(op * 0x200000)
+        }
+    }
+    keys = rx_uniq(keys)
+    // the letters where what a test says can change
+    int[] cuts := [0]
+    for key in keys {
+        op := key >> 21
+        a := key & 0x1FFFFF
+        if op == RX_CHAR {
+            cuts.add(a)
+            cuts.add(a + 1)
+        } else if op == RX_CHARI {
+            // (a, and the capitals that fold to it)
+            cuts.add(a)
+            cuts.add(a + 1)
+            if a >= 80 {
+                cuts.add(a - 32)
+                cuts.add(a - 31)
+                cuts.add(a - 80)
+                cuts.add(a - 79)
+            }
+        } else if op == RX_ANY {
+            cuts.add(10)
+            cuts.add(11)
+        } else {
+            rs := self.classes[a]
+            k := 0
+            while k + 1 < rs.len {
+                cuts.add(rs[k])
+                cuts.add(rs[k + 1] + 1)
+                k += 2
+            }
+        }
+    }
+    words := rx_word_ranges()
+    if al.has_assert {
+        cuts.add(10)
+        cuts.add(11)
+        rs := words
+        k := 0
+        while k + 1 < rs.len {
+            cuts.add(rs[k])
+            cuts.add(rs[k + 1] + 1)
+            k += 2
+        }
+    }
+    cuts = rx_uniq(cuts)
+    while cuts[cuts.len - 1] > 0x10FFFF {
+        cuts.pop()
+    }
+    ni := cuts.len
+    // the stretches between cuts that every test treats alike are one
+    // class: each test splits the classes it takes only part of
+    // (size: how many stretches a class has)
+    int[] id := [0].repeat(ni)
+    int[] size := [0].repeat(ni + 4)
+    int[] cnt := [0].repeat(ni + 4)
+    int[] newid := [0].repeat(ni + 4)
+    count := 1
+    size[0] = ni
+    if al.has_assert {
+        size[0] = 0
+        for i in 0..ni {
+            id[i] = rx_kind(words, cuts[i]) - 1
+            size[id[i]] += 1
+        }
+        count = 3
+    }
+    int[] hit := []
+    int[] olds := []
+    for key in keys {
+        op := key >> 21
+        a := key & 0x1FFFFF
+        // the stretches this test takes
+        hit.clear()
+        if op == RX_CHAR {
+            hit.add(rx_cut_at(cuts, a))
+        } else if op == RX_CHARI {
+            hit.add(rx_cut_at(cuts, a))
+            if a >= 80 and rx_fold(a - 32) == a {
+                hit.add(rx_cut_at(cuts, a - 32))
+            }
+            if a >= 80 and rx_fold(a - 80) == a {
+                hit.add(rx_cut_at(cuts, a - 80))
+            }
+        } else if op == RX_ANY {
+            for i in 0..ni {
+                if cuts[i] != 10 {
+                    hit.add(i)
+                }
+            }
+        } else {
+            rs := self.classes[a]
+            k := 0
+            while k + 1 < rs.len {
+                i := rx_cut_at(cuts, rs[k])
+                while i < ni and cuts[i] <= rs[k + 1] {
+                    hit.add(i)
+                    i += 1
+                }
+                k += 2
+            }
+        }
+        olds.clear()
+        for i in hit {
+            o := id[i]
+            if cnt[o] == 0 {
+                olds.add(o)
+            }
+            cnt[o] += 1
+        }
+        for o in olds {
+            if cnt[o] < size[o] {
+                newid[o] = count
+                size[count] = cnt[o]
+                size[o] -= cnt[o]
+                count += 1
+            } else {
+                newid[o] = o
+            }
+            cnt[o] = 0
+        }
+        for i in hit {
+            id[i] = newid[id[i]]
+        }
+    }
+    if count > 1500 {
+        return al
+    }
+    al.ncls = count
+    al.cls_rep = [-1].repeat(count)
+    al.cls_kind = [0].repeat(count)
+    for i in 0..ni {
+        if al.cls_rep[id[i]] < 0 {
+            al.cls_rep[id[i]] = cuts[i]
+            if al.has_assert {
+                al.cls_kind[id[i]] = rx_kind(words, cuts[i])
+            }
+        }
+    }
+    al.cls_low = [0].repeat(128)
+    at := 0
+    for c in 0..128 {
+        if at + 1 < ni and cuts[at + 1] <= c {
+            at += 1
+        }
+        al.cls_low[c] = id[at]
+    }
+    al.cuts = cuts
+    al.cut_cls = id
+    al.ok = true
+    return al
+}
+
+// Where in cuts c is (it is one of them).
+fn rx_cut_at(int[] cuts, int c) -> int {
+    lo := 0
+    hi := cuts.len - 1
+    while lo < hi {
+        mid := (lo + hi) / 2
+        if cuts[mid] < c {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// The class of any letter (the slow way: see RxLazy.cls).
+fn RxAlpha.cls_high(self, int c) -> int {
+    lo := 0
+    hi := self.cuts.len - 1
+    while lo < hi {
+        mid := (lo + hi + 1) / 2
+        if self.cuts[mid] <= c {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    return self.cut_cls[lo]
+}
+
+// One direction's DFA, made as a search goes. State 0 is the dead one
+// (no threads); states 1 to 4 are the start, with the letter before it
+// (forwards: "nothing going yet") or after it (backwards) of each kind.
+struct RxLazy {
+    bool ready
+    bool back
+    // the program it runs
+    int[] op
+    int[] a
+    int[] b
+    // row width (classes + 1); tr[state * w + class]: the next state * 2,
+    // + 1 when there is a match before that letter; -1: not worked out
+    int w
+    int[] tr
+    int[] blank
+    // each state's steps (pool[st_at ..+ st_n]) and the kind of the letter
+    // before it
+    int[] pool
+    int[] st_at
+    int[] st_n
+    int[] st_kind
+    // a hash table of the states (each one's number + 1; 0: free)
+    int[] slots
+    // working space: steps seen this time, a stack, the next state's steps
+    int[] seen
+    int gen
+    int[] stack
+    int[] nx
+    // the classes of the letters from 128 to 0x800, made when the text
+    // has one
+    int[] wide
+    // how many letters it has gone over (before this walk), and how many
+    // it had when the tables were last started again (-1: not yet)
+    int done
+    int mark
+}
+
+// The class of letter c.
+fn RxLazy.cls(mut self, RxAlpha al, int c) -> int {
+    if c < 128 {
+        return al.cls_low[c]
+    }
+    if c >= 0x800 {
+        return al.cls_high(c)
+    }
+    if self.wide.len == 0 {
+        self.wide = [0].repeat(0x800)
+        at := 0
+        for k in 128..0x800 {
+            while at + 1 < al.cuts.len and al.cuts[at + 1] <= k {
+                at += 1
+            }
+            self.wide[k] = al.cut_cls[at]
+        }
+    }
+    return self.wide[c]
+}
+
+fn RxLazy.init(mut self, Regex re, RxAlpha al, bool back) {
+    self.ready = true
+    self.back = back
+    if back {
+        self.op = re.rop
+        self.a = re.ra
+        self.b = re.rb
+    } else {
+        self.op = re.op
+        self.a = re.a
+        self.b = re.b
+    }
+    np := self.op.len
+    self.w = al.ncls + 1
+    self.blank = [-1].repeat(self.w)
+    self.slots = [0].repeat(RX_DFA_SLOTS)
+    self.seen = [0].repeat(np + 1)
+    self.stack = [0].repeat(2 * np + 4)
+    self.nx = [0].repeat(np + 2)
+    self.mark = -1
+    self.restart()
+}
+
+// Empties the tables: only the dead state and the start states are left.
+fn RxLazy.restart(mut self) {
+    self.tr.clear()
+    self.pool.clear()
+    self.st_at.clear()
+    self.st_n.clear()
+    self.st_kind.clear()
+    for k in 0..RX_DFA_SLOTS {
+        self.slots[k] = 0
+    }
+    // the dead state
+    self.st_at.add(0)
+    self.st_n.add(0)
+    self.st_kind.add(0)
+    self.tr.extend(self.blank)
+    // the start states
+    for kind in 0..4 {
+        self.nx[0] = 0
+        self.state(1, kind)
+    }
+}
+
+// The number of the state with steps nx[0..n] after a letter of this
+// kind, made if it's new; -1: there's no room for more.
+fn RxLazy.state(mut self, int n, int kind) -> int {
+    if n == 0 {
+        return 0
+    }
+    h := kind + 1
+    for k in 0..n {
+        h = (h * 31 + self.nx[k]) % 1000003
+    }
+    slot := h & (RX_DFA_SLOTS - 1)
+    while self.slots[slot] > 0 {
+        st := self.slots[slot] - 1
+        if self.st_n[st] == n and self.st_kind[st] == kind {
+            at := self.st_at[st]
+            same := true
+            for k in 0..n {
+                if self.pool[at + k] != self.nx[k] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return st
+            }
+        }
+        slot = (slot + 1) & (RX_DFA_SLOTS - 1)
+    }
+    if self.st_at.len >= RX_DFA_STATES or self.pool.len + n > RX_DFA_POOL or self.tr.len + self.w > RX_DFA_TABLE {
+        return -1
+    }
+    st := self.st_at.len
+    self.slots[slot] = st + 1
+    self.st_at.add(self.pool.len)
+    self.st_n.add(n)
+    self.st_kind.add(kind)
+    for k in 0..n {
+        self.pool.add(self.nx[k])
+    }
+    self.tr.extend(self.blank)
+    return st
+}
+
+// Works out where state st goes on a letter of class cls (al.ncls: the
+// text's edge), and keeps it: the table's entry, or -1 with no room left.
+// (walked: letters gone over in this walk. When the tables are full the
+// first time, or have been worth it since they were last started, at
+// least RX_DFA_PAY letters for each state, they are emptied and started
+// again with the state it goes to; st is gone then.)
+fn RxLazy.step(mut self, Regex re, RxAlpha al, int st, int cls, int walked) -> int {
+    c := -1
+    kc := 0
+    if cls < al.ncls {
+        c = al.cls_rep[cls]
+        kc = al.cls_kind[cls]
+    }
+    // the letters around this place, in the text's order
+    before := self.st_kind[st]
+    after := kc
+    if self.back {
+        before = kc
+        after = self.st_kind[st]
+    }
+    self.gen += 1
+    gen := self.gen
+    nn := 0
+    matched := false
+    searching := false
+    cut := false
+    at0 := self.st_at[st]
+    n0 := self.st_n[st]
+    for k in 0..n0 {
+        root := self.pool[at0 + k]
+        if root == 0 and !self.back {
+            // the thread that starts a match here
+            searching = true
+        }
+        sp := 1
+        self.stack[0] = root
+        while sp > 0 {
+            sp -= 1
+            pc := self.stack[sp]
+            if self.seen[pc] == gen {
+                continue
+            }
+            self.seen[pc] = gen
+            op := self.op[pc]
+            if op == RX_JMP {
+                self.stack[sp] = self.a[pc]
+                sp += 1
+            } else if op == RX_SPLIT {
+                self.stack[sp] = self.b[pc]
+                self.stack[sp + 1] = self.a[pc]
+                sp += 2
+            } else if op == RX_SAVE {
+                self.stack[sp] = pc + 1
+                sp += 1
+            } else if op == RX_ASSERT {
+                if rx_kind_ok(self.a[pc], before, after) {
+                    self.stack[sp] = pc + 1
+                    sp += 1
+                }
+            } else if op == RX_MATCH {
+                matched = true
+                if !self.back {
+                    // the threads after this one are worse
+                    cut = true
+                    break
+                }
+            } else if c >= 0 and re.rx_takes(op, self.a[pc], c) {
+                self.nx[nn] = pc + 1
+                nn += 1
+            }
+        }
+        if cut {
+            break
+        }
+    }
+    v := 0
+    if cls < al.ncls {
+        if searching and !matched {
+            // a new start at the next letter, after the others
+            self.nx[nn] = 0
+            nn += 1
+        }
+        if self.back {
+            // (any order finds the longest: sorted, fewer states)
+            for i in 1..nn {
+                x := self.nx[i]
+                j := i
+                while j > 0 and self.nx[j - 1] > x {
+                    self.nx[j] = self.nx[j - 1]
+                    j -= 1
+                }
+                self.nx[j] = x
+            }
+        }
+        to_st := self.state(nn, kc)
+        if to_st < 0 {
+            if self.mark >= 0 and self.done + walked - self.mark < RX_DFA_PAY * self.st_at.len {
+                return -1
+            }
+            // (restart uses nx: keep this state's steps)
+            int[] keep := []
+            for k in 0..nn {
+                keep.add(self.nx[k])
+            }
+            self.restart()
+            self.mark = self.done + walked
+            for k in 0..nn {
+                self.nx[k] = keep[k]
+            }
+            v = self.state(nn, kc) * 2
+            if matched {
+                v += 1
+            }
+            return v
+        }
+        v = to_st * 2
+    }
+    if matched {
+        v += 1
+    }
+    self.tr[st * self.w + cls] = v
+    return v
+}
+
+// Where the first match at or after `from` ends (the one the Pike VM
+// finds); -1: there's none; -2: no room left in the table.
+fn RxLazy.forward(mut self, Regex re, RxAlpha al, char[] s, int from) -> int {
+    n := s.len
+    w := self.w
+    st := 1
+    if from > 0 {
+        st = 1 + al.cls_kind[self.cls(al, int(s[from - 1]))]
+    }
+    me := -1
+    at := from
+    while at < n {
+        if st < 5 {
+            if st == 0 {
+                self.done += at - from
+                return me
+            }
+            if re.has_first {
+                // nothing going: on to a letter a match can start with
+                at0 := at
+                while at < n {
+                    c := int(s[at])
+                    if c < 128 {
+                        if re.first_ascii[c] {
+                            break
+                        }
+                    } else if rx_in_class(re.first, c) {
+                        break
+                    }
+                    at += 1
+                }
+                if at >= n {
+                    self.done += n - from
+                    return -1
+                }
+                if at > at0 {
+                    st = 1 + al.cls_kind[self.cls(al, int(s[at - 1]))]
+                }
+            }
+        }
+        c := int(s[at])
+        cls := 0
+        if c < 128 {
+            cls = al.cls_low[c]
+        } else {
+            cls = self.cls(al, c)
+        }
+        v := self.tr[st * w + cls]
+        if v < 0 {
+            v = self.step(re, al, st, cls, at - from)
+            if v < 0 {
+                return -2
+            }
+        }
+        if v & 1 == 1 {
+            me = at
+        }
+        st = v >> 1
+        at += 1
+    }
+    if st != 0 {
+        v := self.tr[st * w + al.ncls]
+        if v < 0 {
+            v = self.step(re, al, st, al.ncls, n - from)
+        }
+        if v & 1 == 1 {
+            me = n
+        }
+    }
+    self.done += n - from
+    return me
+}
+
+// Where the match that ends at e starts: the furthest back a match of
+// the pattern read backwards gets, not past `from`. -2: no room left.
+fn RxLazy.backward(mut self, Regex re, RxAlpha al, char[] s, int from, int e) -> int {
+    w := self.w
+    st := 1
+    if e < s.len {
+        st = 1 + al.cls_kind[self.cls(al, int(s[e]))]
+    }
+    ms := -1
+    at := e
+    while true {
+        cls := al.ncls
+        if at > 0 {
+            c := int(s[at - 1])
+            if c < 128 {
+                cls = al.cls_low[c]
+            } else {
+                cls = self.cls(al, c)
+            }
+        }
+        v := self.tr[st * w + cls]
+        if v < 0 {
+            v = self.step(re, al, st, cls, e - at)
+            if v < 0 {
+                return -2
+            }
+        }
+        if v & 1 == 1 {
+            ms = at
+        }
+        st = v >> 1
+        if at == from or st == 0 {
+            break
+        }
+        at -= 1
+    }
+    self.done += e - at
+    return ms
+}
+
+// The two DFAs of a search, forwards and backwards (off: given up for
+// this text, the Pike VM does the rest).
+struct RxFast {
+    RxLazy fw
+    RxLazy bw
+    bool off
+}
+
+// The first match at or after `from`, as rx_scan finds it, with the DFA
+// while it has room.
+fn Regex.rx_search(self, mut RxVM vm, mut RxFast f, RxAlpha al, char[] s, int from) {
+    if al.ok and !f.off {
+        if !f.fw.ready {
+            f.fw.init(self, al, false)
+            f.bw.init(self, al, true)
+        }
+        e := f.fw.forward(self, al, s, from)
+        if e == -1 {
+            vm.ms = -1
+            vm.me = -1
+            return
+        }
+        if e >= 0 {
+            b := f.bw.backward(self, al, s, from, e)
+            if b >= 0 {
+                vm.ms = b
+                vm.me = e
+                return
+            }
+        }
+        f.off = true
+    }
+    self.rx_scan(vm, s, from, false, false)
+}
+
+// The first match at or after `from`, into vm. A long text is searched
+// with the Pike VM first, and with the DFA once that has done enough work
+// for the DFA's tables to pay for themselves.
+fn Regex.rx_first_at(self, mut RxVM vm, char[] s, int from) {
+    vm.watch = self.rx_fast(s.len - from)
+    vm.since = from
+    vm.gen0 = vm.gen
+    self.rx_scan(vm, s, from, false, false)
+    vm.watch = false
+    if vm.me == -2 {
+        f := RxFast()
+        self.rx_search(vm, f, self.rx_alpha(), s, from)
+    }
+}
+
+// A text, ready to search: its letters, its bytes (UTF-8), and where each
+// letter's bytes start (when they aren't one byte each), to cut matches
+// out of quickly (slicing the string counts letters from its start).
+struct RxIn {
+    char[] cs
+    byte[] b
+    bool ascii
+    int[] off
+}
+
+fn rx_in(string s) -> RxIn {
+    t := RxIn(cs = s.chars(), b = to_bytes(s))
+    t.ascii = t.b.len == t.cs.len
+    if !t.ascii {
+        pos := 0
+        for c in t.cs {
+            t.off.add(pos)
+            v := int(c)
+            if v < 0x80 {
+                pos += 1
+            } else if v < 0x800 {
+                pos += 2
+            } else if v < 0x10000 {
+                pos += 3
+            } else {
+                pos += 4
+            }
+        }
+        t.off.add(pos)
+    }
+    return t
+}
+
+// Letters a..b of the text.
+fn rx_sub(RxIn t, int a, int b) -> string {
+    if t.ascii {
+        return from_bytes(t.b, a, b)
+    }
+    return from_bytes(t.b, t.off[a], t.off[b])
+}
+
+// Every match's start and end, left to right, none overlapping (an empty
+// one right where the last one ended is skipped): s0, e0, s1, e1, ...
+fn Regex.rx_spans(self, char[] cs, int limit) -> int[] {
+    int[] out := []
+    vm := self.rx_vm()
+    at := 0
+    last := -1
+    // (the Pike VM first, see rx_first_at)
+    if cs.len >= RX_DFA_MIN {
+        vm.watch = self.rx_fast(cs.len)
+        vm.gen0 = vm.gen
+    }
+    while at <= cs.len and (limit < 0 or out.len < 2 * limit) {
+        self.rx_scan(vm, cs, at, false, false)
+        if vm.ms < 0 {
+            break
+        }
+        if vm.ms == vm.me and vm.ms == last {
+            at = vm.ms + 1
+            continue
+        }
+        out.add(vm.ms)
+        out.add(vm.me)
+        last = vm.me
+        if vm.me > vm.ms {
+            at = vm.me
+        } else {
+            at = vm.me + 1
+        }
+        if vm.watch and rx_dfa_now(vm, cs.len, at) {
+            vm.me = -2
+            break
+        }
+    }
+    if vm.me == -2 {
+        // the same loop with the DFA, from where it stopped
+        vm.watch = false
+        al := self.rx_alpha()
+        f := RxFast()
+        while at <= cs.len and (limit < 0 or out.len < 2 * limit) {
+            self.rx_search(vm, f, al, cs, at)
+            if vm.ms < 0 {
+                break
+            }
+            if vm.ms == vm.me and vm.ms == last {
+                at = vm.ms + 1
+                continue
+            }
+            out.add(vm.ms)
+            out.add(vm.me)
+            last = vm.me
+            if vm.me > vm.ms {
+                at = vm.me
+            } else {
+                at = vm.me + 1
+            }
+        }
+    }
+    return out
+}
+
+// The match at st..en with its groups (worked out only when the pattern
+// has some: the full search, from st).
+fn Regex.rx_found(self, RxIn t, int st, int en) -> Match {
+    m := Match(found = true, start = st, end = en, names = self.names)
+    m.text = rx_sub(t, st, en)
+    if self.groups == 1 {
+        m.texts = [m.text]
+        m.starts = [st]
+        m.ends = [en]
+        return m
+    }
+    caps := self.rx_run(t.cs, st, true, false)
+    for g in 0..self.groups {
+        a := -1
+        b := -1
+        if caps.len > 0 {
+            a = caps[2 * g]
+            b = caps[2 * g + 1]
+        }
+        if a < 0 or b < 0 {
+            m.texts.add("")
+            m.starts.add(-1)
+            m.ends.add(-1)
+        } else {
+            m.texts.add(rx_sub(t, a, b))
+            m.starts.add(a)
+            m.ends.add(b)
+        }
+    }
+    return m
+}
+
+// Is there a match anywhere in s?
+fn Regex.matches(self, string s) -> bool {
+    vm := self.rx_vm()
+    cs := s.chars()
+    if cs.len < RX_DFA_MIN {
+        // (a short text: the Pike VM only, with less to set up)
+        self.rx_scan(vm, cs, 0, false, false)
+    } else {
+        self.rx_first_at(vm, cs, 0)
+    }
+    return vm.ms >= 0
+}
+
+// Is all of s one match?
+fn Regex.full(self, string s) -> bool {
+    vm := self.rx_vm()
+    self.rx_scan(vm, s.chars(), 0, true, true)
+    return vm.ms >= 0
+}
+
+// The first match at or after letter `from` (m.found false: none).
+fn Regex.find(self, string s, int from := 0) -> Match {
+    t := rx_in(s)
+    if from > t.cs.len {
+        return Match(start = -1, end = -1)
+    }
+    vm := self.rx_vm()
+    self.rx_first_at(vm, t.cs, max(from, 0))
+    if vm.ms < 0 {
+        return Match(start = -1, end = -1)
+    }
+    return self.rx_found(t, vm.ms, vm.me)
+}
+
+// Every match, left to right, none overlapping (an empty one right where
+// the last one ended is skipped).
+fn Regex.find_all(self, string s) -> Match[] {
+    t := rx_in(s)
+    sp := self.rx_spans(t.cs, -1)
+    Match[] out := []
+    k := 0
+    while k < sp.len {
+        out.add(self.rx_found(t, sp[k], sp[k + 1]))
+        k += 2
+    }
+    return out
+}
+
+// The text of every match.
+fn Regex.all(self, string s) -> string[] {
+    t := rx_in(s)
+    sp := self.rx_spans(t.cs, -1)
+    string[] out := []
+    k := 0
+    while k < sp.len {
+        out.add(rx_sub(t, sp[k], sp[k + 1]))
+        k += 2
+    }
+    return out
+}
+
+fn Regex.count(self, string s) -> int {
+    return self.rx_spans(s.chars(), -1).len / 2
+}
+
+// What `with` says to put for match m: $1..$99, $<name>, $& or $0 the
+// whole match, $$ a $.
+fn Regex.rx_expand(self, Match m, string with) -> string {
+    out := ""
+    w := with.chars()
+    k := 0
+    while k < w.len {
+        c := w[k]
+        if c != '$' or k + 1 >= w.len {
+            out += "{c}"
+            k += 1
+            continue
+        }
+        d := w[k + 1]
+        if d == '$' {
+            out += "$"
+            k += 2
+        } else if d == '&' {
+            out += m.text
+            k += 2
+        } else if int(d) >= int('0') and int(d) <= int('9') {
+            g := int(d) - int('0')
+            k += 2
+            if k < w.len and int(w[k]) >= int('0') and int(w[k]) <= int('9') and g * 10 + int(w[k]) - int('0') < self.groups {
+                g = g * 10 + int(w[k]) - int('0')
+                k += 1
+            }
+            out += m.group(g)
+        } else if d == '<' {
+            end := k + 2
+            name := ""
+            while end < w.len and w[end] != '>' {
+                name += "{w[end]}"
+                end += 1
+            }
+            if end < w.len {
+                out += m.named(name)
+                k = end + 1
+            } else {
+                out += "$"
+                k += 1
+            }
+        } else {
+            out += "$"
+            k += 1
+        }
+    }
+    return out
+}
+
+fn Regex.rx_replace(self, string s, string with, bool all) -> string {
+    t := rx_in(s)
+    limit := -1
+    if !all {
+        limit = 1
+    }
+    sp := self.rx_spans(t.cs, limit)
+    plain := !with.contains("$")
+    string[] parts := []
+    at := 0
+    k := 0
+    while k < sp.len {
+        parts.add(rx_sub(t, at, sp[k]))
+        if plain {
+            parts.add(with)
+        } else {
+            parts.add(self.rx_expand(self.rx_found(t, sp[k], sp[k + 1]), with))
+        }
+        at = sp[k + 1]
+        k += 2
+    }
+    parts.add(rx_sub(t, at, t.cs.len))
+    return parts.join("")
+}
+
+// s with every match replaced by `with` ($1, $<name>, $&: see above).
+fn Regex.replace(self, string s, string with) -> string {
+    return self.rx_replace(s, with, true)
+}
+
+fn Regex.replace_first(self, string s, string with) -> string {
+    return self.rx_replace(s, with, false)
+}
+
+// The pieces of s between the matches.
+fn Regex.split(self, string s) -> string[] {
+    t := rx_in(s)
+    sp := self.rx_spans(t.cs, -1)
+    string[] out := []
+    at := 0
+    k := 0
+    while k < sp.len {
+        st := sp[k]
+        en := sp[k + 1]
+        k += 2
+        if en == st and (st == 0 or st == t.cs.len) {
+            continue
+        }
+        out.add(rx_sub(t, at, st))
+        at = en
+    }
+    out.add(rx_sub(t, at, t.cs.len))
+    return out
+}
+
+// Once only: does pattern match somewhere in text?
+fn matches(string pattern, string text) -> bool {
+    return regex(pattern).matches(text)
+}

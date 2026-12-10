@@ -1,0 +1,22 @@
+fn risky(int n) -> int {
+    xs := [1, 2, 3]
+    v := try xs[n]
+    if v == none {
+        return -1
+    }
+    return 100 / (v.value - 2)
+}
+fn job(int n) -> int {
+    total := 0
+    for i in 0..5 {
+        r := try risky((n + i) % 5)
+        total += r.or(1000)
+    }
+    return total
+}
+thread int[] ts := []
+for i in 0..8 {
+    ts.add(thread job(i))
+}
+print(await ts)
+print(job(0), error())

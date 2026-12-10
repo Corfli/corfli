@@ -1,0 +1,10 @@
+include modules/csv
+
+line := "Noa,16,\"Haifa, Israel\",\"says \"\"hi\"\"\""
+fields := csv_split(line)
+print(fields.len)
+for f in fields {
+    print("[{f}]")
+}
+print(csv_join(fields) == line)
+print(csv_join(["plain", "with, comma", ""]))

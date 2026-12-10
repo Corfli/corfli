@@ -1,0 +1,38 @@
+// comparing and sorting strings against a comparison written out byte by byte
+int.long seed := 3
+fn next(mut int.long seed, int n) -> int {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return int((seed / 65536) % n)
+}
+fn slow_less(string a, string b) -> bool {
+    x := to_bytes(a)
+    y := to_bytes(b)
+    i := 0
+    while i < x.len and i < y.len {
+        if x[i] != y[i] { return x[i] < y[i] }
+        i++
+    }
+    return x.len < y.len
+}
+string[] xs := []
+parts := ["a", "b", "ab", "zz", "é", "✓", "0", "aaaaaaaa", "aaaaaaab"]
+for i in 0..4000 {
+    s := ""
+    for k in 0..next(seed, 6) {
+        s += parts[next(seed, 9)]
+    }
+    xs.add(s)
+}
+bad := 0
+for i in 0..3999 {
+    a := xs[i]
+    b := xs[i + 1]
+    if (a < b) != slow_less(a, b) or (a > b) != slow_less(b, a) or (a == b) != (!slow_less(a, b) and !slow_less(b, a)) {
+        bad++
+    }
+}
+ys := xs.sorted()
+for i in 0..3999 {
+    if slow_less(ys[i + 1], ys[i]) { bad++ }
+}
+print(bad, "wrong", ys[0].len, ys[3999])

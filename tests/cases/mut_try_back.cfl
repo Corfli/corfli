@@ -1,0 +1,50 @@
+// a mut parameter changed before an error that a try catches
+struct P {
+    int n
+    string s
+}
+fn bump(mut int x) {
+    x += 1
+    fail("no")
+}
+fn bumps(mut string s, mut P p, mut int[] l) {
+    s += "x"
+    p.n += 1
+    p = P(n = 40, s = "new")
+    l.add(5)
+    l = [9, 9]
+    fail("no")
+}
+fn deep(mut int x, int d) {
+    x += 1
+    if d == 0 {
+        fail("deep")
+    }
+    deep(x, d - 1)
+}
+fn local_case() -> int {
+    a := 0
+    r := try bump(a)
+    print(r, a, error())
+    s := "s"
+    p := P(n = 1)
+    int[] l := [1]
+    r2 := try bumps(s, p, l)
+    print(r2, s, p.n, p.s, l)
+    b := 10
+    r3 := try deep(b, 3)
+    print(r3, b)
+    return 0
+}
+local_case()
+int g := 0
+r := try bump(g)
+print(r, g)
+string gs := "g"
+P gp := P(n = 1)
+int[] gl := [1]
+r2 := try bumps(gs, gp, gl)
+print(r2, gs, gp.n, gp.s, gl)
+int gb := 10
+r3 := try deep(gb, 3)
+print(r3, gb)

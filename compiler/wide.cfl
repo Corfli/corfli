@@ -1,0 +1,430 @@
+// Whole numbers of 128 bits, for working out constants: every value a
+// 64-bit type holds, signed or not, fits with room to spare, so sums and
+// products are exact and what doesn't fit a type is found out after.
+//
+// Kept as a sign and four 32-bit pieces of the size (m0 the lowest), each
+// in an int.long: no step here can overflow, so a debug build of the
+// compiler (which stops on overflow) runs it too.
+
+struct Wide {
+    bool neg
+    int.long m0
+    int.long m1
+    int.long m2
+    int.long m3
+}
+
+const W_MASK := 0xFFFFFFFF
+
+fn Wide.is_zero(self) -> bool {
+    return self.m0 == 0 and self.m1 == 0 and self.m2 == 0 and self.m3 == 0
+}
+
+// (zero is never negative)
+fn wide_make(bool neg, int.long m0, int.long m1, int.long m2, int.long m3) -> Wide {
+    w := Wide(neg = neg, m0 = m0, m1 = m1, m2 = m2, m3 = m3)
+    if w.is_zero() {
+        w.neg = false
+    }
+    return w
+}
+
+fn wide_u(unsigned int.long v) -> Wide {
+    return Wide(m0 = int.long(v & 0xFFFFFFFF), m1 = int.long(v >> 32))
+}
+
+fn wide_i(int.long v) -> Wide {
+    if v >= 0 {
+        return Wide(m0 = v & W_MASK, m1 = v >> 32)
+    }
+    // (the smallest int.long has no positive twin: one less, then one more)
+    m := -(v + 1)
+    w := Wide(neg = true, m0 = m & W_MASK, m1 = m >> 32)
+    return wide_add_size(w, 1)
+}
+
+// The number from its high and low 64 bits (as two's complement).
+fn wide_from_bits(int.long hi, unsigned int.long lo) -> Wide {
+    if hi >= 0 {
+        return Wide(m0 = int.long(lo & 0xFFFFFFFF), m1 = int.long(lo >> 32), m2 = hi & W_MASK, m3 = hi >> 32)
+    }
+    // negative: the size is the bits flipped, plus one
+    nh := -(hi + 1)
+    w := Wide(neg = true, m0 = W_MASK - int.long(lo & 0xFFFFFFFF), m1 = W_MASK - int.long(lo >> 32), m2 = nh & W_MASK, m3 = nh >> 32)
+    return wide_add_size(w, 1)
+}
+
+// One more (or `by` more) in size, the sign as it is.
+fn wide_add_size(Wide w, int.long by) -> Wide {
+    out := w
+    carry := by
+    out.m0 = w.m0 + carry
+    carry = out.m0 >> 32
+    out.m0 = out.m0 & W_MASK
+    out.m1 = w.m1 + carry
+    carry = out.m1 >> 32
+    out.m1 = out.m1 & W_MASK
+    out.m2 = w.m2 + carry
+    carry = out.m2 >> 32
+    out.m2 = out.m2 & W_MASK
+    out.m3 = (w.m3 + carry) & W_MASK
+    return out
+}
+
+// The low and the high 64 bits of the number as two's complement.
+fn Wide.lo_bits(self) -> unsigned int.long {
+    t := self.twos()
+    return unsigned int.long(t[1]) << 32 | unsigned int.long(t[0])
+}
+
+fn Wide.hi_bits(self) -> int.long {
+    t := self.twos()
+    // (the top piece's own top bit is the sign)
+    top := t[3]
+    if top >= 0x80000000 {
+        top -= 0x100000000
+    }
+    return top * 0x100000000 + t[2]
+}
+
+// The four pieces of the number as two's complement, lowest first.
+fn Wide.twos(self) -> int.long[] {
+    if !self.neg {
+        return [self.m0, self.m1, self.m2, self.m3]
+    }
+    out := [W_MASK - self.m0, W_MASK - self.m1, W_MASK - self.m2, W_MASK - self.m3]
+    carry := 1
+    for i in 0..4 {
+        v := out[i] + carry
+        out[i] = v & W_MASK
+        carry = int(v >> 32)
+    }
+    return out
+}
+
+fn wide_from_twos(int.long[] t) -> Wide {
+    if t[3] < 0x80000000 {
+        return Wide(m0 = t[0], m1 = t[1], m2 = t[2], m3 = t[3])
+    }
+    w := Wide(neg = true, m0 = W_MASK - t[0], m1 = W_MASK - t[1], m2 = W_MASK - t[2], m3 = W_MASK - t[3])
+    return wide_add_size(w, 1)
+}
+
+// -1, 0 or 1: how the sizes compare.
+fn wide_cmp_size(Wide a, Wide b) -> int {
+    if a.m3 != b.m3 {
+        if a.m3 < b.m3 {
+            return -1
+        }
+        return 1
+    }
+    if a.m2 != b.m2 {
+        if a.m2 < b.m2 {
+            return -1
+        }
+        return 1
+    }
+    if a.m1 != b.m1 {
+        if a.m1 < b.m1 {
+            return -1
+        }
+        return 1
+    }
+    if a.m0 != b.m0 {
+        if a.m0 < b.m0 {
+            return -1
+        }
+        return 1
+    }
+    return 0
+}
+
+// -1, 0 or 1: a below, equal to or above b.
+fn wide_cmp(Wide a, Wide b) -> int {
+    if a.neg != b.neg {
+        if a.neg {
+            return -1
+        }
+        return 1
+    }
+    c := wide_cmp_size(a, b)
+    if a.neg {
+        return -c
+    }
+    return c
+}
+
+fn wide_neg(Wide a) -> Wide {
+    return wide_make(!a.neg, a.m0, a.m1, a.m2, a.m3)
+}
+
+// Sizes added (what goes past 128 bits is dropped).
+fn wide_sum_size(Wide a, Wide b, bool neg) -> Wide {
+    s0 := a.m0 + b.m0
+    s1 := a.m1 + b.m1 + (s0 >> 32)
+    s2 := a.m2 + b.m2 + (s1 >> 32)
+    s3 := a.m3 + b.m3 + (s2 >> 32)
+    return wide_make(neg, s0 & W_MASK, s1 & W_MASK, s2 & W_MASK, s3 & W_MASK)
+}
+
+// The bigger size less the smaller (a's is the bigger).
+fn wide_diff_size(Wide a, Wide b, bool neg) -> Wide {
+    d0 := a.m0 - b.m0
+    int.long borrow := 0
+    if d0 < 0 {
+        d0 += 0x100000000
+        borrow = 1
+    }
+    d1 := a.m1 - b.m1 - borrow
+    borrow = 0
+    if d1 < 0 {
+        d1 += 0x100000000
+        borrow = 1
+    }
+    d2 := a.m2 - b.m2 - borrow
+    borrow = 0
+    if d2 < 0 {
+        d2 += 0x100000000
+        borrow = 1
+    }
+    d3 := a.m3 - b.m3 - borrow
+    return wide_make(neg, d0, d1, d2, d3 & W_MASK)
+}
+
+fn wide_add(Wide a, Wide b) -> Wide {
+    if a.neg == b.neg {
+        return wide_sum_size(a, b, a.neg)
+    }
+    if wide_cmp_size(a, b) >= 0 {
+        return wide_diff_size(a, b, a.neg)
+    }
+    return wide_diff_size(b, a, b.neg)
+}
+
+fn wide_sub(Wide a, Wide b) -> Wide {
+    return wide_add(a, wide_neg(b))
+}
+
+// The biggest number there is (what a product too big to hold becomes:
+// it's reported as too big right after).
+fn wide_max() -> Wide {
+    return Wide(m0 = W_MASK, m1 = W_MASK, m2 = W_MASK, m3 = 0x7FFFFFFF)
+}
+
+fn wide_mul(Wide a, Wide b) -> Wide {
+    x := [a.m0, a.m1, a.m2, a.m3]
+    y := [b.m0, b.m1, b.m2, b.m3]
+    int.long[] out := [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..4 {
+        int.long carry := 0
+        for j in 0..4 {
+            // two 32-bit pieces: the product has 64 bits, so it's added
+            // in halves (an int.long holds 63)
+            lo := x[i] * (y[j] & 0xFFFF)
+            hi := x[i] * (y[j] >> 16)
+            cur := out[i + j] + carry + (lo & W_MASK) + ((hi & 0xFFFF) << 16)
+            out[i + j] = cur & W_MASK
+            carry = (cur >> 32) + (lo >> 32) + (hi >> 16)
+        }
+        out[i + 4] = out[i + 4] + carry
+    }
+    neg := a.neg != b.neg
+    // past 127 bits of size: it doesn't fit
+    if out[4] != 0 or out[5] != 0 or out[6] != 0 or out[7] != 0 or out[3] >= 0x80000000 {
+        return wide_max()
+    }
+    return wide_make(neg, out[0], out[1], out[2], out[3])
+}
+
+// The size shifted left by n bits (0 to 127); what leaves the top is dropped.
+fn wide_shl_size(Wide a, int n) -> Wide {
+    p := [a.m0, a.m1, a.m2, a.m3]
+    int.long[] out := [0, 0, 0, 0]
+    whole := n / 32
+    bits := n % 32
+    for i in 0..4 {
+        if i + whole < 4 {
+            v := p[i] << bits
+            out[i + whole] = out[i + whole] | (v & W_MASK)
+            if i + whole + 1 < 4 {
+                out[i + whole + 1] = out[i + whole + 1] | (v >> 32)
+            }
+        }
+    }
+    return wide_make(a.neg, out[0], out[1], out[2], out[3])
+}
+
+// The size shifted right by n bits (0 to 127).
+fn wide_shr_size(Wide a, int n) -> Wide {
+    p := [a.m0, a.m1, a.m2, a.m3]
+    int.long[] out := [0, 0, 0, 0]
+    whole := n / 32
+    bits := n % 32
+    for i in 0..4 {
+        if i - whole >= 0 {
+            out[i - whole] = out[i - whole] | (p[i] >> bits)
+            if i - whole - 1 >= 0 and bits > 0 {
+                out[i - whole - 1] = out[i - whole - 1] | ((p[i] << (32 - bits)) & W_MASK)
+            }
+        }
+    }
+    return wide_make(a.neg, out[0], out[1], out[2], out[3])
+}
+
+// a << n, n from 0 to 63 (a number too big to hold comes out as the
+// biggest there is: it's reported right after).
+fn wide_shl(Wide a, int n) -> Wide {
+    out := wide_shl_size(a, n)
+    back := wide_shr_size(out, n)
+    if wide_cmp_size(back, a) != 0 or out.m3 >= 0x80000000 {
+        return wide_max()
+    }
+    return out
+}
+
+// a >> n, n from 0 to 63, rounding down (-5 >> 1 is -3).
+fn wide_shr(Wide a, int n) -> Wide {
+    out := wide_shr_size(a, n)
+    if a.neg and wide_cmp_size(wide_shl_size(out, n), a) != 0 {
+        out = wide_add_size(out, 1)
+        out.neg = true
+    }
+    return out
+}
+
+// How many bits the size takes (0 for zero).
+fn Wide.bit_len(self) -> int {
+    p := [self.m0, self.m1, self.m2, self.m3]
+    i := 3
+    while i >= 0 and p[i] == 0 {
+        i -= 1
+    }
+    if i < 0 {
+        return 0
+    }
+    n := 0
+    v := p[i]
+    while v > 0 {
+        n += 1
+        v = v >> 1
+    }
+    return i * 32 + n
+}
+
+// a / b and a % b, cut toward zero (the remainder has a's sign); b isn't 0.
+fn wide_divrem(Wide a, Wide b) -> (Wide, Wide) {
+    q := Wide()
+    r := Wide(m0 = a.m0, m1 = a.m1, m2 = a.m2, m3 = a.m3)
+    d := Wide(m0 = b.m0, m1 = b.m1, m2 = b.m2, m3 = b.m3)
+    shift := r.bit_len() - d.bit_len()
+    while shift >= 0 {
+        t := wide_shl_size(d, shift)
+        if wide_cmp_size(r, t) >= 0 {
+            r = wide_diff_size(r, t, false)
+            // (bit `shift` of the quotient)
+            q = wide_sum_size(q, wide_shl_size(Wide(m0 = 1), shift), false)
+        }
+        shift -= 1
+    }
+    return wide_make(a.neg != b.neg, q.m0, q.m1, q.m2, q.m3), wide_make(a.neg, r.m0, r.m1, r.m2, r.m3)
+}
+
+fn wide_div(Wide a, Wide b) -> Wide {
+    q, r := wide_divrem(a, b)
+    return q
+}
+
+fn wide_rem(Wide a, Wide b) -> Wide {
+    q, r := wide_divrem(a, b)
+    return r
+}
+
+// Bit by bit, on the numbers as two's complement: 0 and, 1 or, 2 xor.
+fn wide_bits(Wide a, Wide b, int how) -> Wide {
+    x := a.twos()
+    y := b.twos()
+    int.long[] out := [0, 0, 0, 0]
+    for i in 0..4 {
+        if how == 0 {
+            out[i] = x[i] & y[i]
+        } else if how == 1 {
+            out[i] = x[i] | y[i]
+        } else {
+            out[i] = x[i] ^ y[i]
+        }
+    }
+    return wide_from_twos(out)
+}
+
+// Every bit flipped: -a - 1.
+fn wide_not(Wide a) -> Wide {
+    return wide_sub(wide_neg(a), Wide(m0 = 1))
+}
+
+// The number in digits.
+fn Wide.text(self) -> string {
+    if self.is_zero() {
+        return "0"
+    }
+    p := [self.m0, self.m1, self.m2, self.m3]
+    digits := ""
+    while p[0] != 0 or p[1] != 0 or p[2] != 0 or p[3] != 0 {
+        // the pieces divided by a thousand million, highest first: what's
+        // left over is the next nine digits
+        int.long rem := 0
+        i := 3
+        while i >= 0 {
+            cur := rem * 0x100000000 + p[i]
+            p[i] = cur / 1000000000
+            rem = cur % 1000000000
+            i -= 1
+        }
+        part := "{rem}"
+        if p[0] != 0 or p[1] != 0 or p[2] != 0 or p[3] != 0 {
+            part = "0".repeat(9 - part.len) + part
+        }
+        digits = part + digits
+    }
+    if self.neg {
+        return "-" + digits
+    }
+    return digits
+}
+
+// The number as a double (the nearest one, a tie to the even one).
+fn Wide.to_double(self) -> double {
+    n := self.bit_len()
+    if n == 0 {
+        return 0.0
+    }
+    unsigned int.long sign := 0
+    if self.neg {
+        sign = 1
+    }
+    // the top 53 bits are kept; what's cut off decides the rounding
+    kept := Wide(m0 = self.m0, m1 = self.m1, m2 = self.m2, m3 = self.m3)
+    exp := n - 1
+    if n > 53 {
+        cut := n - 53
+        top := wide_shr_size(kept, cut)
+        rest := wide_diff_size(kept, wide_shl_size(top, cut), false)
+        half := wide_shl_size(Wide(m0 = 1), cut - 1)
+        c := wide_cmp_size(rest, half)
+        if c > 0 or (c == 0 and top.m0 & 1 == 1) {
+            top = wide_add_size(top, 1)
+            if top.bit_len() > 53 {
+                top = wide_shr_size(top, 1)
+                exp += 1
+            }
+        }
+        kept = top
+    } else {
+        kept = wide_shl_size(kept, 53 - n)
+    }
+    unsigned int.long frac := unsigned int.long(kept.m1 & 0xFFFFF) << 32 | unsigned int.long(kept.m0)
+    unsigned int.long e := 0
+    for k in 0..exp + 1023 {
+        e += 1
+    }
+    return bits_float(sign << 63 | e << 52 | frac)
+}

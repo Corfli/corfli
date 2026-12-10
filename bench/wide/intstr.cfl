@@ -1,0 +1,5 @@
+total := 0
+for i in 0..3000000 {
+    total += "{i}".len + string(i * 7).len
+}
+print(total)

@@ -1,0 +1,15 @@
+false "../escape.txt" can't be a name inside a pack
+true 3 3015
+[] true 2.5 [] 3 3015
+readme.txt 15 false false
+bin/data.bin 3000 true false
+bin/empty.txt 0 false false
+true hello
+שלום
+
+[]
+true ["hello", "שלום"]
+the pack is damaged
+that isn't a corinst pack
+Add to the PATH & more 20251128 3.4 MB MyApp2
+false false true false

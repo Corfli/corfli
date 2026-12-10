@@ -1,0 +1,12 @@
+string[] names := []
+for i in 0..1000 {
+    names.add("user_{i % 100}_name")
+}
+total := 0
+for r in 0..3000 {
+    for i in 0..999 {
+        if names[i] == names[i + 1] { total++ }
+        if names[i] < names[i + 1] { total += 2 }
+    }
+}
+print(total)

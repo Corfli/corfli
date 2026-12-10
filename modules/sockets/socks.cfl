@@ -1,0 +1,246 @@
+// socks: TCP connections through a proxy.
+//
+//     s := socks5_connect("127.0.0.1", 1080, "example.com", 80)
+//     s := socks5_connect(proxy, 1080, host, port, user = "me", password = "secret")
+//     s := socks4_connect("127.0.0.1", 1080, "example.com", 80)
+//     s := http_proxy_connect("127.0.0.1", 8080, "example.com", 443)
+//     s := proxy_connect("socks5://me:secret@127.0.0.1:1080", "example.com", 80)
+//
+// Each gives back a Socket (sockets.cfl) that's connected to the host
+// through the proxy: use it like any other. As there, s.open says whether
+// it worked and s.error why not. The proxy looks the host name up, so the
+// name never leaves through this computer's DNS.
+
+include sockets.cfl
+
+// What a SOCKS5 proxy's answer code means.
+fn socks_why(int code) -> string {
+    switch code {
+        case 1:
+            return "the proxy failed"
+        case 2:
+            return "the proxy doesn't allow this connection"
+        case 3:
+            return "the proxy can't reach that network"
+        case 4:
+            return "the proxy can't reach that host"
+        case 5:
+            return "nobody is listening there (connection refused)"
+        case 6:
+            return "it took too long (TTL expired)"
+        case 7:
+            return "the proxy doesn't do TCP connections"
+        case 8:
+            return "the proxy doesn't take this kind of address"
+    }
+    return "the proxy answered {code}"
+}
+
+// Marks s as failed: closed, with the reason.
+fn socks_fail(mut Socket s, string why) {
+    s.close()
+    s.error = why
+}
+
+// SOCKS5 (RFC 1928), with a user name and password if given (RFC 1929).
+fn socks5_connect(string proxy, int proxy_port, string host, int port, string user := "", string password := "", int timeout := 15000) -> Socket {
+    s := tcp_connect(proxy, proxy_port, timeout)
+    if !s.open {
+        s.error = "can't reach the proxy: {s.error}"
+        return s
+    }
+    if user != "" {
+        s.send_bytes([5, 2, 0, 2])
+    } else {
+        s.send_bytes([5, 1, 0])
+    }
+    hello := s.read_exact(2)
+    if hello.len < 2 or hello[0] != 5 {
+        socks_fail(s, "that isn't a SOCKS5 proxy")
+        return s
+    }
+    if hello[1] == 2 {
+        u := net_bytes(user)
+        p := net_bytes(password)
+        if u.len > 255 or p.len > 255 {
+            socks_fail(s, "the proxy user name or password is too long")
+            return s
+        }
+        byte[] auth := [1, byte(u.len)]
+        auth.extend(u)
+        auth.add(byte(p.len))
+        auth.extend(p)
+        s.send_bytes(auth)
+        answer := s.read_exact(2)
+        if answer.len < 2 or answer[1] != 0 {
+            socks_fail(s, "the proxy didn't accept the user name and password")
+            return s
+        }
+    } else if hello[1] != 0 {
+        socks_fail(s, "the proxy wants a login this module doesn't have (a user name and password are needed)")
+        return s
+    }
+    byte[] ask := [5, 1, 0]
+    if net_is_ip(host) {
+        ask.add(1)
+        for part in host.split(".") {
+            ask.add(byte(int(part)))
+        }
+    } else {
+        name := net_bytes(host)
+        if name.len > 255 {
+            socks_fail(s, "the host name is too long")
+            return s
+        }
+        ask.add(3)
+        ask.add(byte(name.len))
+        ask.extend(name)
+    }
+    ask.extend([byte(port >> 8 & 255), byte(port & 255)])
+    s.send_bytes(ask)
+    head := s.read_exact(4)
+    if head.len < 4 or head[0] != 5 {
+        socks_fail(s, "the proxy closed the connection")
+        return s
+    }
+    if head[1] != 0 {
+        socks_fail(s, "can't connect to {host}:{port} through the proxy: {socks_why(int(head[1]))}")
+        return s
+    }
+    // the address it connected from: skipped
+    more := 6
+    if head[3] == 3 {
+        n := s.read_exact(1)
+        if n.len == 1 {
+            more = int(n[0]) + 2
+        }
+    } else if head[3] == 4 {
+        more = 18
+    }
+    s.read_exact(more)
+    s.host = host
+    s.port = port
+    return s
+}
+
+// SOCKS4a: older, no password, the proxy looks the name up.
+fn socks4_connect(string proxy, int proxy_port, string host, int port, string user := "", int timeout := 15000) -> Socket {
+    s := tcp_connect(proxy, proxy_port, timeout)
+    if !s.open {
+        s.error = "can't reach the proxy: {s.error}"
+        return s
+    }
+    byte[] ask := [4, 1, byte(port >> 8 & 255), byte(port & 255)]
+    if net_is_ip(host) {
+        for part in host.split(".") {
+            ask.add(byte(int(part)))
+        }
+    } else {
+        ask.extend([0, 0, 0, 1])
+    }
+    ask.extend(net_bytes(user))
+    ask.add(0)
+    if !net_is_ip(host) {
+        ask.extend(net_bytes(host))
+        ask.add(0)
+    }
+    s.send_bytes(ask)
+    answer := s.read_exact(8)
+    if answer.len < 8 or answer[1] != 0x5a {
+        socks_fail(s, "can't connect to {host}:{port} through the proxy (SOCKS4 refused)")
+        return s
+    }
+    s.host = host
+    s.port = port
+    return s
+}
+
+// An HTTP proxy's CONNECT: a tunnel to host:port.
+fn http_proxy_connect(string proxy, int proxy_port, string host, int port, string user := "", string password := "", int timeout := 15000) -> Socket {
+    s := tcp_connect(proxy, proxy_port, timeout)
+    if !s.open {
+        s.error = "can't reach the proxy: {s.error}"
+        return s
+    }
+    ask := "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+    if user != "" {
+        ask += "Proxy-Authorization: Basic {base64_text(net_bytes("{user}:{password}"))}\r\n"
+    }
+    s.send(ask + "\r\n")
+    status := s.read_line()
+    parts := status.words()
+    if parts.len < 2 or !parts[0].starts_with("HTTP/") {
+        socks_fail(s, "that isn't an HTTP proxy")
+        return s
+    }
+    while s.open {
+        if s.read_line() == "" {
+            break
+        }
+    }
+    if parts[1] != "200" {
+        socks_fail(s, "can't connect to {host}:{port} through the proxy (it answered {parts[1]})")
+        return s
+    }
+    s.host = host
+    s.port = port
+    return s
+}
+
+// Through the proxy a link names: socks5://host:port, socks4://host:port
+// or http://host:port, with user:password@ before the host if it needs
+// them. An empty link: a plain connection.
+fn proxy_connect(string link, string host, int port, int timeout := 15000) -> Socket {
+    if link == "" {
+        return tcp_connect(host, port, timeout)
+    }
+    kind := "socks5"
+    rest := link
+    at := link.find("://")
+    if at >= 0 {
+        kind = link.slice(0, at).lower()
+        rest = link.slice(at + 3, link.len)
+    }
+    slash := rest.find("/")
+    if slash >= 0 {
+        rest = rest.slice(0, slash)
+    }
+    user := ""
+    password := ""
+    login := rest.find("@")
+    if login >= 0 {
+        who := rest.slice(0, login)
+        rest = rest.slice(login + 1, rest.len)
+        colon := who.find(":")
+        if colon >= 0 {
+            user = who.slice(0, colon)
+            password = who.slice(colon + 1, who.len)
+        } else {
+            user = who
+        }
+    }
+    proxy_port := 1080
+    if kind == "http" {
+        proxy_port = 8080
+    }
+    colon := rest.find(":")
+    if colon >= 0 {
+        number := rest.slice(colon + 1, rest.len)
+        if number.is_int() {
+            proxy_port = int(number)
+        }
+        rest = rest.slice(0, colon)
+    }
+    if kind == "socks5" or kind == "socks5h" or kind == "socks" {
+        return socks5_connect(rest, proxy_port, host, port, user, password, timeout)
+    }
+    if kind == "socks4" or kind == "socks4a" {
+        return socks4_connect(rest, proxy_port, host, port, user, timeout)
+    }
+    if kind == "http" {
+        return http_proxy_connect(rest, proxy_port, host, port, user, password, timeout)
+    }
+    s := Socket(host = host, port = port)
+    s.error = "unknown kind of proxy: {kind} (socks5, socks4 and http are known)"
+    return s
+}

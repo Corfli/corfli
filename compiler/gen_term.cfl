@@ -1,0 +1,375 @@
+include gen.cfl
+// term: running commands, linked in only when used.
+//
+// term.run(cmd) runs a command where the program prints, and gives back
+// its exit code. A term value's run(cmd) keeps everything the command
+// prints (stdout and stderr) in that value's output instead; the prelude
+// in main.rs does that with TermCapture and TermCode. Linux: fork, then
+// /bin/sh -c in the child, with a pipe when the output is kept. Windows:
+// CreateProcessW running cmd /d /s /c "...", with a pipe the same way.
+// A command that can't start gives 127. While it runs, the program (and
+// its other tasks) wait.
+
+
+// Bytes read from the command at a time.
+const TRM_CHUNK := 65536
+
+
+fn Gen.emit_term_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_TERMEXEC {
+        self.rt_term_exec()
+    } else if rt_kind(r) == RT_TERMRUN {
+            // rdi, rsi = command -> rax = its exit code
+            self.a.movi(R_RDX, 0)
+            l := self.rt_label(rt(RT_TERMEXEC))
+            self.a.jmp(l)
+    } else if rt_kind(r) == RT_TERMCAPTURE {
+            // rdi, rsi = command -> rax, rdx = what it printed (a heap
+            // string); its exit code waits in term_code for TermCode
+            sb := self.bss("term_sb", 24)
+            code := self.bss("term_code", 8)
+            self.a.movi(R_RDX, 1)
+            self.call_rt(rt(RT_TERMEXEC))
+            self.a.store(code, R_RAX)
+            self.a.lea(R_RDI, sb)
+            self.call_rt(rt(RT_SBFINISH))
+            // its bytes are the string now; the next one starts empty
+            self.a.movi(R_RCX, 0)
+            for k in 0..3 {
+                self.a.store(at(sb, 8 * k), R_RCX)
+            }
+            self.a.ret()
+    } else if rt_kind(r) == RT_TERMCODE {
+            code := self.bss("term_code", 8)
+            self.a.load(R_RAX, code)
+            self.a.ret()
+    } else {
+        
+    }
+}
+
+fn Gen.rt_term_exec(mut self) {
+    // rdi, rsi = command, rdx = 1 to keep what it prints in term_sb
+    // -> rax = its exit code
+    for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    self.a.mov(R_R12, R_RDX)
+    self.a.mov(R_R13, R_RDI)
+    self.a.mov(R_R14, R_RSI)
+    // the command gets the terminal as it normally is
+    if self.uses_rt(rt(RT_KEY)) {
+        self.call_rt(rt(RT_KEYRESTORE))
+    }
+    if self.os == OS_LINUX {
+        self.term_exec_linux()
+    } else if self.os == OS_WINDOWS {
+        self.term_exec_windows()
+    }
+    self.a.mov(R_RAX, R_R14)
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+// The output read from `fd` (a 32-bit value at `fdm`) into term_sb
+// until the other end closes.
+fn Gen.term_read_linux(mut self, Mem fdm) {
+    sb := self.bss("term_sb", 24)
+    buf := self.bss("filebuf", TRM_CHUNK)
+    top := self.a.label()
+    done := self.a.label()
+    self.a.bind(top)
+    self.a.load32(R_RDI, fdm)
+    self.a.lea(R_RSI, buf)
+    self.a.movi(R_RDX, TRM_CHUNK)
+    self.sys(0)
+    self.a.alui(ALU_CMP, R_RAX, -4)
+    self.a.jcc(CC_E, top)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_LE, done)
+    self.a.lea(R_RDI, sb)
+    self.a.lea(R_RSI, buf)
+    self.a.mov(R_RDX, R_RAX)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.jmp(top)
+    self.a.bind(done)
+}
+
+fn Gen.term_exec_linux(mut self) {
+    // r13, r14 = command, r12 = keep the output -> r14 = exit code.
+    // On the stack: the pipe's two fds, the wait status, then argv:
+    // "/bin/sh", "-c", the command, 0.
+    start_sp := self.bss("start_sp", 8)
+    no_pipe := self.a.label()
+    parent := self.a.label()
+    child_done := self.a.label()
+    signaled := self.a.label()
+    got := self.a.label()
+    self.a.mov(R_RDI, R_R13)
+    self.a.mov(R_RSI, R_R14)
+    self.call_rt(rt(RT_FILEPATH))
+    self.a.mov(R_RBX, R_RAX)
+    self.a.alui(ALU_SUB, R_RSP, 48)
+    self.lea_lit(R_RAX, "/bin/sh\0")
+    self.a.store(mm(R_RSP, 16), R_RAX)
+    self.lea_lit(R_RAX, "-c\0")
+    self.a.store(mm(R_RSP, 24), R_RAX)
+    self.a.store(mm(R_RSP, 32), R_RBX)
+    self.a.movi(R_RAX, 0)
+    self.a.store(mm(R_RSP, 40), R_RAX)
+    self.a.store(mm(R_RSP, 8), R_RAX)
+    // pipe2(fds, O_CLOEXEC): the child's copies close when it runs sh
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_E, no_pipe)
+    self.a.mov(R_RDI, R_RSP)
+    self.a.movi(R_RSI, 0x80000)
+    self.sys(293)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, no_pipe)
+    self.a.movi(R_R12, 0)
+    self.a.bind(no_pipe)
+    // (what's printed so far shows before the command's own output,
+    // and isn't in the child's copy of the buffer)
+    self.flush_out()
+    self.sys(57)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, parent)
+    // the child: its output into the pipe, then sh in its place
+    exec := self.a.label()
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_E, exec)
+    for fd in [1, 2] {
+        self.a.load32(R_RDI, mm(R_RSP, 4))
+        self.a.movi(R_RSI, fd)
+        self.sys(33)
+    }
+    self.a.bind(exec)
+    // envp is after argv on the stack the program started with
+    self.a.load(R_RAX, start_sp)
+    self.a.load(R_RCX, mm(R_RAX, 0))
+    self.a.lea(R_RDX, mmi(R_RAX, R_RCX, 8, 16))
+    self.lea_lit(R_RDI, "/bin/sh\0")
+    self.a.lea(R_RSI, mm(R_RSP, 16))
+    self.sys(59)
+    self.a.movi(R_RDI, 127)
+    self.sys(231)
+    // the parent; a fork that failed (rax < 0) counts as 127
+    self.a.bind(parent)
+    self.a.mov(R_R13, R_RAX)
+    self.a.movi(R_R14, 127)
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_S, child_done)
+    no_read := self.a.label()
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_E, no_read)
+    self.a.load32(R_RDI, mm(R_RSP, 4))
+    self.sys(3)
+    self.term_read_linux(mm(R_RSP, 0))
+    self.a.load32(R_RDI, mm(R_RSP, 0))
+    self.sys(3)
+    self.a.bind(no_read)
+    // wait4(pid, &status, 0, 0), again if a signal cut it short
+    wait := self.a.here()
+    self.a.mov(R_RDI, R_R13)
+    self.a.lea(R_RSI, mm(R_RSP, 8))
+    self.a.movi(R_RDX, 0)
+    self.a.movi(R_R10, 0)
+    self.sys(61)
+    self.a.alui(ALU_CMP, R_RAX, -4)
+    self.a.jcc(CC_E, wait)
+    // exited: its code; killed by a signal: 128 + the signal
+    self.a.load32(R_RAX, mm(R_RSP, 8))
+    self.a.mov(R_RCX, R_RAX)
+    self.a.alui(ALU_AND, R_RCX, 0x7f)
+    self.a.jcc(CC_NE, signaled)
+    self.a.shr_i(R_RAX, 8)
+    self.a.alui(ALU_AND, R_RAX, 0xff)
+    self.a.mov(R_R14, R_RAX)
+    self.a.jmp(got)
+    self.a.bind(signaled)
+    self.a.lea(R_R14, mm(R_RCX, 128))
+    self.a.bind(got)
+    self.a.bind(child_done)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_FREE))
+    self.a.alui(ALU_ADD, R_RSP, 48)
+}
+
+fn Gen.term_exec_windows(mut self) {
+    // r13, r14 = command, r12 = keep the output -> r14 = exit code.
+    // The command line is cmd.exe /d /s /c "command" in UTF-16 (with
+    // /s, cmd takes off just the outer quotes, so the command's own
+    // stay as they are).
+    sb := self.bss("term_sb", 24)
+    buf := self.bss("filebuf", TRM_CHUNK)
+    handles := self.bss("handles", 24)
+    self.a.alui(ALU_SUB, R_RSP, 32)
+    self.a.movi(R_RAX, 0)
+    for k in 0..3 {
+        self.a.store(mm(R_RSP, 8 * k), R_RAX)
+    }
+    prefix := "cmd.exe /d /s /c \""
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.lea_lit(R_RSI, prefix)
+    self.a.movi(R_RDX, blen(prefix))
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.a.mov(R_RSI, R_R13)
+    self.a.mov(R_RDX, R_R14)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.lea_lit(R_RSI, "\"")
+    self.a.movi(R_RDX, 1)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.call_rt(rt(RT_SBFINISH))
+    self.a.mov(R_R15, R_RAX)
+    self.a.mov(R_RDI, R_RAX)
+    self.a.mov(R_RSI, R_RDX)
+    self.call_rt(rt(RT_FILEPATH))
+    self.a.mov(R_RBX, R_RAX)
+    self.a.mov(R_RDI, R_R15)
+    self.call_rt(rt(RT_FREE))
+    self.a.alui(ALU_ADD, R_RSP, 32)
+
+    // 0 SECURITY_ATTRIBUTES (24), 24 the pipe's read end, 32 its write
+    // end, 40 STARTUPINFOW (104), 144 PROCESS_INFORMATION (24),
+    // 168 bytes read, 176 the exit code
+    self.a.alui(ALU_SUB, R_RSP, 192)
+    self.a.mov(R_RDI, R_RSP)
+    self.a.movi(R_RCX, 192)
+    self.a.movi(R_RAX, 0)
+    self.a.rep_stosb()
+    // the 32-bit layouts (PE32): pointer-sized fields are 4 bytes
+    m32 := self.a.m32
+    si_cb := 104
+    sa_len := 24
+    sa_inherit := 16
+    si_flags := 60
+    si_std := 80
+    si_step := 8
+    pi_thread := 8
+    if m32 {
+        si_cb = 68
+        sa_len = 12
+        sa_inherit = 8
+        si_flags = 44
+        si_std = 56
+        si_step = 4
+        pi_thread = 4
+    }
+    self.a.store32_imm(mm(R_RSP, TRM_W_SI), si_cb)
+    create := self.a.label()
+    started := self.a.label()
+    failed := self.a.label()
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_E, create)
+    // an inheritable pipe; the child gets its write end as stdout and
+    // stderr, and the read end stays only ours
+    self.a.store32_imm(mm(R_RSP, TRM_W_SA), sa_len)
+    self.a.store32_imm(mm(R_RSP, TRM_W_SA + sa_inherit), 1)
+    self.a.lea(R_RCX, mm(R_RSP, TRM_W_RD))
+    self.a.lea(R_RDX, mm(R_RSP, TRM_W_WR))
+    self.a.lea(R_R8, mm(R_RSP, TRM_W_SA))
+    self.a.movi(R_R9, 0)
+    self.win_call("CreatePipe", [])
+    piped := self.a.label()
+    self.a.test32(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, piped)
+    self.a.movi(R_R12, 0)
+    self.a.jmp(create)
+    self.a.bind(piped)
+    self.a.load(R_RCX, mm(R_RSP, TRM_W_RD))
+    self.a.movi(R_RDX, 1)
+    self.a.movi(R_R8, 0)
+    self.win_call("SetHandleInformation", [])
+    self.a.store32_imm(mm(R_RSP, TRM_W_SI + si_flags), 0x100)
+    self.a.load(R_RAX, handles)
+    self.a.store(mm(R_RSP, TRM_W_SI + si_std), R_RAX)
+    self.a.load(R_RAX, mm(R_RSP, TRM_W_WR))
+    self.a.store(mm(R_RSP, TRM_W_SI + si_std + si_step), R_RAX)
+    self.a.store(mm(R_RSP, TRM_W_SI + si_std + 2 * si_step), R_RAX)
+    self.a.bind(create)
+    self.flush_out()
+    self.a.movi(R_RCX, 0)
+    self.a.mov(R_RDX, R_RBX)
+    self.a.movi(R_R8, 0)
+    self.a.movi(R_R9, 0)
+    self.a.mov(R_R10, R_R12)
+    self.a.movi(R_R11, 0)
+    self.a.lea(R_RAX, mm(R_RSP, TRM_W_SI))
+    self.a.lea(R_RSI, mm(R_RSP, TRM_W_PI))
+    self.win_call("CreateProcessW", [R_R10, R_R11, R_R11, R_R11, R_RAX, R_RSI])
+    self.a.test32(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, started)
+    // it couldn't start: the pipe goes, the code is 127
+    self.a.movi(R_R14, 127)
+    no_pipe := self.a.label()
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_E, no_pipe)
+    for h in [TRM_W_RD, TRM_W_WR] {
+        self.a.load(R_RCX, mm(R_RSP, h))
+        self.win_call("CloseHandle", [])
+    }
+    self.a.bind(no_pipe)
+    self.a.jmp(failed)
+
+    self.a.bind(started)
+    no_read := self.a.label()
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_E, no_read)
+    // our copy of the write end goes, so the read ends when the
+    // command does
+    self.a.load(R_RCX, mm(R_RSP, TRM_W_WR))
+    self.win_call("CloseHandle", [])
+    top := self.a.label()
+    done := self.a.label()
+    self.a.bind(top)
+    self.a.load(R_RCX, mm(R_RSP, TRM_W_RD))
+    self.a.lea(R_RDX, buf)
+    self.a.movi(R_R8, TRM_CHUNK)
+    self.a.lea(R_R9, mm(R_RSP, TRM_W_NREAD))
+    self.a.movi(R_R10, 0)
+    self.win_call("ReadFile", [R_R10])
+    self.a.test32(R_RAX, R_RAX)
+    self.a.jcc(CC_E, done)
+    self.a.load32(R_RDX, mm(R_RSP, TRM_W_NREAD))
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_E, done)
+    self.a.lea(R_RDI, sb)
+    self.a.lea(R_RSI, buf)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.jmp(top)
+    self.a.bind(done)
+    self.a.load(R_RCX, mm(R_RSP, TRM_W_RD))
+    self.win_call("CloseHandle", [])
+    self.a.bind(no_read)
+    self.a.load(R_RCX, mm(R_RSP, TRM_W_PI))
+    self.a.movi(R_RDX, 0xFFFFFFFF)
+    self.win_call("WaitForSingleObject", [])
+    self.a.load(R_RCX, mm(R_RSP, TRM_W_PI))
+    self.a.lea(R_RDX, mm(R_RSP, TRM_W_CODE))
+    self.win_call("GetExitCodeProcess", [])
+    // as an int: a crash's 0xC0000005 comes out negative
+    self.a.load32(R_R14, mm(R_RSP, TRM_W_CODE))
+    self.a.movsxd(R_R14, R_R14)
+    for h in [TRM_W_PI, TRM_W_PI + pi_thread] {
+        self.a.load(R_RCX, mm(R_RSP, h))
+        self.win_call("CloseHandle", [])
+    }
+    self.a.bind(failed)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_FREE))
+    self.a.alui(ALU_ADD, R_RSP, 192)
+}
+
+// the Windows command block (term.rs)
+const TRM_W_SA := 0
+const TRM_W_RD := 24
+const TRM_W_WR := 32
+const TRM_W_SI := 40
+const TRM_W_PI := 144
+const TRM_W_NREAD := 168
+const TRM_W_CODE := 176

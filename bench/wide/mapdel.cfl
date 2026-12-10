@@ -1,0 +1,13 @@
+int[int] m := {}
+int.long total := 0
+for r in 0..20 {
+    for i in 0..20000 {
+        m[i] = i
+    }
+    for i in 0..20000 {
+        if i % 2 == 0 { m.remove(i) }
+    }
+    total += m.len
+    m.clear()
+}
+print(total)

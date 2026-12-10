@@ -1,0 +1,18 @@
+[package]
+name = "corfli"
+version = "0.0.5"
+edition = "2021"
+description = "Compiler for the Corfli programming language"
+
+[[bin]]
+name = "corfli"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+panic = "abort"
+strip = true
+lto = true

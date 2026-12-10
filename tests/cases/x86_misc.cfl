@@ -1,0 +1,76 @@
+// unsigned 32-bit math, conversion errors, nan branches, deep recursion
+unsigned int[] us := [4294967295, 4294967294, 2147483648, 2147483647, 65536, 3, 1]
+for a in us {
+    line := ""
+    for b in us {
+        line += " {a / b},{a % b},{wrap_mul(a, b)},{wrap_add(a, b)},{wrap_sub(a, b)}"
+        if a < b { line += "<" }
+        if a >= b { line += ">=" }
+    }
+    print(line)
+}
+for a in us {
+    int.long l := a
+    int.long sl := int.long(a) - 4294967296
+    print(a, l, sl, a >> 31, a << 1, a ^ 4294967295, ~a, int.long(a) * 2147483647)
+}
+int[] is := [-2147483648, -2147483647, -65536, -7, -1, 1, 7, 65536, 2147483647]
+for a in is {
+    line := ""
+    for b in is {
+        if not (a == -2147483648 and b == -1) {
+            line += " {a / b},{a % b}"
+        }
+    }
+    print(line)
+}
+byte bb := 250
+int.short sh := 32760
+for i in 0..10 {
+    bb = wrap_add(bb, 3)
+    sh = wrap_add(sh, 3)
+    print(bb, sh, int(bb) * 2, int(sh) * 2, bb / 7, sh % 7, -sh)
+}
+ds := [1e19, -1e19, 9.3e18, -9.3e18, 0.0 / 0.0, 1e308 * 10, 4294967296.0, -1.0, 2147483648.0, -2147483649.0]
+for d in ds {
+    print(d, (try int.long(d)).or(-7), (try int(d)).or(-7), (try unsigned int.long(d)).or(7), (try unsigned int(d)).or(7), (try byte(d)).or(7))
+}
+nan := 0.0 / 0.0
+vs := [nan, 1.0, -1.0, 0.0, -0.0, 1e308 * 10]
+for a in vs {
+    line := ""
+    for b in vs {
+        r := 0
+        if a < b { r += 1 }
+        if a <= b { r += 2 }
+        if a > b { r += 4 }
+        if a >= b { r += 8 }
+        if a == b { r += 16 }
+        if a != b { r += 32 }
+        if not (a < b) { r += 64 }
+        line += " {r}"
+    }
+    print(line, max(a, 2.0), min(a, 2.0))
+}
+fn deep(int n, int.long acc) -> int.long {
+    if n == 0 {
+        return acc
+    }
+    return deep(n - 1, acc + int.long(n) * 429496731) + 1
+}
+print(deep(100000, 0))
+fn fib(int n) -> int.long {
+    if n < 2 {
+        return int.long(n)
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+print(fib(32))
+int.long x := 1
+int.long y := 0
+for i in 0..90 {
+    t := x + y
+    y = x
+    x = t
+}
+print(x, y, x / y, x % y, double(x) / double(y))

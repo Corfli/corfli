@@ -1,0 +1,28 @@
+// p += g where the mut parameter p is the global g: growing p moves its
+// text, which is also what's being added (it was read from the old,
+// freed block; a big one is unmapped, so it crashed)
+string g := "a" + ""
+string[] gsl := ["x"]
+
+fn w(mut string p) {
+    p += g
+}
+
+fn w2(mut string p, mut string[] q) {
+    p += g
+    q[0] += gsl[0]
+}
+
+for n in [1, 5, 7, 8, 15, 16, 17, 40, 100] {
+    g = "abcdefghij".repeat(10).slice(0, n)
+    w(g)
+    print(n, g.len, g == "abcdefghij".repeat(10).slice(0, n).repeat(2))
+}
+g = "xy".repeat(9).slice(0, 13)
+gsl[0] = "q".repeat(9).slice(0, 7)
+w2(g, gsl)
+print(g, gsl)
+// 1.4 MB: pages of its own, moved by the system when it grows
+g = "ab".repeat(400000).slice(0, 700000)
+w(g)
+print(g.len, g.slice(699995, 700005), g.slice(1399995, 1400000))

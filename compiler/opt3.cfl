@@ -1,0 +1,998 @@
+// The optimizer, part 3 (opt.rs): branches that always go one way, jumps
+// through empty blocks, straight-line blocks joined.
+include opt2.cfl
+
+// ---------- phi helpers ----------
+
+// what phi ph brings in from block p (-1: none)
+fn phi_from(Phi ph, int p) -> int {
+    for j in 0..ph.from.len {
+        if ph.from[j] == p {
+            return ph.vals[j]
+        }
+    }
+    return -1
+}
+
+fn phi_drop(mut Phi ph, int p) {
+    int[] from := []
+    int[] vals := []
+    for j in 0..ph.from.len {
+        if ph.from[j] != p {
+            from.add(ph.from[j])
+            vals.add(ph.vals[j])
+        }
+    }
+    ph.from = from
+    ph.vals = vals
+}
+
+fn drop_edge(mut LFunc f, int from, int dest) {
+    for i in 0..f.blocks[dest].preds.len {
+        if f.blocks[dest].preds[i] == from {
+            f.blocks[dest].preds.remove(i)
+            break
+        }
+    }
+    // (each phi loses what it took from there, in place)
+    for k in 0..f.blocks[dest].phis.len {
+        n := f.blocks[dest].phis[k].from.len
+        w := 0
+        for j in 0..n {
+            if f.blocks[dest].phis[k].from[j] != from {
+                if w != j {
+                    f.blocks[dest].phis[k].from[w] = f.blocks[dest].phis[k].from[j]
+                    f.blocks[dest].phis[k].vals[w] = f.blocks[dest].phis[k].vals[j]
+                }
+                w += 1
+            }
+        }
+        while f.blocks[dest].phis[k].from.len > w {
+            f.blocks[dest].phis[k].from.pop()
+            f.blocks[dest].phis[k].vals.pop()
+        }
+    }
+}
+
+// ---------- signs ----------
+
+fn nonneg_values(LFunc f) -> bool[] {
+    int[] db1 := []
+    n := f.nv
+    order := rpo(f)
+    bounds := nonneg_bounds(f, order)
+    bool[] bound := [false].repeat(n)
+    for v in 0..min(n, bounds.len) {
+        if bounds[v] >= 0 {
+            bound[v] = true
+        }
+    }
+    // a value: always yes, always no, or yes if all of these are
+    // (value dv[k] hangs on args[ds[k]..ds[k + 1]])
+    bool[] yes := [false].repeat(n)
+    int[] dv := []
+    int[] ds := []
+    int[] args := []
+    for b in order {
+        for ph in f.blocks[b].phis {
+            yes[ph.d] = true
+            dv.add(ph.d)
+            ds.add(args.len)
+            args.extend(ph.vals)
+        }
+        for i in f.blocks[b].insts {
+            i.defs_into(db1)
+            for d in db1 {
+                if bound[d] {
+                    yes[d] = true
+                    continue
+                }
+                if i.op == I_COPY or (i.op == I_BIN and (i.sub == OP_SREM or i.sub == OP_SREM32)) {
+                    yes[d] = true
+                    dv.add(d)
+                    ds.add(args.len)
+                    args.add(i.a)
+                } else if i.op == I_BIN and (i.sub == OP_SDIV or i.sub == OP_SDIV32) and i.b.is_v {
+                    yes[d] = true
+                    dv.add(d)
+                    ds.add(args.len)
+                    args.add(i.a)
+                    args.add(i.b.v)
+                } else if i.op == I_BIN and (i.sub == OP_SDIV or i.sub == OP_SDIV32) and i.b.i > 0 {
+                    yes[d] = true
+                    dv.add(d)
+                    ds.add(args.len)
+                    args.add(i.a)
+                }
+            }
+        }
+    }
+    ds.add(args.len)
+    while true {
+        changed := false
+        for k in 0..dv.len {
+            d := dv[k]
+            if yes[d] and !bound[d] {
+                all := true
+                for j in ds[k]..ds[k + 1] {
+                    if !yes[args[j]] {
+                        all = false
+                    }
+                }
+                if !all {
+                    yes[d] = false
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    return yes
+}
+
+// A branch comparing a never-negative value with a negative number (or
+// with 0 by < or >=) always goes the same way.
+fn fold_sign_tests(mut LFunc f) -> bool {
+    int[] todo := []
+    for b, blk in f.blocks {
+        t := blk.term
+        if t.kind == TM_BR and !t.b.is_v and t.t != t.f {
+            c := t.b.i
+            if c < 0 or (c == 0 and (t.cc == CC_L or t.cc == CC_GE)) {
+                todo.add(b)
+            }
+        }
+    }
+    if todo.len == 0 {
+        return false
+    }
+    nonneg := nonneg_values(f)
+    any := false
+    for b in todo {
+        t := f.blocks[b].term
+        if t.kind != TM_BR or t.b.is_v {
+            continue
+        }
+        if !nonneg[t.a] {
+            continue
+        }
+        c := t.b.i
+        cc := t.cc
+        taken := false
+        if (cc == CC_E or cc == CC_L or cc == CC_LE) and c < 0 {
+            taken = false
+        } else if (cc == CC_NE or cc == CC_G or cc == CC_GE) and c < 0 {
+            taken = true
+        } else if cc == CC_L {
+            taken = false
+        } else if cc == CC_GE {
+            taken = true
+        } else {
+            continue
+        }
+        keep := t.f
+        gone := t.t
+        if taken {
+            keep = t.t
+            gone = t.f
+        }
+        f.blocks[b].term = t_jmp(keep)
+        drop_edge(f, b, gone)
+        any = true
+    }
+    return any
+}
+
+// ---------- branches on known values ----------
+
+// What's known of value v in fold_branches's table (0: nothing).
+priv fn known_how(int[] how, int v) -> int {
+    if v >= 0 and v < how.len {
+        return how[v]
+    }
+    return 0
+}
+
+fn fold_branches(mut LFunc f) -> bool {
+    // (no branch, no table: nothing to fold)
+    any := false
+    for b in f.blocks {
+        if b.term.kind == TM_BR or b.term.kind == TM_TABLE {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return false
+    }
+    // per value: 0 nothing known, k + 1 the constant kv[k], -(k + 1) the
+    // comparison at place ck[k] of block cb[k]
+    int[] how := [0].repeat(f.nv)
+    int.long[] kv := []
+    int[] cb := []
+    int[] ck := []
+    for bi, b in f.blocks {
+        for k, i in b.insts {
+            if i.op == I_CONST {
+                kv.add(i.imm)
+                how[i.d] = kv.len
+            } else if i.op == I_CMP {
+                cb.add(bi)
+                ck.add(k)
+                how[i.d] = -cb.len
+            }
+        }
+    }
+    changed := false
+    for bi in 0..f.blocks.len {
+        kind := f.blocks[bi].term.kind
+        if kind == TM_BR {
+            cc := f.blocks[bi].term.cc
+            ta := f.blocks[bi].term.a
+            tt := f.blocks[bi].term.t
+            tf := f.blocks[bi].term.f
+            b_is_v := f.blocks[bi].term.b.is_v
+            has_b := !b_is_v
+            int.long bv := f.blocks[bi].term.b.i
+            if b_is_v {
+                hb := known_how(how, f.blocks[bi].term.b.v)
+                if hb > 0 {
+                    has_b = true
+                    bv = kv[hb - 1]
+                }
+            }
+            ha := known_how(how, ta)
+            if ha > 0 and has_b {
+                take := tf
+                other := tt
+                if eval_cc(cc, kv[ha - 1], bv) {
+                    take = tt
+                    other = tf
+                }
+                f.blocks[bi].term = t_jmp(take)
+                drop_edge(f, bi, other)
+                changed = true
+                continue
+            }
+            if !b_is_v and bv == 0 and (cc == CC_NE or cc == CC_E) and ha < 0 {
+                e := -ha - 1
+                c2 := f.blocks[cb[e]].insts[ck[e]].sub
+                if cc == CC_E {
+                    c2 = invert(c2)
+                }
+                ca := f.blocks[cb[e]].insts[ck[e]].a
+                nt := t_br(c2, ca, f.blocks[cb[e]].insts[ck[e]].b, tt, tf)
+                f.blocks[bi].term = nt
+                changed = true
+                continue
+            }
+            if b_is_v and has_b {
+                f.blocks[bi].term = t_br(cc, ta, opd_i(bv), tt, tf)
+                changed = true
+            }
+        } else if kind == TM_TABLE {
+            hv := known_how(how, f.blocks[bi].term.v)
+            if hv > 0 {
+                t := f.blocks[bi].term
+                i := wrap_sub(kv[hv - 1], t.lo)
+                take := t.other
+                if i >= 0 and i < t.vals.len {
+                    take = t.vals[int(i)]
+                }
+                int[] all := t.vals
+                all.add(t.other)
+                all.sort()
+                int[] uniq := []
+                for s in all {
+                    if uniq.len == 0 or uniq[uniq.len - 1] != s {
+                        uniq.add(s)
+                    }
+                }
+                f.blocks[bi].term = t_jmp(take)
+                for s in uniq {
+                    if s != take {
+                        drop_edge(f, bi, s)
+                    }
+                }
+                changed = true
+            }
+        }
+    }
+    return changed
+}
+
+// A block that only tests a phi: predecessors that bring a known constant
+// jump straight to the side the test would pick.
+fn thread_const_phis(mut LFunc f) -> bool {
+    int[] ub3 := []
+    int[] ub2 := []
+    // (most functions have no block that is only a phi and a test of it:
+    // nothing below is worth making)
+    any := false
+    for b in 1..f.blocks.len {
+        if f.blocks[b].insts.len > 0 or f.blocks[b].phis.len != 1 {
+            continue
+        }
+        tm := f.blocks[b].term
+        if tm.kind == TM_BR and !tm.b.is_v and tm.a == f.blocks[b].phis[0].d and tm.t != b and tm.f != b {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return false
+    }
+    // (a place per value; the values made below come after them all)
+    int.long[] konst := [int.long(0)].repeat(f.nv)
+    bool[] is_konst := [false].repeat(f.nv)
+    int[] uses_n := [0].repeat(f.nv)
+    for b in f.blocks {
+        for ph in b.phis {
+            for a in ph.vals {
+                uses_n[a] += 1
+            }
+        }
+        for i in b.insts {
+            if i.op == I_CONST {
+                konst[i.d] = i.imm
+                is_konst[i.d] = true
+            }
+            i.uses_into(ub2)
+            for u in ub2 {
+                uses_n[u] += 1
+            }
+        }
+        b.term.uses_into(ub3)
+        for u in ub3 {
+            uses_n[u] += 1
+        }
+    }
+    changed := false
+    for b in 1..f.blocks.len {
+        if f.blocks[b].insts.len > 0 or f.blocks[b].phis.len != 1 {
+            continue
+        }
+        tm := f.blocks[b].term
+        if tm.kind != TM_BR or tm.b.is_v {
+            continue
+        }
+        c := tm.b.i
+        pd := f.blocks[b].phis[0].d
+        if tm.a != pd or tm.t == b or tm.f == b {
+            continue
+        }
+        // the phi may only feed this test (and phis right after it)
+        in_targets := 0
+        for x in [tm.t, tm.f] {
+            for ph in f.blocks[x].phis {
+                for j in 0..ph.from.len {
+                    if ph.from[j] == b and ph.vals[j] == pd {
+                        in_targets += 1
+                    }
+                }
+            }
+        }
+        if pd >= uses_n.len or uses_n[pd] != 1 + in_targets {
+            continue
+        }
+        args := f.blocks[b].phis[0]
+        for j in 0..args.from.len {
+            p := args.from[j]
+            v := args.vals[j]
+            if v >= is_konst.len or !is_konst[v] {
+                continue
+            }
+            target := tm.f
+            if eval_cc(tm.cc, konst[v], c) {
+                target = tm.t
+            }
+            if p == b or p in f.blocks[target].preds {
+                continue
+            }
+            pt := f.blocks[p].term
+            pt.retarget(b, target)
+            f.blocks[p].term = pt
+            f.blocks[target].preds.add(p)
+            for k in 0..f.blocks[target].phis.len {
+                x := phi_from(f.blocks[target].phis[k], b)
+                if x >= 0 {
+                    nv := x
+                    if x == pd {
+                        nv = v
+                    }
+                    f.blocks[target].phis[k].from.add(p)
+                    f.blocks[target].phis[k].vals.add(nv)
+                }
+            }
+            int[] kept := []
+            for q in f.blocks[b].preds {
+                if q != p {
+                    kept.add(q)
+                }
+            }
+            f.blocks[b].preds = kept
+            ph0 := f.blocks[b].phis[0]
+            phi_drop(ph0, p)
+            f.blocks[b].phis[0] = ph0
+            changed = true
+        }
+    }
+    return changed
+}
+
+// What's known of a value's lowest bit (0 even, 1 odd, -1 not known), a
+// place per value (the values made after the list was made: not known).
+fn bit_of(int.long[] par, int v) -> int.long {
+    if v < par.len {
+        return par[v]
+    }
+    return -1
+}
+
+// What's known of a value's lowest bit from how it's made: (known, the
+// value, the bit).
+fn parity_of(Inst i, int.long[] par) -> (bool, int, int.long) {
+    op := i.op
+    if op == I_CONST {
+        return true, i.d, i.imm & 1
+    }
+    if op == I_COPY {
+        if bit_of(par, i.a) >= 0 {
+            return true, i.d, par[i.a]
+        }
+        return false, 0, 0
+    }
+    if op == I_UN {
+        if (i.sub == U_NEG or i.sub == U_SX16 or i.sub == U_SX32) and bit_of(par, i.a) >= 0 {
+            return true, i.d, par[i.a]
+        }
+        if i.sub == U_NOT and bit_of(par, i.a) >= 0 {
+            return true, i.d, par[i.a] ^ 1
+        }
+        return false, 0, 0
+    }
+    if op == I_BIN {
+        ha := bit_of(par, i.a) >= 0
+        int.long pa := 0
+        if ha {
+            pa = par[i.a]
+        }
+        hb := false
+        int.long pb := 0
+        if !i.b.is_v {
+            hb = true
+            pb = i.b.i & 1
+        } else if bit_of(par, i.b.v) >= 0 {
+            hb = true
+            pb = par[i.b.v]
+        }
+        o := i.sub
+        if o == OP_ADD or o == OP_SUB or o == OP_XOR {
+            if ha and hb {
+                return true, i.d, pa ^ pb
+            }
+            return false, 0, 0
+        }
+        if o == OP_MUL or o == OP_AND {
+            if (ha and pa == 0) or (hb and pb == 0) {
+                return true, i.d, 0
+            }
+            if ha and hb and pa == 1 and pb == 1 {
+                return true, i.d, 1
+            }
+            return false, 0, 0
+        }
+        if o == OP_OR {
+            if (ha and pa == 1) or (hb and pb == 1) {
+                return true, i.d, 1
+            }
+            if ha and hb and pa == 0 and pb == 0 {
+                return true, i.d, 0
+            }
+            return false, 0, 0
+        }
+        if o == OP_SHL and !i.b.is_v and i.b.i >= 1 {
+            return true, i.d, 0
+        }
+        return false, 0, 0
+    }
+    if op == I_LEA {
+        a := i.addr
+        if a.base == A_IDX {
+            hx := bit_of(par, a.y) >= 0
+            int.long px := 0
+            if a.scale % 2 == 0 {
+                hx = true
+                px = 0
+            } else if hx {
+                px = par[a.y]
+            }
+            if bit_of(par, a.x) >= 0 and hx {
+                return true, i.d, par[a.x] ^ px ^ (int.long(a.disp) & 1)
+            }
+            return false, 0, 0
+        }
+        if a.base == A_VAL and bit_of(par, a.x) >= 0 {
+            return true, i.d, par[a.x] ^ (int.long(a.disp) & 1)
+        }
+    }
+    return false, 0, 0
+}
+
+// A branch whose outcome is known along one way into its block goes
+// straight to that outcome: the block's few pure instructions are copied
+// into that predecessor.
+// A block thread_known could send a predecessor past: it ends in a branch
+// on a phi of its own being (or not being) a constant, and its few
+// instructions can be done again somewhere else.
+priv fn thread_known_at(LFunc f, int b) -> bool {
+    tm := f.blocks[b].term
+    if tm.kind != TM_BR or tm.b.is_v {
+        return false
+    }
+    cc := tm.cc
+    a := tm.a
+    if !(cc == CC_E or cc == CC_NE) or tm.t == b or tm.f == b or f.blocks[b].insts.len > 6 {
+        return false
+    }
+    has_phi := false
+    for ph in f.blocks[b].phis {
+        if ph.d == a {
+            has_phi = true
+        }
+    }
+    if !has_phi {
+        return false
+    }
+    for i in f.blocks[b].insts {
+        if i.op == I_BIN {
+            o := i.sub
+            if o == OP_SDIV or o == OP_SREM or o == OP_UDIV or o == OP_UREM or o == OP_SDIV32 or o == OP_SREM32 or o == OP_UDIV32 or o == OP_UREM32 {
+                return false
+            }
+        } else if !(i.op == I_CONST or i.op == I_COPY or i.op == I_UN or i.op == I_CMP or i.op == I_LEA) {
+            return false
+        }
+    }
+    return true
+}
+
+fn thread_known(mut LFunc f) -> bool {
+    int[] db6 := []
+    int[] ub5 := []
+    int[] ub4 := []
+    // (most functions have no such block: nothing below is worth making)
+    any := false
+    for b in 1..f.blocks.len {
+        if thread_known_at(f, b) {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return false
+    }
+    order := rpo(f)
+    idom := dominators(f, order)
+    // the low bits known from how values are made (a place per value)
+    int.long[] par := [int.long(-1)].repeat(f.nv)
+    int.long[] konst := [int.long(0)].repeat(f.nv)
+    bool[] is_konst := [false].repeat(f.nv)
+    for round in 0..3 {
+        for b in order {
+            for ph in f.blocks[b].phis {
+                if ph.vals.len > 0 and bit_of(par, ph.vals[0]) >= 0 {
+                    x := par[ph.vals[0]]
+                    all := true
+                    for v in ph.vals {
+                        if bit_of(par, v) != x {
+                            all = false
+                        }
+                    }
+                    if all {
+                        par[ph.d] = x
+                    }
+                }
+            }
+            for i in f.blocks[b].insts {
+                if i.op == I_CONST {
+                    konst[i.d] = i.imm
+                    is_konst[i.d] = true
+                }
+                ok, d, x := parity_of(i, par)
+                if ok {
+                    par[d] = x
+                }
+            }
+        }
+    }
+    changed := false
+    for b in 1..f.blocks.len {
+        tm := f.blocks[b].term
+        if tm.kind != TM_BR or tm.b.is_v {
+            continue
+        }
+        c := tm.b.i
+        cc := tm.cc
+        a := tm.a
+        if !(cc == CC_E or cc == CC_NE) or tm.t == b or tm.f == b or f.blocks[b].insts.len > 6 {
+            continue
+        }
+        has_phi := false
+        for ph in f.blocks[b].phis {
+            if ph.d == a {
+                has_phi = true
+            }
+        }
+        if !has_phi {
+            continue
+        }
+        pure := true
+        for i in f.blocks[b].insts {
+            if i.op == I_BIN {
+                o := i.sub
+                if o == OP_SDIV or o == OP_SREM or o == OP_UDIV or o == OP_UREM or o == OP_SDIV32 or o == OP_SREM32 or o == OP_UDIV32 or o == OP_UREM32 {
+                    pure = false
+                }
+            } else if !(i.op == I_CONST or i.op == I_COPY or i.op == I_UN or i.op == I_CMP or i.op == I_LEA) {
+                pure = false
+            }
+        }
+        if !pure {
+            continue
+        }
+        int[] made := []
+        for ph in f.blocks[b].phis {
+            made.add(ph.d)
+        }
+        for i in f.blocks[b].insts {
+            made.extend(i.defs())
+        }
+        preds := f.blocks[b].preds
+        for p in preds {
+            if p == b or f.blocks[p].term.kind != TM_JMP or f.blocks[p].term.t != b {
+                continue
+            }
+            vp := -1
+            for ph in f.blocks[b].phis {
+                if ph.d == a {
+                    vp = phi_from(ph, p)
+                }
+            }
+            if vp < 0 {
+                continue
+            }
+            // what p knows: the branch into it on x & 1, then its own work
+            // (a copy of par only when there's something to add; all the
+            // values are older than par: nothing is made before a change)
+            int.long[] local := []
+            own := false
+            if f.blocks[p].preds.len == 1 {
+                q := f.blocks[p].preds[0]
+                qt := f.blocks[q].term
+                if qt.kind == TM_BR and !qt.b.is_v and qt.b.i == 0 and (qt.cc == CC_E or qt.cc == CC_NE) and qt.t != qt.f {
+                    x := -1
+                    found := false
+                    for bk in f.blocks {
+                        for i in bk.insts {
+                            if i.op == I_BIN and i.d == qt.a and i.sub == OP_AND and !i.b.is_v and i.b.i == 1 {
+                                x = i.a
+                                found = true
+                                break
+                            }
+                        }
+                        if found {
+                            break
+                        }
+                    }
+                    if found {
+                        local = par
+                        own = true
+                        // the low bit is 0 on E's true way and Ne's false way
+                        zero := (p == qt.t) == (qt.cc == CC_E)
+                        if zero {
+                            local[x] = 0
+                        } else {
+                            local[x] = 1
+                        }
+                        for i in f.blocks[p].insts {
+                            ok, d, y := parity_of(i, local)
+                            if ok {
+                                local[d] = y
+                            }
+                        }
+                    }
+                }
+            }
+            ne := false
+            bit := bit_of(par, vp)
+            if own {
+                bit = bit_of(local, vp)
+            }
+            if vp < is_konst.len and is_konst[vp] {
+                ne = konst[vp] != c
+            } else if bit >= 0 and bit != (c & 1) {
+                ne = true
+            } else {
+                continue
+            }
+            s := tm.f
+            if (cc == CC_NE) == ne {
+                s = tm.t
+            }
+            o := tm.t
+            if s == tm.t {
+                o = tm.f
+            }
+            if s == b or p in f.blocks[s].preds {
+                continue
+            }
+            // b's values: only through phis, or past o that only b leads to
+            o_only_b := f.blocks[o].preds.len == 1 and f.blocks[o].preds[0] == b and o != s
+            fine := true
+            for bi, blk in f.blocks {
+                if !fine {
+                    break
+                }
+                past := o_only_b and dominates(idom, o, bi)
+                near := bi == b or past
+                for ph in blk.phis {
+                    for j in 0..ph.from.len {
+                        if ph.from[j] != b and !past and ph.vals[j] in made {
+                            fine = false
+                        }
+                    }
+                }
+                if near {
+                    continue
+                }
+                for i in blk.insts {
+                    i.uses_into(ub4)
+                    for u in ub4 {
+                        if u in made {
+                            fine = false
+                        }
+                    }
+                }
+                blk.term.uses_into(ub5)
+                for u in ub5 {
+                    if u in made {
+                        fine = false
+                    }
+                }
+            }
+            if !fine {
+                continue
+            }
+            // b's work, copied into p with p's values for b's phis
+            int[int] vmap := {}
+            for ph in f.blocks[b].phis {
+                v := phi_from(ph, p)
+                if v >= 0 {
+                    vmap[ph.d] = v
+                }
+            }
+            Inst[] copies := []
+            for i in f.blocks[b].insts {
+                ni := i
+                remap_by(ni, vmap)
+                i.defs_into(db6)
+                for d in db6 {
+                    nd := f.new_v()
+                    vmap[d] = nd
+                }
+                if ni.op == I_CONST or ni.op == I_COPY or ni.op == I_BIN or ni.op == I_UN or ni.op == I_CMP or ni.op == I_LEA {
+                    ni.d = vmap[ni.d]
+                }
+                copies.add(ni)
+            }
+            f.blocks[p].insts.extend(copies)
+            f.blocks[p].term = t_jmp(s)
+            for k in 0..f.blocks[s].phis.len {
+                x := phi_from(f.blocks[s].phis[k], b)
+                if x >= 0 {
+                    f.blocks[s].phis[k].from.add(p)
+                    f.blocks[s].phis[k].vals.add(vmap.get(x, x))
+                }
+            }
+            f.blocks[s].preds.add(p)
+            int[] kept := []
+            for q in f.blocks[b].preds {
+                if q != p {
+                    kept.add(q)
+                }
+            }
+            f.blocks[b].preds = kept
+            for k in 0..f.blocks[b].phis.len {
+                ph := f.blocks[b].phis[k]
+                phi_drop(ph, p)
+                f.blocks[b].phis[k] = ph
+            }
+            changed = true
+            // one change a block a round: the maps above are stale now
+            break
+        }
+        if changed {
+            break
+        }
+    }
+    return changed
+}
+
+// Every value an instruction reads becomes m[it] where m has it.
+fn remap_by(mut Inst i, int[int] m) {
+    op := i.op
+    if op == I_PARAM or op == I_CONST or op == I_VZERO {
+        return
+    }
+    if op == I_CALL or op == I_PARCOPY {
+        for k in 0..i.args.len {
+            i.args[k] = m.get(i.args[k], i.args[k])
+        }
+        return
+    }
+    if i.has_addr() {
+        if i.addr.base == A_VAL or i.addr.base == A_IDX {
+            i.addr.x = m.get(i.addr.x, i.addr.x)
+        }
+        if i.addr.base == A_IDX {
+            i.addr.y = m.get(i.addr.y, i.addr.y)
+        }
+        if op == I_STORE {
+            if i.b.is_v {
+                i.b.v = m.get(i.b.v, i.b.v)
+            }
+        } else if op == I_STOREN or op == I_VSTOREF {
+            i.a = m.get(i.a, i.a)
+        }
+        return
+    }
+    i.a = m.get(i.a, i.a)
+    if i.b.is_v {
+        i.b.v = m.get(i.b.v, i.b.v)
+    }
+}
+
+fn term_remap_by(mut Term t, int[int] m) {
+    if t.kind == TM_BR {
+        t.a = m.get(t.a, t.a)
+        if t.b.is_v {
+            t.b.v = m.get(t.b.v, t.b.v)
+        }
+    } else if t.kind == TM_RET {
+        for k in 0..t.vals.len {
+            t.vals[k] = m.get(t.vals[k], t.vals[k])
+        }
+    } else if t.kind == TM_TABLE or t.kind == TM_EXIT {
+        t.v = m.get(t.v, t.v)
+    }
+}
+
+// ---------- joining blocks ----------
+
+// The blocks the entry reaches.
+priv fn merge_reach(LFunc f) -> bool[] {
+    int[] sb := []
+    bool[] r := [false].repeat(f.blocks.len)
+    int[] stack := [0]
+    while stack.len > 0 {
+        b := stack.pop()
+        if r[b] {
+            continue
+        }
+        r[b] = true
+        f.blocks[b].term.succs_into(sb)
+        stack.extend(sb)
+    }
+    return r
+}
+
+fn merge_blocks(mut LFunc f) -> bool {
+    int[] sb7 := []
+    Inst[] mv := []
+    changed := false
+    // the blocks the entry reaches as the pass starts (only they are
+    // joined): made when the first block that could be joined turns up,
+    // which is before anything has changed
+    bool[] r := []
+    made := false
+    for b in 0..f.blocks.len {
+        // (whether r[b] has been looked at)
+        known := false
+        // a block that only jumps on: send its predecessors straight on
+        if b != 0 and f.blocks[b].insts.len == 0 and f.blocks[b].phis.len == 0 and f.blocks[b].term.kind == TM_JMP {
+            c := f.blocks[b].term.t
+            if c != b and f.blocks[c].phis.len == 0 {
+                clash := false
+                for p in f.blocks[b].preds {
+                    if p in f.blocks[c].preds {
+                        clash = true
+                    }
+                }
+                if !clash and f.blocks[b].preds.len > 0 {
+                    if !made {
+                        made = true
+                        r = merge_reach(f)
+                    }
+                    if !r[b] {
+                        continue
+                    }
+                    known = true
+                    preds := f.blocks[b].preds
+                    for p in preds {
+                        pt := f.blocks[p].term
+                        pt.retarget(b, c)
+                        f.blocks[p].term = pt
+                    }
+                    int[] kept := []
+                    for p in f.blocks[c].preds {
+                        if p != b {
+                            kept.add(p)
+                        }
+                    }
+                    kept.extend(preds)
+                    f.blocks[c].preds = kept
+                    f.blocks[b].phis.clear()
+                    f.blocks[b].insts.clear()
+                    f.blocks[b].term = Term(kind = TM_UNREACHABLE)
+                    f.blocks[b].preds.clear()
+                    changed = true
+                    continue
+                }
+            }
+        }
+        // straight-line pair: b always goes to s and s only comes from b
+        while f.blocks[b].term.kind == TM_JMP {
+            s := f.blocks[b].term.t
+            if s == b or s == 0 or f.blocks[s].preds.len != 1 or f.blocks[s].preds[0] != b or f.blocks[s].phis.len > 0 {
+                break
+            }
+            if !known {
+                if !made {
+                    made = true
+                    r = merge_reach(f)
+                }
+                if !r[b] {
+                    break
+                }
+                known = true
+            }
+            // (moved, not copied: popped off s backwards, then off mv onto
+            // b, which puts them back in order)
+            while f.blocks[s].insts.len > 0 {
+                mv.add(f.blocks[s].insts.pop())
+            }
+            while mv.len > 0 {
+                f.blocks[b].insts.add(mv.pop())
+            }
+            term := f.blocks[s].term
+            f.blocks[s].term = Term(kind = TM_UNREACHABLE)
+            f.blocks[s].preds.clear()
+            int[] seen := []
+            term.succs_into(sb7)
+            for x in sb7 {
+                if x in seen {
+                    continue
+                }
+                seen.add(x)
+                for k in 0..f.blocks[x].preds.len {
+                    if f.blocks[x].preds[k] == s {
+                        f.blocks[x].preds[k] = b
+                    }
+                }
+                for k in 0..f.blocks[x].phis.len {
+                    for j in 0..f.blocks[x].phis[k].from.len {
+                        if f.blocks[x].phis[k].from[j] == s {
+                            f.blocks[x].phis[k].from[j] = b
+                        }
+                    }
+                }
+            }
+            f.blocks[b].term = term
+            changed = true
+        }
+    }
+    return changed
+}

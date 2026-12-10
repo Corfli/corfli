@@ -1,0 +1,71 @@
+// map behaviour test: random ops against a plain list model
+struct Model { int[] ks; int[] vs }
+fn Model.find(self, int k) -> int { return self.ks.find(k) }
+int seed := 99
+fn rnd(mut int s, int m) -> int {
+    s = int((int.long(s) * 1103515245 + 12345) & 0x7FFFFFFF)
+    return (s >> 8) % m
+}
+int[int] m := {}
+int[string] sm := {}
+int[char] cm := {}
+int[int.long] lm := {}
+mo := Model([], [])
+int.long chk := 0
+for step in 0..60000 {
+    range := 50 + (step / 2000) * 40
+    op := rnd(seed, 10)
+    k := rnd(seed, range) - 5
+    sk := "k{k}"
+    ck := char(int('a') + (k + 5) % 300)
+    int.long lk := int.long(k) * 4294967311
+    if op < 5 {
+        m[k] = step
+        sm[sk] = step
+        lm[lk] = step
+        i := mo.find(k)
+        if i >= 0 { mo.vs[i] = step } else { mo.ks.add(k); mo.vs.add(step) }
+        cm[ck] = step
+    } else if op < 8 {
+        m.remove(k)
+        sm.remove(sk)
+        lm.remove(lk)
+        cm.remove(ck)
+        i := mo.find(k)
+        if i >= 0 { gk := mo.ks.remove(i); gv := mo.vs.remove(i) }
+    } else {
+        i := mo.find(k)
+        if (k in m) != (i >= 0) or sm.has(sk) != (i >= 0) or lm.has(lk) != (i >= 0) { print("BAD has", step, k) }
+        if i >= 0 {
+            if m[k] != mo.vs[i] or sm[sk] != mo.vs[i] or lm[lk] != mo.vs[i] { print("BAD val", step, k) }
+            chk += m[k]
+        }
+        if m.get(k, -7) != sm.get(sk, -7) { print("BAD get", step, k) }
+        chk += m.get(k, -7) + m.find(k) + sm.find(sk)
+    }
+    if m.len != mo.ks.len or sm.len != mo.ks.len or lm.len != mo.ks.len { print("BAD len", step) }
+    if step % 5000 == 4999 {
+        if m.keys != mo.ks or m.values != mo.vs { print("BAD order", step) }
+        if sm.values != mo.vs or lm.values != mo.vs { print("BAD order s", step) }
+        j := 0
+        for kk, vv in m {
+            if kk != mo.ks[j] or vv != mo.vs[j] { print("BAD iter", step) }
+            j++
+        }
+        c := m
+        if c != m { print("BAD eq") }
+        c[100000] = 1
+        if c == m { print("BAD ne") }
+        chk += cm.len
+        print(step, m.len, cm.len, chk)
+    }
+    if step == 30000 {
+        m.clear()
+        sm.clear()
+        lm.clear()
+        mo.ks.clear()
+        mo.vs.clear()
+    }
+}
+d := {"a": 1, "b": 2, "a": 3}
+print(d, d.len, m.len, {1: "x", 2: "y"} == {2: "y", 1: "x"})

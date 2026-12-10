@@ -1,0 +1,28 @@
+// xs.find and xs.contains on ints, int.longs and bytes against a loop written out
+int.long seed := 11
+fn next(mut int.long seed, int n) -> int {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return int((seed / 65536) % n)
+}
+bad := 0
+for round in 0..4000 {
+    int[] xs := []
+    int.long[] ys := []
+    byte[] bs := []
+    n := next(seed, 40)
+    for i in 0..n {
+        v := next(seed, 12) - 4
+        xs.add(v)
+        ys.add(int.long(v) * 5000000000)
+        bs.add(byte(v + 4))
+    }
+    want := next(seed, 14) - 5
+    at := -1
+    for i in 0..n {
+        if xs[i] == want and at < 0 { at = i }
+    }
+    if xs.find(want) != at or xs.contains(want) != (at >= 0) { bad++ }
+    if ys.find(int.long(want) * 5000000000) != at { bad++ }
+    if want + 4 >= 0 and want + 4 < 256 and bs.find(byte(want + 4)) != at { bad++ }
+}
+print(bad, "wrong")

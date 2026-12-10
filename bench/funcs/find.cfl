@@ -1,0 +1,7 @@
+s := "abcdefghij".repeat(20000) + "needle"
+total := 0
+for i in 0..2000 {
+    total += s.find("needle")
+    if s.contains("nope!") { total += 1 }
+}
+print(total)

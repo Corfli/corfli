@@ -1,0 +1,39 @@
+// a struct worked out from the one it replaces is written where the old
+// one was: what every field ends up holding has to be the same
+struct V {
+    double x
+    double y
+    double z
+}
+struct P {
+    int a
+    int b
+    bool c
+}
+fn add(V u, V w) -> V {
+    return V(u.x + w.x, u.y + w.y, u.z + w.z)
+}
+fn swap(P p) -> P {
+    return P(p.b, p.a, !p.c)
+}
+fn rot(V u) -> V {
+    return V(u.y, u.z, u.x)
+}
+acc := V(0.0, 0.0, 0.0)
+step := V(0.5, 0.25, 0.125)
+r := V(1.0, 2.0, 3.0)
+p := P(1, 2, false)
+for i in 0..1001 {
+    acc = add(acc, step)
+    r = rot(r)
+    p = swap(p)
+}
+print(acc, r, p)
+keep := acc
+acc = add(acc, acc)
+print(keep, acc)
+vs := [V(1.0, 1.0, 1.0)]
+for i in 0..5 {
+    vs[0] = add(vs[0], vs[0])
+}
+print(vs)

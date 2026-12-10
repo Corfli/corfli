@@ -1,0 +1,62 @@
+struct P {
+    string name
+    int[] xs
+}
+fn lists(int[] xs, bool b) {
+    if b {
+        xs := [7, 8, 9]
+        xs.add(10)
+    }
+    print(xs)
+}
+fn structs(P p, bool b) {
+    for i in 0..2 {
+        if b and i == 1 {
+            p := P(name = "new", xs = [5])
+        }
+    }
+    print(p.name, p.xs)
+}
+fn nested(int[][] g, bool b) {
+    while b {
+        g := [[1], [2, 3]]
+        break
+    }
+    print(g)
+}
+fn opt(int? x, bool b) {
+    if b {
+        int? x := 4
+    }
+    print(x.or(0))
+}
+fn strs(string s, bool b) {
+    if b {
+        s := "replaced"
+    }
+    print(s)
+}
+a := [1, 2, 3]
+lists(a, true)
+lists(a, false)
+print(a)
+p := P(name = "orig", xs = [1, 2])
+structs(p, true)
+structs(p, false)
+print(p.name, p.xs)
+g := [[9], [8, 7]]
+nested(g, true)
+nested(g, false)
+print(g)
+int? o := 2
+opt(o, true)
+opt(o, false)
+print(o.or(0))
+t := "orig" + "inal"
+strs(t, true)
+strs(t, false)
+print(t)
+for i in 0..20000 {
+    lists(a, i % 2 == 0)
+}
+print(a)

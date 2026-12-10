@@ -1,0 +1,10 @@
+seed(42)
+int.long total := 0
+for i in 0..10000000 {
+    total += random(1, 100)
+}
+d := 0.0
+for i in 0..5000000 {
+    d += random()
+}
+print(total > 0, d > 0.0)

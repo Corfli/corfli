@@ -1,0 +1,89 @@
+// flags: -d
+// ++, --, += and -= by constants across the 32-bit halves, and their overflow checks
+fn inc(int.long x0) -> int.long {
+    y := x0
+    y++
+    return y
+}
+fn dec(int.long x0) -> int.long {
+    y := x0
+    y--
+    return y
+}
+fn addk(int.long x0) -> int.long {
+    y := x0
+    y += 4294967296
+    return y
+}
+fn subk(int.long x0) -> int.long {
+    y := x0
+    y -= 2147483648
+    return y
+}
+fn add1(int.long x) -> int.long {
+    return x + 1
+}
+fn sub1(int.long x) -> int.long {
+    return x - 1
+}
+fn rsub(int.long x) -> int.long {
+    return 5 - x
+}
+fn uinc(unsigned int.long x0) -> unsigned int.long {
+    y := x0
+    y++
+    return y
+}
+fn udec(unsigned int.long x0) -> unsigned int.long {
+    y := x0
+    y--
+    return y
+}
+fn iinc(int x0) -> int {
+    y := x0
+    y++
+    return y
+}
+fn idec(int x0) -> int {
+    y := x0
+    y--
+    return y
+}
+int.long mn := -9223372036854775807 - 1
+int.long mx := 9223372036854775807
+vals := [mn, mn + 1, -4294967297, -4294967296, -4294967295, -2147483649, -2147483648, -2147483647, -1, 0, 1, 2147483647, 2147483648, 4294967295, 4294967296, mx - 4294967296, mx - 2147483648, mx - 1, mx]
+for v in vals {
+    print(v, (try inc(v)).or(7), (try dec(v)).or(7), (try addk(v)).or(7), (try subk(v)).or(7), (try add1(v)).or(7), (try sub1(v)).or(7), (try rsub(v)).or(7))
+    s := ""
+    if v + 0 < 0 { s += "neg " }
+    if wrap_sub(v, 1) < 0 { s += "m1neg " }
+    if wrap_add(v, 1) > 0 { s += "p1pos " }
+    if (v >> 32) == 0 { s += "hi0 " }
+    if (v & 0xFFFFFFFF) == 0 { s += "lo0 " }
+    if (v & mn) != 0 { s += "top " }
+    if (v ^ 1) < v { s += "odd " }
+    print(s)
+}
+unsigned int.long umax := 18446744073709551615
+uvals := [umax, umax - 1, 9223372036854775808, 9223372036854775807, 4294967296, 4294967295, 1, 0]
+for v in uvals {
+    print(v, (try uinc(v)).or(7), (try udec(v)).or(7))
+}
+ivals := [-2147483648, -2147483647, -1, 0, 1, 2147483646, 2147483647]
+for v in ivals {
+    print(v, (try iinc(v)).or(7), (try idec(v)).or(7))
+}
+// a counter crossing 2^32 one step at a time
+int.long c := 4294967290
+int crossings := 0
+for i in 0..20 {
+    c++
+    if (c >> 32) == 1 and (c & 0xFFFFFFFF) == 0 {
+        crossings++
+    }
+}
+int.long d := 4294967300
+for i in 0..20 {
+    d--
+}
+print(c, d, crossings)

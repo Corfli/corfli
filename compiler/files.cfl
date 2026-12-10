@@ -1,0 +1,485 @@
+include osfs.cfl
+// Source files, and finding them: paths, includes, what's shown in
+// messages.
+
+struct SourceFile {
+    // Path as shown to the user (relative to the project root when possible).
+    string display
+    byte[] text
+    // where each line starts in the text
+    int[] line_starts
+    // The folder the file is in ("" for text that isn't a file): where
+    // embed_file looks.
+    string dir
+}
+
+fn source_new(string display, byte[] text) -> SourceFile {
+    starts := [0]
+    for i, b in text {
+        if b == 10 {
+            starts.add(i + 1)
+        }
+    }
+    return SourceFile(display = display, text = text, line_starts = starts)
+}
+
+// 1-based line and column (the column counted in letters) of a byte.
+fn SourceFile.line_col(self, int at) -> (int, int) {
+    off := min(at, self.text.len)
+    lo := 0
+    hi := self.line_starts.len - 1
+    while lo < hi {
+        mid := (lo + hi + 1) / 2
+        if self.line_starts[mid] <= off {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    col := 1
+    for k in self.line_starts[lo]..off {
+        // (a byte that continues a letter isn't one more letter)
+        if int(self.text[k]) & 0xC0 != 0x80 {
+            col += 1
+        }
+    }
+    return lo + 1, col
+}
+
+fn SourceFile.line_start(self, int line) -> int {
+    return self.line_starts[line - 1]
+}
+
+// A line's text, without its line end (lines count from 1).
+fn SourceFile.line_text(self, int line) -> string {
+    start := self.line_starts[line - 1]
+    end := self.text.len
+    if line < self.line_starts.len {
+        end = self.line_starts[line]
+    }
+    while end > start and (self.text[end - 1] == 10 or self.text[end - 1] == 13) {
+        end -= 1
+    }
+    return from_bytes(self.text, start, end)
+}
+
+// ---------- paths ----------
+
+// Where the last `ch` is in s (-1: nowhere).
+fn last_index(string s, char ch) -> int {
+    at := -1
+    i := 0
+    for c in s {
+        if c == ch {
+            at = i
+        }
+        i += 1
+    }
+    return at
+}
+
+// The folder a path is in ("" when it has none: a bare name, or the root).
+fn path_parent(string p) -> string {
+    if os == "windows" {
+        return win_parent(p)
+    }
+    i := last_index(p, '/')
+    if i < 0 {
+        return ""
+    }
+    if i == 0 {
+        if p.len == 1 {
+            return ""
+        }
+        return "/"
+    }
+    return p.slice(0, i)
+}
+
+// A path inside a folder (a path from the root is itself).
+fn path_join(string dir, string p) -> string {
+    if os == "windows" {
+        return win_join(dir, p)
+    }
+    if p.starts_with("/") or dir == "" {
+        return p
+    }
+    if dir.ends_with("/") {
+        return dir + p
+    }
+    return "{dir}/{p}"
+}
+
+// ---------- Windows paths, as Rust's Path takes them ----------
+
+priv fn win_sep(char c) -> bool {
+    return c == '/' or c == '\\'
+}
+
+// How much of the path is its drive and root: `C:\` 3, `\\?\C:\` 7, `\` 1,
+// a relative path 0.
+priv fn win_root_len(string p) -> int {
+    if p.starts_with("\\\\?\\") {
+        if p.len >= 6 and p[5] == ':' {
+            return min(p.len, 7)
+        }
+        return 4
+    }
+    if p.len >= 2 and p[1] == ':' {
+        if p.len >= 3 and win_sep(p[2]) {
+            return 3
+        }
+        return 2
+    }
+    if p.len >= 1 and win_sep(p[0]) {
+        return 1
+    }
+    return 0
+}
+
+priv fn win_last_sep(string p) -> int {
+    i := p.len - 1
+    // (in a \\?\ path only \ divides)
+    verbatim := p.starts_with("\\\\?\\")
+    while i >= 0 {
+        if p[i] == '\\' or (!verbatim and p[i] == '/') {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn win_parent(string p) -> string {
+    root := win_root_len(p)
+    i := win_last_sep(p)
+    if i < 0 {
+        if root > 0 and p.len > root {
+            return p.slice(0, root)
+        }
+        return ""
+    }
+    if i < root {
+        if p.len > root {
+            return p.slice(0, root)
+        }
+        return ""
+    }
+    // (a\\b: the separators before the name go too)
+    j := i
+    while j > root and win_sep(p[j - 1]) {
+        j -= 1
+    }
+    return p.slice(0, j)
+}
+
+fn win_join(string dir, string p) -> string {
+    if dir == "" or win_root_len(p) > 0 {
+        return p
+    }
+    if dir.starts_with("\\\\?\\") {
+        // a \\?\ path takes no / and no `..`: the parts go on one by one
+        root := win_root_len(dir)
+        out := dir
+        for c in p.replace("/", "\\").split("\\") {
+            if c == "" or c == "." {
+                continue
+            }
+            if c == ".." {
+                i := win_last_sep(out)
+                if i >= root - 1 and out.len > root {
+                    out = out.slice(0, max(i, root))
+                }
+                continue
+            }
+            if !out.ends_with("\\") {
+                out += "\\"
+            }
+            out += c
+        }
+        return out
+    }
+    if dir.ends_with("/") or dir.ends_with("\\") {
+        return dir + p
+    }
+    return dir + "\\" + p
+}
+
+// Does the path's last part have an extension (`a.cfl`, not `.hidden`)?
+fn path_has_extension(string p) -> bool {
+    name := p
+    slash := last_index(p, '/')
+    if slash >= 0 {
+        name = p.slice(slash + 1, p.len)
+    }
+    if name == ".." {
+        return false
+    }
+    return last_index(name, '.') > 0
+}
+
+priv fn files_c_text(string s) -> byte[] {
+    out := to_bytes(s)
+    out.add(0)
+    return out
+}
+
+// ---------- on a web page: the runtime's files, in memory ----------
+// (a folder is there as an empty file named with a / at its end)
+
+// The path from the root, with its `.` and `..` worked out.
+fn web_tidy(string p) -> string {
+    string[] parts := []
+    for c in p.replace("\\", "/").split("/") {
+        if c == "" or c == "." {
+            continue
+        }
+        if c == ".." {
+            if parts.len > 0 {
+                parts.pop()
+            }
+            continue
+        }
+        parts.add(c)
+    }
+    return "/" + parts.join("/")
+}
+
+priv fn web_is_dir(string t) -> bool {
+    return t == "/" or file_exists(t + "/")
+}
+
+// A source file's bytes (stops with an error if it can't be read).
+fn read_source(string path) -> byte[] {
+    if os == "web" {
+        return to_bytes(read_file(web_tidy(path)))
+    }
+    got, ok := read_whole(path)
+    if ok {
+        return got
+    }
+    return read_bytes(path)
+}
+
+// A file's bytes read in one go, into a list as long as the file (on
+// Linux; ok false: read it the usual way). The same bytes read_bytes
+// gives, without its 64 KB buffer for each file.
+fn read_whole(string path) -> (byte[], bool) {
+    byte[] out := []
+    if os == "linux" {
+        name := files_c_text(path)
+        fd := unsafe sys(2, unsafe memory(name), 0, 0)
+        if fd < 0 {
+            return out, false
+        }
+        // (its size: where its end is, then back to the start)
+        size := unsafe sys(8, fd, 0, 2)
+        if size <= 0 or size >= 0x40000000 or unsafe sys(8, fd, 0, 0) != 0 {
+            unsafe sys(3, fd)
+            return out, false
+        }
+        out = [0].repeat(int(size))
+        got := 0
+        while got < out.len {
+            r := unsafe sys(0, fd, unsafe memory(out) + got, out.len - got)
+            if r == -4 {
+                continue
+            }
+            if r <= 0 {
+                break
+            }
+            got += int(r)
+        }
+        // (and nothing after: a file that changed meanwhile is read again)
+        byte[] more := [0].repeat(1)
+        r := unsafe sys(0, fd, unsafe memory(more), 1)
+        while r == -4 {
+            r = unsafe sys(0, fd, unsafe memory(more), 1)
+        }
+        unsafe sys(3, fd)
+        if got != out.len or r != 0 {
+            byte[] nothing := []
+            return nothing, false
+        }
+        return out, true
+    }
+    return out, false
+}
+
+fn is_dir(string p) -> bool {
+    if os == "web" {
+        return web_is_dir(web_tidy(p))
+    }
+    if os == "linux" {
+        name := files_c_text(p)
+        // (opened as a folder: only a folder opens)
+        fd := unsafe sys(2, unsafe memory(name), 0x10000, 0)
+        if fd < 0 {
+            return false
+        }
+        unsafe sys(3, fd)
+        return true
+    }
+    return path_kind(p) == 2
+}
+
+fn is_file(string p) -> bool {
+    if os == "web" {
+        t := web_tidy(p)
+        return t != "/" and file_exists(t)
+    }
+    return file_exists(p) and !is_dir(p)
+}
+
+// The one true path of a file or folder: from the root, nothing in it a
+// link or `..` ("" if there's nothing at the path).
+fn canonical(string p) -> string {
+    if os == "web" {
+        t := web_tidy(p)
+        if web_is_dir(t) or file_exists(t) {
+            return t
+        }
+        return ""
+    }
+    if os == "linux" {
+        name := files_c_text(p)
+        // (opened only as a place: 0x200000 is O_PATH)
+        fd := unsafe sys(2, unsafe memory(name), 0x200000, 0)
+        if fd < 0 {
+            return ""
+        }
+        link := files_c_text("/proc/self/fd/{fd}")
+        byte[] buf := [0].repeat(4096)
+        n := unsafe sys(89, unsafe memory(link), unsafe memory(buf), 4096)
+        unsafe sys(3, fd)
+        if n <= 0 {
+            return ""
+        }
+        return from_bytes(buf, 0, int(n))
+    }
+    // Windows: the path the file system has for it (\\?\C:\...), as Rust's
+    // fs::canonicalize gives it
+    w := wstr(p)
+    // (no access asked: only a place; 0x02000000 opens folders too)
+    h := unsafe win("CreateFileW", unsafe memory(w), 0, 7, 0, 3, 0x02000000, 0)
+    if h == -1 {
+        return ""
+    }
+    byte[] buf := [byte(0)].repeat(65536)
+    n := unsafe win("GetFinalPathNameByHandleW", h, unsafe memory(buf), 32767, 0) & 0xFFFFFFFF
+    unsafe win("CloseHandle", h)
+    if n == 0 or n >= 32767 {
+        return ""
+    }
+    return from_wide(buf, 0, int(n))
+}
+
+// A path as shown in messages: from the project's root when it's inside.
+fn display_path(string p, string root) -> string {
+    if p == root {
+        return ""
+    }
+    if root == "/" and p.starts_with("/") {
+        return p.slice(1, p.len)
+    }
+    if root != "" and p.starts_with(root + "/") {
+        return p.slice(root.len + 1, p.len)
+    }
+    return p
+}
+
+// ---------- includes ----------
+
+// The modules that come with corfli.
+fn builtin_module(string name) -> bool {
+    return name in ["config", "corgame", "csv", "gui", "hash", "http", "numbers", "protocols", "sockets", "stats", "table", "text"]
+}
+
+// The files `include p` could mean in a folder: p itself when it has an
+// extension, else p.cfl, or for a folder like a module's p/<last part>.cfl.
+fn include_tries(string base, string rel) -> string[] {
+    if path_has_extension(rel) {
+        return [path_join(base, rel)]
+    }
+    out := [path_join(base, "{rel}.cfl")]
+    slash := last_index(rel, '/')
+    last := rel.slice(slash + 1, rel.len)
+    if last != "" {
+        out.add(path_join(path_join(base, rel), "{last}.cfl"))
+    }
+    return out
+}
+
+// The file an `include p` in a file of folder `dir` names: next to the
+// file; and for `modules/...`, in the modules/ folder of the file's
+// folder or the nearest folder above it that has one. Not found: the
+// path looked for first, and false.
+fn resolve_include(string dir, string p) -> (string, bool) {
+    rel := p.replace("\\", "/")
+    first := include_tries(dir, rel)
+    for f in first {
+        if is_file(f) {
+            return f, true
+        }
+    }
+    if rel.starts_with("modules/") {
+        up := dir
+        while up != "" and up != "/" {
+            up = path_parent(up)
+            for f in include_tries(up, rel) {
+                if is_file(f) {
+                    return f, true
+                }
+            }
+        }
+    }
+    return first[0], false
+}
+
+// For "can't find modules/x": how to get it ("" for other paths).
+fn missing_hint(string p) -> string {
+    rel := p.replace("\\", "/")
+    if !rel.starts_with("modules/") {
+        return ""
+    }
+    name := rel.slice(8, rel.len).split("/")[0]
+    if name.ends_with(".cfl") {
+        name = name.slice(0, name.len - 4)
+    }
+    if builtin_module(name) {
+        return "add it to the project: corfli add {name}"
+    }
+    return "there's no module named {name} here (corfli add lists the ones that come with corfli)"
+}
+
+// Is the word in the text, as a word of its own?
+fn has_word(byte[] text, string word) -> bool {
+    w := to_bytes(word)
+    n := w.len
+    if n == 0 or text.len < n {
+        return false
+    }
+    first := w[0]
+    last := text.len - n
+    i := 0
+    while i <= last {
+        if text[i] == first {
+            same := true
+            for k in 1..n {
+                if text[i + k] != w[k] {
+                    same = false
+                    break
+                }
+            }
+            if same and (i == 0 or !word_byte(text[i - 1])) and (i + n == text.len or !word_byte(text[i + n])) {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn word_byte(byte b) -> bool {
+    return (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+}

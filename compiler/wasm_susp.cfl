@@ -1,0 +1,610 @@
+// Pausing in the wasm target (wasm_susp.rs). WebAssembly can't stop a
+// function in the middle and go on later, and tasks need exactly that:
+// `wait`, `await`, `input` and `key()` all pause what's running. So a
+// function that can reach one of those (a "pausing" function) is built as a
+// state machine (see wasm.cfl): at a pause it saves its variables and
+// returns, and when it's called again to go on, it restores them and jumps
+// to where it was.
+//
+// This file finds the pausing functions, and rewrites their code so that a
+// pause only ever happens with nothing half worked out: the value of every
+// pausing expression goes into a variable of its own first.
+//
+//     total += await a + await b
+//
+// becomes
+//
+//     t1 := await a
+//     t2 := await b
+//     total += t1 + t2
+include moves.cfl
+
+priv fn sp_pieces(Piece[] ps, mut TExpr[] out) {
+    for p in ps {
+        switch p {
+            case Value(v): out.add(v)
+            default:
+        }
+    }
+}
+
+// The pieces with their values replaced by vs[at..], in order.
+priv fn sp_set_pieces(Piece[] ps, TExpr[] vs, int at) -> Piece[] {
+    Piece[] out := []
+    k := at
+    for p in ps {
+        switch p {
+            case Value(v):
+                out.add(Piece.Value(vs[k]))
+                k += 1
+            default: out.add(p)
+        }
+    }
+    return out
+}
+
+priv fn sp_vals(TArg[] args, mut TExpr[] out) {
+    for a in args {
+        switch a {
+            case Val(v): out.add(v)
+            default:
+        }
+    }
+}
+
+priv fn sp_set_vals(TArg[] args, TExpr[] vs) -> TArg[] {
+    TArg[] out := []
+    k := 0
+    for a in args {
+        switch a {
+            case Val(v):
+                out.add(TArg.Val(vs[k]))
+                k += 1
+            default: out.add(a)
+        }
+    }
+    return out
+}
+
+// The slot with its indexes replaced by vs[at..], in order.
+priv fn sp_set_slot(Slot s, TExpr[] vs, int at) -> Slot {
+    out := s
+    Step[] path := []
+    k := at
+    for st in s.path {
+        switch st {
+            case ItemStep(e):
+                path.add(Step.ItemStep(vs[k]))
+                k += 1
+            default: path.add(st)
+        }
+    }
+    out.path = path
+    return out
+}
+
+// What an expression works out first, in order.
+fn sp_kids(TExpr e) -> TExpr[] {
+    TExpr[] out := []
+    switch e.kind {
+        case Unary(op, a): out.add(a)
+        case Cast(a): out.add(a)
+        case StrLen(a): out.add(a)
+        case OptValue(a): out.add(a)
+        case Exit(a): out.add(a)
+        case Key(a): out.add(a)
+        case Wait(a, how): out.add(a)
+        case ListLen(a): out.add(a)
+        case Field(a, i): out.add(a)
+        case Parse(a): out.add(a)
+        case Binary(op, a, b):
+            out.add(a)
+            out.add(b)
+        case StrEq(a, b):
+            out.add(a)
+            out.add(b)
+        case StrAt(a, b):
+            out.add(a)
+            out.add(b)
+        case OptOr(a, b):
+            out.add(a)
+            out.add(b)
+        case StrDecode(a, b):
+            out.add(a)
+            out.add(b)
+        case StrNext(a, b):
+            out.add(a)
+            out.add(b)
+        case RandRange(a, b):
+            out.add(a)
+            out.add(b)
+        case Index(a, b):
+            out.add(a)
+            out.add(b)
+        case Call(f, args): sp_vals(args, out)
+        case Spawn(f, args): sp_vals(args, out)
+        case Thread(f, args): sp_vals(args, out)
+        case Method(m, args): return args
+        case File(op, args): return args
+        case ListLit(args): return args
+        case StructNew(id, args): return args
+        case Concat(ps): sp_pieces(ps, out)
+        case Input(ps, hp, pl, secret): sp_pieces(ps, out)
+        case ListPop(s): return slot_indexes(s)
+        case ListRemove(s, i):
+            out = slot_indexes(s)
+            out.add(i)
+        default:
+    }
+    return out
+}
+
+// The expression with its parts (as sp_kids gives them) replaced.
+fn sp_with_kids(TExpr e, TExpr[] ks) -> TExpr {
+    out := e
+    switch e.kind {
+        case Unary(op, a): out.kind = EK.Unary(op, ks[0])
+        case Cast(a): out.kind = EK.Cast(ks[0])
+        case StrLen(a): out.kind = EK.StrLen(ks[0])
+        case OptValue(a): out.kind = EK.OptValue(ks[0])
+        case Exit(a): out.kind = EK.Exit(ks[0])
+        case Key(a): out.kind = EK.Key(ks[0])
+        case Wait(a, how): out.kind = EK.Wait(ks[0], how)
+        case ListLen(a): out.kind = EK.ListLen(ks[0])
+        case Field(a, i): out.kind = EK.Field(ks[0], i)
+        case Parse(a): out.kind = EK.Parse(ks[0])
+        case Binary(op, a, b): out.kind = EK.Binary(op, ks[0], ks[1])
+        case StrEq(a, b): out.kind = EK.StrEq(ks[0], ks[1])
+        case StrAt(a, b): out.kind = EK.StrAt(ks[0], ks[1])
+        case OptOr(a, b): out.kind = EK.OptOr(ks[0], ks[1])
+        case StrDecode(a, b): out.kind = EK.StrDecode(ks[0], ks[1])
+        case StrNext(a, b): out.kind = EK.StrNext(ks[0], ks[1])
+        case RandRange(a, b): out.kind = EK.RandRange(ks[0], ks[1])
+        case Index(a, b): out.kind = EK.Index(ks[0], ks[1])
+        case Call(f, args): out.kind = EK.Call(f, sp_set_vals(args, ks))
+        case Spawn(f, args): out.kind = EK.Spawn(f, sp_set_vals(args, ks))
+        case Thread(f, args): out.kind = EK.Thread(f, sp_set_vals(args, ks))
+        case Method(m, args): out.kind = EK.Method(m, ks)
+        case File(op, args): out.kind = EK.File(op, ks)
+        case ListLit(args): out.kind = EK.ListLit(ks)
+        case StructNew(id, args): out.kind = EK.StructNew(id, ks)
+        case Concat(ps): out.kind = EK.Concat(sp_set_pieces(ps, ks, 0))
+        case Input(ps, hp, pl, secret): out.kind = EK.Input(sp_set_pieces(ps, ks, 0), hp, pl, secret)
+        case ListPop(s): out.kind = EK.ListPop(sp_set_slot(s, ks, 0))
+        case ListRemove(s, i):
+            n := slot_indexes(s).len
+            out.kind = EK.ListRemove(sp_set_slot(s, ks, 0), ks[n])
+        default:
+    }
+    return out
+}
+
+// The expressions a statement works out itself (not those of the
+// statements inside it).
+fn sp_stmt_exprs(TStmt s) -> TExpr[] {
+    TExpr[] out := []
+    switch s {
+        case Decl(r, e): out.add(e)
+        case Replace(r, e): out.add(e)
+        case Assign(p, e, sp): out.add(e)
+        case OpAssign(p, op, e, sp): out.add(e)
+        case Do(e): out.add(e)
+        case ReturnStmt(re):
+            if re != none {
+                out.add(re.value)
+            }
+        case WhileStmt(c, body): out.add(c)
+        case IfStmt(arms, els):
+            for a in arms {
+                out.add(a.cond)
+            }
+        case ForStmt(fl):
+            out.add(fl.start)
+            out.add(fl.end)
+        case SwitchStmt(subject, cases, def):
+            if subject != none {
+                out.add(subject.value)
+            }
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e): out.add(e)
+                        default:
+                    }
+                }
+            }
+        case Print(ps): sp_pieces(ps, out)
+        case Assert(c, ps):
+            out.add(c)
+            sp_pieces(ps, out)
+        case SetField(at, op, value, sp):
+            out = slot_indexes(at)
+            out.add(value)
+        case ListAdd(sl, e):
+            out = slot_indexes(sl)
+            out.add(e)
+        case ListClear(sl): out = slot_indexes(sl)
+        case ListInsert(list, index, value, sp):
+            out = slot_indexes(list)
+            out.add(index)
+            out.add(value)
+        default:
+    }
+    return out
+}
+
+// An expression that pauses by itself.
+priv fn sp_pauses(TExpr e) -> bool {
+    switch e.kind {
+        case Wait(a, how): return true
+        case Await(p): return true
+        case AwaitAll(p): return true
+        case Input(ps, hp, pl, secret): return true
+        case Key(a): return true
+        default: return false
+    }
+}
+
+// The expression is a place where the program can pause: a pause of its
+// own, or a call of a pausing function.
+fn sp_is_point(TExpr e, bool[] susp) -> bool {
+    if sp_pauses(e) {
+        return true
+    }
+    switch e.kind {
+        case Call(f, args): return susp[f]
+        default: return false
+    }
+}
+
+fn sp_expr_has(TExpr e, bool[] susp) -> bool {
+    if sp_is_point(e, susp) {
+        return true
+    }
+    for k in sp_kids(e) {
+        if sp_expr_has(k, susp) {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn sp_body_has(TStmt[] ss, bool[] susp) -> bool {
+    for s in ss {
+        if sp_stmt_has(s, susp) {
+            return true
+        }
+    }
+    return false
+}
+
+fn sp_stmt_has(TStmt s, bool[] susp) -> bool {
+    for e in sp_stmt_exprs(s) {
+        if sp_expr_has(e, susp) {
+            return true
+        }
+    }
+    switch s {
+        case IfStmt(arms, els):
+            for a in arms {
+                if sp_body_has(a.body, susp) {
+                    return true
+                }
+            }
+            return els.present and sp_body_has(els.stmts, susp)
+        case WhileStmt(c, body): return sp_body_has(body, susp)
+        case ForStmt(fl): return sp_body_has(fl.body, susp)
+        case SwitchStmt(subject, cases, def):
+            for c in cases {
+                if sp_body_has(c.body, susp) {
+                    return true
+                }
+            }
+            return def.present and sp_body_has(def.stmts, susp)
+        default: return false
+    }
+}
+
+// Which functions can pause: those with a pause in them, and those that
+// call one that can.
+fn sp_pausing(Program prog) -> bool[] {
+    bool[] susp := [false].repeat(prog.funcs.len)
+    while true {
+        changed := false
+        for i, f in prog.funcs {
+            if !susp[i] and sp_body_has(f.body, susp) {
+                susp[i] = true
+                changed = true
+            }
+        }
+        if !changed {
+            return susp
+        }
+    }
+    return susp
+}
+
+struct Hoist {
+    bool[] susp
+    Var[] locals
+    Diag[] diags
+}
+
+priv fn sp_trivial(TExpr e) -> bool {
+    switch e.kind {
+        case Int(hi, lo): return true
+        case Float(b): return true
+        case Bool(b): return true
+        case Str(s): return true
+        default: return false
+    }
+}
+
+priv fn Hoist.has(self, TExpr e) -> bool {
+    return sp_expr_has(e, self.susp)
+}
+
+priv fn Hoist.cant(mut self, int.long sp) {
+    self.diags.add(Diag(msg = "the wasm target can't pause in the middle of this", has_span = true, span = sp, notes = ["put the await, wait, input or key() on a line of its own, into a variable, and use the variable here"]))
+}
+
+// A new variable holding e's value (not a copy of it): its place.
+priv fn Hoist.temp_var(mut self, TExpr e, mut TStmt[] out) -> int.long {
+    id := self.locals.len
+    self.locals.add(Var(name = "\x01t", decl_block = 0, vers = [e.ty], dynamic = false, kind = LocalKind.Borrowed, span = e.span))
+    r := var_ref(key_local(id), 0)
+    out.add(TStmt.Decl(r, e))
+    return r
+}
+
+priv fn Hoist.temp(mut self, TExpr e, mut TStmt[] out) -> TExpr {
+    ty := e.ty
+    span := e.span
+    r := self.temp_var(e, out)
+    return TExpr(kind = EK.Load(r), ty = ty, span = span)
+}
+
+// Values worked out one after the other: everything up to the last one
+// that pauses goes into variables, so nothing is half done when the pause
+// comes.
+priv fn Hoist.seq(mut self, TExpr[] es, mut TStmt[] out) -> TExpr[] {
+    last := -1
+    for i, e in es {
+        if self.has(e) {
+            last = i
+        }
+    }
+    if last < 0 {
+        return es
+    }
+    res := es
+    for i in 0..last + 1 {
+        e := res[i]
+        if sp_trivial(e) {
+            continue
+        }
+        v := self.lift(e, out, true)
+        res[i] = self.temp(v, out)
+    }
+    return res
+}
+
+// e with every pause inside it moved out in front (into `out`). With
+// `root`, e itself may still be a pause, but nothing inside it is.
+priv fn Hoist.lift(mut self, TExpr e0, mut TStmt[] out, bool root) -> TExpr {
+    if !self.has(e0) {
+        return e0
+    }
+    e := e0
+    span := e.span
+    switch e.kind {
+        case Binary(op, a, b):
+            // `a and b`, `a or b`: b only runs sometimes, so it gets an `if`
+            if (op == BinOp.And or op == BinOp.Or) and self.has(b) {
+                a2 := self.lift(a, out, true)
+                aty := a2.ty
+                r := self.temp_var(a2, out)
+                t := TExpr(kind = EK.Load(r), ty = aty, span = span)
+                TStmt[] inner := []
+                b2 := self.lift(b, inner, true)
+                inner.add(TStmt.Assign(r, b2, span))
+                cond := t
+                if op == BinOp.Or {
+                    cond = TExpr(kind = EK.Unary(UnOp.Not, t), ty = T_BOOL, span = span)
+                }
+                out.add(TStmt.IfStmt([TArm(cond = cond, body = inner)], Body()))
+                return t
+            }
+        case OptOr(x, d):
+            if self.has(d) {
+                self.cant(span)
+                return e
+            }
+        default:
+    }
+    point := sp_is_point(e, self.susp)
+    ks := self.seq(sp_kids(e), out)
+    e = sp_with_kids(e, ks)
+    if point and !root {
+        return self.temp(e, out)
+    }
+    return e
+}
+
+priv fn Hoist.stmts(mut self, TStmt[] ss) -> TStmt[] {
+    TStmt[] out := []
+    for s in ss {
+        self.stmt(s, out)
+    }
+    return out
+}
+
+// The slot's indexes and then `more`, worked out in order.
+priv fn Hoist.slot_seq(mut self, Slot s, TExpr[] more, mut TStmt[] out) -> TExpr[] {
+    es := slot_indexes(s)
+    for m in more {
+        es.add(m)
+    }
+    return self.seq(es, out)
+}
+
+priv fn Hoist.stmt(mut self, TStmt s, mut TStmt[] out) {
+    if !sp_stmt_has(s, self.susp) {
+        out.add(s)
+        return
+    }
+    switch s {
+        case Decl(r, e):
+            e2 := self.lift(e, out, true)
+            out.add(TStmt.Decl(r, e2))
+        case Replace(r, e):
+            e2 := self.lift(e, out, true)
+            out.add(TStmt.Replace(r, e2))
+        case Assign(p, e, sp):
+            e2 := self.lift(e, out, true)
+            out.add(TStmt.Assign(p, e2, sp))
+        case Do(e):
+            e2 := self.lift(e, out, true)
+            out.add(TStmt.Do(e2))
+        case ReturnStmt(re):
+            if re != none {
+                e2 := self.lift(re.value, out, true)
+                out.add(TStmt.ReturnStmt(e2))
+            } else {
+                out.add(s)
+            }
+        case OpAssign(p, op, e, sp):
+            e2 := self.lift(e, out, false)
+            out.add(TStmt.OpAssign(p, op, e2, sp))
+        case IfStmt(arms0, els0):
+            arms := arms0
+            els := els0
+            // a later condition that pauses only runs when the ones before
+            // it were false: it moves into the else
+            cut := -1
+            for i in 1..arms.len {
+                if self.has(arms[i].cond) {
+                    cut = i
+                    break
+                }
+            }
+            if cut > 0 {
+                TArm[] rest := []
+                TArm[] keep := []
+                for i, a in arms {
+                    if i < cut {
+                        keep.add(a)
+                    } else {
+                        rest.add(a)
+                    }
+                }
+                arms = keep
+                els = Body(present = true, stmts = [TStmt.IfStmt(rest, els)])
+            }
+            c := self.lift(arms[0].cond, out, false)
+            TArm[] done := []
+            done.add(TArm(cond = c, body = self.stmts(arms[0].body)))
+            for i in 1..arms.len {
+                done.add(TArm(cond = arms[i].cond, body = self.stmts(arms[i].body)))
+            }
+            if els.present {
+                els = Body(present = true, stmts = self.stmts(els.stmts))
+            }
+            out.add(TStmt.IfStmt(done, els))
+        case WhileStmt(c, body):
+            if self.has(c) {
+                // the condition is asked again every round, inside
+                span := c.span
+                TStmt[] inner := []
+                t := self.lift(c, inner, false)
+                nt := TExpr(kind = EK.Unary(UnOp.Not, t), ty = T_BOOL, span = span)
+                inner.add(TStmt.IfStmt([TArm(cond = nt, body = [TStmt.BreakStmt])], Body()))
+                for x in self.stmts(body) {
+                    inner.add(x)
+                }
+                out.add(TStmt.WhileStmt(TExpr(kind = EK.Bool(true), ty = T_BOOL, span = span), inner))
+            } else {
+                b2 := self.stmts(body)
+                out.add(TStmt.WhileStmt(c, b2))
+            }
+        case ForStmt(fl0):
+            fl := fl0
+            se := self.seq([fl.start, fl.end], out)
+            fl.start = se[0]
+            fl.end = se[1]
+            fl.body = self.stmts(fl.body)
+            out.add(TStmt.ForStmt(fl))
+        case SwitchStmt(subject0, cases, def0):
+            subject := subject0
+            if subject != none {
+                se := self.seq([subject.value], out)
+                subject = se[0]
+            }
+            TCase[] done := []
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e):
+                            if self.has(e) {
+                                self.cant(e.span)
+                            }
+                        default:
+                    }
+                }
+                done.add(TCase(pats = c.pats, body = self.stmts(c.body), falls = c.falls))
+            }
+            def := def0
+            if def.present {
+                def = Body(present = true, stmts = self.stmts(def.stmts))
+            }
+            out.add(TStmt.SwitchStmt(subject, done, def))
+        case Print(ps):
+            TExpr[] es := []
+            sp_pieces(ps, es)
+            se := self.seq(es, out)
+            out.add(TStmt.Print(sp_set_pieces(ps, se, 0)))
+        case Assert(c, ps):
+            TExpr[] es := []
+            sp_pieces(ps, es)
+            for x in es {
+                if self.has(x) {
+                    self.cant(c.span)
+                    break
+                }
+            }
+            se := self.seq([c], out)
+            out.add(TStmt.Assert(se[0], ps))
+        case SetField(at, op, value, sp):
+            n := slot_indexes(at).len
+            se := self.slot_seq(at, [value], out)
+            out.add(TStmt.SetField(sp_set_slot(at, se, 0), op, se[n], sp))
+        case ListAdd(sl, e):
+            n := slot_indexes(sl).len
+            se := self.slot_seq(sl, [e], out)
+            out.add(TStmt.ListAdd(sp_set_slot(sl, se, 0), se[n]))
+        case ListClear(sl):
+            TExpr[] none_more := []
+            se := self.slot_seq(sl, none_more, out)
+            out.add(TStmt.ListClear(sp_set_slot(sl, se, 0)))
+        case ListInsert(list, index, value, sp):
+            n := slot_indexes(list).len
+            se := self.slot_seq(list, [index, value], out)
+            out.add(TStmt.ListInsert(sp_set_slot(list, se, 0), se[n], se[n + 1], sp))
+        default: out.add(s)
+    }
+}
+
+// The function with its pauses moved to where the state machine can take
+// them: each the whole right side of a `x := ...`, a line of its own, or a
+// return.
+fn sp_hoist(Func f, bool[] susp, mut Diag[] diags) -> Func {
+    h := Hoist(susp = susp, locals = f.locals)
+    body := h.stmts(f.body)
+    for d in h.diags {
+        diags.add(d)
+    }
+    out := f
+    out.locals = h.locals
+    out.body = body
+    return out
+}

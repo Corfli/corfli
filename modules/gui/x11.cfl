@@ -1,0 +1,1114 @@
+// gui's window on Linux: the X11 protocol, spoken straight to the X server
+// over its socket (no Xlib, no other library). Works under X11, and under
+// Wayland through XWayland. Only the local display (DISPLAY=:0) for now.
+
+include bytes.cfl
+
+// Whether gui has the clipboard (only a program that copies can: one that
+// never does has none of the code that hands it over).
+enum Clip { none, owned }
+
+struct X11 {
+    int.long fd := -1
+    int.long win
+    int.long gc
+    int.long root
+    int.long next_id
+    int max_bytes
+    int.long atom_delete
+    int.long atom_state
+    int.long atom_above
+    bool above
+    int screen_w
+    int screen_h
+    // where the last button press was, on the screen (for dragging)
+    int root_x
+    int root_y
+    // the clipboard: its atoms (asked for when first needed), whether
+    // gui has it (its text is ui.clipboard then), and the text box waiting for
+    // a paste (-1: none)
+    int.long atom_clipboard
+    int.long atom_utf8
+    int.long atom_targets
+    int.long atom_paste
+    Clip clip
+    int paste_to := -1
+    // the SHAPE extension's request number (0: not asked yet, -1: the
+    // server hasn't it), and whether clicks go through the window now
+    int shape_op
+    bool through
+    byte[] out
+    byte[] inbox
+    int at
+    int have
+    int[] keysyms
+    int min_key
+    int per_key
+}
+
+fn Gui.x11_open(mut self) -> bool {
+    display := x11_env("DISPLAY")
+    if display == "" {
+        self.error = "gui: no window: DISPLAY isn't set (is there a desktop?)"
+        return false
+    }
+    colon := display.find(":")
+    if colon != 0 and display.slice(0, colon) != "unix" {
+        self.error = "gui: DISPLAY {display} is on another computer; gui only opens windows on this one"
+        return false
+    }
+    number := display.slice(colon + 1, display.len)
+    dot := number.find(".")
+    if dot >= 0 {
+        number = number.slice(0, dot)
+    }
+    if !self.x11_connect("/tmp/.X11-unix/X{number}") {
+        return false
+    }
+    if !self.x11_setup(number) {
+        return false
+    }
+    switch self.scaling {
+        case Scaling.sharp:
+            // the desktop's scale: Xft.dpi in the server's resources
+            self.set_scale(self.x11_dpi() * 100 / 96)
+        default:
+    }
+    // the window, where it's asked to be, the color it starts with, and
+    // what it tells us about
+    wx := max(self.window_x, 0)
+    wy := max(self.window_y, 0)
+    if self.centered {
+        wx = max((self.x11.screen_w - self.px(self.width)) / 2, 0)
+        wy = max((self.x11.screen_h - self.px(self.height)) / 2, 0)
+    }
+    self.window_x = wx
+    self.window_y = wy
+    self.x11.win = self.x11_id()
+    self.x11_req(1, 0, 10)
+    self.x11_u32(self.x11.win)
+    self.x11_u32(self.x11.root)
+    self.x11_u16(wx)
+    self.x11_u16(wy)
+    self.x11_u16(self.px(self.width))
+    self.x11_u16(self.px(self.height))
+    self.x11_u16(0)
+    self.x11_u16(1)
+    self.x11_u32(0)
+    self.x11_u32(0x802)
+    self.x11_u32(self.theme.window)
+    // keys, buttons, the mouse coming and going and moving, uncovered
+    // parts, size changes
+    self.x11_u32(0x2807F)
+    // its name, and closing it with the window's X
+    self.x11_title()
+    byte[] class := utf8("corfli")
+    class.add(0)
+    for b in utf8("Corfli") {
+        class.add(b)
+    }
+    class.add(0)
+    self.x11_property(67, 31, 8, class)
+    self.x11.atom_delete = self.x11_atom("WM_DELETE_WINDOW")
+    byte[] del := []
+    put32(del, self.x11.atom_delete)
+    self.x11_property(self.x11_atom("WM_PROTOCOLS"), 4, 32, del)
+    self.x11.atom_state = self.x11_atom("_NET_WM_STATE")
+    self.x11.atom_above = self.x11_atom("_NET_WM_STATE_ABOVE")
+    // above the rest, maximized: asked for before it's shown
+    byte[] state := []
+    if self.on_top {
+        put32(state, self.x11.atom_above)
+        self.x11.above = true
+    }
+    if self.maximized {
+        put32(state, self.x11_atom("_NET_WM_STATE_MAXIMIZED_VERT"))
+        put32(state, self.x11_atom("_NET_WM_STATE_MAXIMIZED_HORZ"))
+    }
+    if state.len > 0 {
+        self.x11_property(self.x11.atom_state, 4, 32, state)
+    }
+    if !self.x11_options() {
+        return false
+    }
+    if !self.x11_keymap() {
+        return false
+    }
+    // shown, and something to draw with
+    self.x11_req(8, 0, 2)
+    self.x11_u32(self.x11.win)
+    self.x11.gc = self.x11_id()
+    self.x11_req(55, 0, 4)
+    self.x11_u32(self.x11.gc)
+    self.x11_u32(self.x11.win)
+    self.x11_u32(0)
+    return self.x11_send()
+}
+
+// What each key is (asked again when the keyboard changes).
+fn Gui.x11_keymap(mut self) -> bool {
+    self.x11_req(101, 0, 2)
+    self.x11_u8(self.x11.min_key)
+    self.x11_u8(255 - self.x11.min_key)
+    self.x11_u16(0)
+    if !self.x11_reply() {
+        return false
+    }
+    self.x11.per_key = self.x11_r8(1)
+    n := int(self.x11_r32(4))
+    int[] syms := []
+    for k in 0..n {
+        syms.add(int(self.x11_r32(32 + 4 * k)))
+    }
+    self.x11.keysyms = syms
+    self.x11_take(32 + 4 * n)
+    return true
+}
+
+fn Gui.x11_connect(mut self, string path) -> bool {
+    fd := unsafe sys(41, 1, 0x80001, 0)
+    if fd < 0 {
+        self.error = "gui: can't make a socket ({fd})"
+        return false
+    }
+    // the socket's file, or the same name in the abstract namespace
+    for abstract in [false, true] {
+        byte[] addr := [1, 0]
+        if abstract {
+            addr.add(0)
+        }
+        for b in utf8(path) {
+            addr.add(b)
+        }
+        if !abstract {
+            addr.add(0)
+        }
+        r := unsafe sys(42, fd, unsafe memory(addr), addr.len)
+        if r == 0 {
+            self.x11.fd = fd
+            byte[] inbox := []
+            for k in 0..65536 {
+                inbox.add(0)
+            }
+            self.x11.inbox = inbox
+            return true
+        }
+    }
+    unsafe sys(3, fd)
+    self.error = "gui: can't reach the X server at {path}"
+    return false
+}
+
+// The hello: who we are (with the cookie from .Xauthority, if there is
+// one), and what the server tells us about itself.
+fn Gui.x11_setup(mut self, string number) -> bool {
+    cookie := x11_cookie(number)
+    name := "MIT-MAGIC-COOKIE-1"
+    if cookie.len == 0 {
+        name = ""
+    }
+    self.x11_u8(0x6C)
+    self.x11_u8(0)
+    self.x11_u16(11)
+    self.x11_u16(0)
+    self.x11_u16(name.len)
+    self.x11_u16(cookie.len)
+    self.x11_u16(0)
+    for b in utf8(name) {
+        self.x11_u8(b)
+    }
+    self.x11_pad()
+    for b in cookie {
+        self.x11_u8(b)
+    }
+    self.x11_pad()
+    if !self.x11_send() or !self.x11_need(8, -1) {
+        self.error = "gui: the X server didn't answer"
+        return false
+    }
+    total := 8 + 4 * self.x11_r16(6)
+    if !self.x11_need(total, -1) {
+        self.error = "gui: the X server didn't answer"
+        return false
+    }
+    if self.x11_r8(0) != 1 {
+        why := ""
+        for k in 0..self.x11_r8(1) {
+            why += "{char(self.x11_r8(8 + k))}"
+        }
+        self.error = "gui: the X server said no: {why.trim()}"
+        return false
+    }
+    self.x11.next_id = self.x11_r32(12)
+    self.x11.max_bytes = 4 * self.x11_r16(26)
+    self.x11.min_key = self.x11_r8(34)
+    vendor := self.x11_r16(24)
+    formats := self.x11_r8(29)
+    ok := false
+    for f in 0..formats {
+        at := 40 + (vendor + 3) / 4 * 4 + 8 * f
+        if self.x11_r8(at) == 24 and self.x11_r8(at + 1) == 32 {
+            ok = true
+        }
+    }
+    s := 40 + (vendor + 3) / 4 * 4 + 8 * formats
+    self.x11.root = self.x11_r32(s)
+    self.x11.screen_w = self.x11_r16(s + 20)
+    self.x11.screen_h = self.x11_r16(s + 22)
+    depth := self.x11_r8(s + 38)
+    self.x11_take(total)
+    if !ok or depth != 24 {
+        self.error = "gui: the screen isn't 24-bit color (depth {depth}); gui can't draw on it yet"
+        return false
+    }
+    return true
+}
+
+// Draws rows y0 up to y1 of the picture into the window.
+fn Gui.x11_show(mut self, int y0, int y1) {
+    w := self.pic_w
+    per := max((self.x11.max_bytes - 24) / (4 * w), 1)
+    y := y0
+    while y < y1 {
+        n := min(per, y1 - y)
+        self.x11_req(72, 2, 6 + n * w)
+        self.x11_u32(self.x11.win)
+        self.x11_u32(self.x11.gc)
+        self.x11_u16(w)
+        self.x11_u16(n)
+        self.x11_u16(0)
+        self.x11_u16(y)
+        self.x11_u8(0)
+        self.x11_u8(24)
+        self.x11_u16(0)
+        if !self.x11_send() {
+            return
+        }
+        at := unsafe memory(self.pixels) + 4 * int.long(y - self.band_y) * w
+        self.x11_write(at, 4 * n * w)
+        y += n
+    }
+}
+
+// Waits for what happens (up to wait_ms; -1: as long as it takes), then
+// takes in everything that came.
+fn Gui.x11_wait(mut self, int wait_ms) {
+    got := false
+    while !self.closed {
+        if self.x11.have >= 32 {
+            self.x11_event()
+            got = true
+            continue
+        }
+        wait := wait_ms
+        if got {
+            wait = 0
+        }
+        if !self.x11_need(32, wait) {
+            return
+        }
+    }
+}
+
+fn Gui.x11_event(mut self) {
+    kind := self.x11_r8(0) & 127
+    size := 32
+    switch kind {
+        case 0:
+            self.error = "gui: the X server said: error {self.x11_r8(1)} (request {self.x11_r8(10)})"
+        case 1:
+            size = 32 + 4 * int(self.x11_r32(4))
+        case 2:
+            // taken first: a key can paste, which asks the server
+            name := self.x11_key(self.x11_r8(1), self.x11_r16(28))
+            self.x11_take(size)
+            self.key_pressed(name)
+            return
+        case 29:
+            // SelectionClear: another program has the clipboard now
+            if self.x11_r32(12) == self.x11.atom_clipboard {
+                self.x11.clip = Clip.none
+            }
+        case 30:
+            // SelectionRequest: a program pastes what gui copied
+            switch self.x11.clip {
+                case Clip.owned:
+                    requestor := self.x11_r32(12)
+                    selection := self.x11_r32(16)
+                    target := self.x11_r32(20)
+                    property := self.x11_r32(24)
+                    time := self.x11_r32(4)
+                    self.x11_take(size)
+                    self.x11_answer(requestor, selection, target, property, time)
+                    return
+                default:
+            }
+        case 31:
+            // SelectionNotify: the text asked for with Ctrl+V is here
+            property := self.x11_r32(20)
+            self.x11_take(size)
+            i := self.x11.paste_to
+            self.x11.paste_to = -1
+            if i >= 0 and property != 0 {
+                switch self.kinds[i] {
+                    case Kind.textbox:
+                        text := self.x11_get_text(property)
+                        if self.focus == i and self.alive[i] {
+                            self.pasted(i, text)
+                        }
+                    default:
+                }
+            }
+            return
+        case 4, 5:
+            // buttons 4 and 5: the wheel, up and down
+            wheel := self.x11_r8(1)
+            if kind == 4 and (wheel == 4 or wheel == 5) {
+                x := self.unpx(self.x11_s16(24))
+                y := self.unpx(self.x11_s16(26))
+                self.x11_take(size)
+                self.mouse_move(x, y)
+                if wheel == 4 {
+                    self.wheel(-120)
+                } else {
+                    self.wheel(120)
+                }
+                return
+            }
+            if self.x11_r8(1) == 1 {
+                self.x11.root_x = self.x11_s16(20)
+                self.x11.root_y = self.x11_s16(22)
+                x := self.unpx(self.x11_s16(24))
+                y := self.unpx(self.x11_s16(26))
+                // taken first: a press can start moving the window, which
+                // asks the server for things (see x11_drag)
+                self.x11_take(size)
+                self.mouse_move(x, y)
+                self.mouse_button(kind == 4)
+                return
+            }
+        case 6:
+            self.mouse_move(self.unpx(self.x11_s16(24)), self.unpx(self.x11_s16(26)))
+        case 8:
+            self.mouse_left()
+        case 12:
+            ex := self.x11_r16(8)
+            ey := self.x11_r16(10)
+            self.mark_px(ex, ey, ex + self.x11_r16(12), ey + self.x11_r16(14))
+        case 22:
+            w := self.x11_r16(20)
+            h := self.x11_r16(22)
+            if w != self.pic_w or h != self.pic_h {
+                self.resized(w, h)
+            }
+        case 33:
+            if self.x11_r32(12) == self.x11.atom_delete {
+                self.closed = true
+            }
+        case 34:
+            // MappingNotify: the keyboard changed (another layout, or a
+            // program like xdotool giving a key a new letter)
+            if self.x11_r8(4) == 1 {
+                self.x11_take(size)
+                self.x11_keymap()
+                return
+            }
+    }
+    self.x11_need(size, -1)
+    self.x11_take(size)
+}
+
+// The window options (see Gui), as properties the window manager reads.
+fn Gui.x11_options(mut self) -> bool {
+    // the frame: _MOTIF_WM_HINTS decorations (border 2, resize handles 4,
+    // title 8, menu 16, minimize 32, maximize 64; none: borderless)
+    decor := 0
+    if !self.borderless {
+        decor = 2
+        if !self.fixed_size {
+            decor |= 4
+        }
+        if self.title_bar {
+            decor |= 8 | 16
+            if self.minimize_button {
+                decor |= 32
+            }
+            if self.maximize_button and !self.fixed_size {
+                decor |= 64
+            }
+        }
+    }
+    byte[] motif := []
+    put32(motif, 2)
+    put32(motif, 0)
+    put32(motif, decor)
+    put32(motif, 0)
+    put32(motif, 0)
+    hints := self.x11_atom("_MOTIF_WM_HINTS")
+    self.x11_property(hints, hints, 32, motif)
+    // the size limits and where it was asked to be: WM_NORMAL_HINTS (a
+    // fixed size has the smallest = the biggest = now)
+    // (in the screen's pixels)
+    min_w := self.px(self.min_width)
+    min_h := self.px(self.min_height)
+    max_w := self.px(self.max_width)
+    max_h := self.px(self.max_height)
+    if self.fixed_size {
+        min_w = self.px(self.width)
+        min_h = self.px(self.height)
+        max_w = min_w
+        max_h = min_h
+    }
+    flags := 0
+    if min_w > 0 or min_h > 0 {
+        flags |= 16
+    }
+    if max_w > 0 or max_h > 0 {
+        flags |= 32
+    }
+    if self.window_x >= 0 or self.centered {
+        flags |= 1
+    }
+    if max_w == 0 {
+        max_w = 32767
+    }
+    if max_h == 0 {
+        max_h = 32767
+    }
+    byte[] size := []
+    put32(size, flags)
+    put32(size, self.window_x)
+    put32(size, self.window_y)
+    put32(size, self.px(self.width))
+    put32(size, self.px(self.height))
+    put32(size, min_w)
+    put32(size, min_h)
+    put32(size, max_w)
+    put32(size, max_h)
+    for k in 0..9 {
+        put32(size, 0)
+    }
+    self.x11_property(40, 41, 32, size)
+    // see-through: _NET_WM_WINDOW_OPACITY (a compositor shows it)
+    byte[] o := []
+    put32(o, int.long(self.opacity * 4294967295.0))
+    self.x11_property(self.x11_atom("_NET_WM_WINDOW_OPACITY"), 6, 32, o)
+    if self.on_top != self.x11.above {
+        self.x11_on_top(self.on_top)
+    }
+    if !self.x11_send() {
+        return false
+    }
+    if self.click_through != self.x11.through {
+        return self.x11_through(self.click_through)
+    }
+    return true
+}
+
+// Clicks through the window or not: its input shape (SHAPE extension)
+// empty, or back to all of it.
+fn Gui.x11_through(mut self, bool on) -> bool {
+    if self.x11.shape_op == 0 {
+        // QueryExtension "SHAPE": present, and its request number
+        name := "SHAPE"
+        self.x11_req(98, 0, 2 + (name.len + 3) / 4)
+        self.x11_u16(name.len)
+        self.x11_u16(0)
+        for b in utf8(name) {
+            self.x11_u8(b)
+        }
+        self.x11_pad()
+        self.x11.shape_op = -1
+        if self.x11_reply() {
+            if self.x11_r8(8) != 0 {
+                self.x11.shape_op = self.x11_r8(9)
+            }
+            self.x11_take(32)
+        }
+    }
+    if self.x11.shape_op < 0 {
+        self.error = "gui: this X server can't let clicks through a window (it has no SHAPE extension)"
+        return false
+    }
+    if on {
+        // ShapeRectangles: Set the Input shape to no rectangles
+        self.x11_req(self.x11.shape_op, 1, 4)
+        self.x11_u8(0)
+        self.x11_u8(2)
+        self.x11_u8(0)
+        self.x11_u8(0)
+        self.x11_u32(self.x11.win)
+        self.x11_u32(0)
+    } else {
+        // ShapeMask with no pixmap: the Input shape back to the window's
+        self.x11_req(self.x11.shape_op, 2, 5)
+        self.x11_u8(0)
+        self.x11_u8(2)
+        self.x11_u16(0)
+        self.x11_u32(self.x11.win)
+        self.x11_u32(0)
+        self.x11_u32(0)
+    }
+    self.x11.through = on
+    return self.x11_send()
+}
+
+fn Gui.x11_on_top(mut self, bool on) {
+    self.x11.above = on
+    // ask the window manager: a ClientMessage _NET_WM_STATE to the root
+    self.x11_req(25, 0, 11)
+    self.x11_u32(self.x11.root)
+    self.x11_u32(0x180000)
+    self.x11_u8(33)
+    self.x11_u8(32)
+    self.x11_u16(0)
+    self.x11_u32(self.x11.win)
+    self.x11_u32(self.x11.atom_state)
+    add := 0
+    if on {
+        add = 1
+    }
+    self.x11_u32(add)
+    self.x11_u32(self.x11.atom_above)
+    self.x11_u32(0)
+    self.x11_u32(1)
+    self.x11_u32(0)
+}
+
+// DestroyWindow, and the connection closed.
+fn Gui.x11_close(mut self) {
+    self.x11_req(4, 0, 2)
+    self.x11_u32(self.x11.win)
+    self.x11_send()
+    unsafe sys(3, self.x11.fd)
+    self.x11.fd = -1
+}
+
+// ---------- the clipboard (the CLIPBOARD selection) ----------
+
+fn Gui.x11_clip_atoms(mut self) {
+    if self.x11.atom_clipboard == 0 {
+        self.x11.atom_clipboard = self.x11_atom("CLIPBOARD")
+        self.x11.atom_utf8 = self.x11_atom("UTF8_STRING")
+        self.x11.atom_targets = self.x11_atom("TARGETS")
+        self.x11.atom_paste = self.x11_atom("CORFLI_PASTE")
+    }
+}
+
+// Copied: gui takes the clipboard (SetSelectionOwner) and gives ui.clipboard
+// to whoever asks for it.
+fn Gui.x11_copy(mut self) {
+    self.x11_clip_atoms()
+    self.x11_req(22, 0, 4)
+    self.x11_u32(self.x11.win)
+    self.x11_u32(self.x11.atom_clipboard)
+    self.x11_u32(0)
+    self.x11_send()
+    self.x11.clip = Clip.owned
+}
+
+// Ctrl+V: gui's own copy, or the text asked for from the program that
+// has the clipboard (ConvertSelection into CORFLI_PASTE on gui's window).
+fn Gui.x11_paste(mut self, int i) {
+    if self.x11.clip == Clip.owned {
+        text := self.clipboard
+        self.pasted(i, text)
+        return
+    }
+    self.x11_clip_atoms()
+    self.x11_req(24, 0, 6)
+    self.x11_u32(self.x11.win)
+    self.x11_u32(self.x11.atom_clipboard)
+    self.x11_u32(self.x11.atom_utf8)
+    self.x11_u32(self.x11.atom_paste)
+    self.x11_u32(0)
+    self.x11_send()
+    self.x11.paste_to = i
+}
+
+// A program asks for what gui copied: the text (or the list of forms it
+// comes in) on its window, then SelectionNotify to tell it (property 0:
+// gui can't give that).
+fn Gui.x11_answer(mut self, int.long requestor, int.long selection, int.long target, int.long property, int.long time) {
+    prop := property
+    if prop == 0 {
+        prop = target
+    }
+    if selection != self.x11.atom_clipboard or self.x11.clip != Clip.owned {
+        prop = 0
+    } else if target == self.x11.atom_targets {
+        byte[] forms := []
+        put32(forms, self.x11.atom_targets)
+        put32(forms, self.x11.atom_utf8)
+        put32(forms, 31)
+        self.x11_put(requestor, prop, 4, 32, forms)
+    } else if target == self.x11.atom_utf8 or target == 31 {
+        self.x11_put(requestor, prop, target, 8, utf8(self.clipboard))
+    } else {
+        prop = 0
+    }
+    self.x11_req(25, 0, 11)
+    self.x11_u32(requestor)
+    self.x11_u32(0)
+    self.x11_u8(31)
+    self.x11_u8(0)
+    self.x11_u16(0)
+    self.x11_u32(time)
+    self.x11_u32(requestor)
+    self.x11_u32(selection)
+    self.x11_u32(target)
+    self.x11_u32(prop)
+    self.x11_u32(0)
+    self.x11_u32(0)
+    self.x11_send()
+}
+
+// The desktop's dots per inch: Xft.dpi in the RESOURCE_MANAGER text on
+// the root window (96 when it isn't there: not scaled).
+fn Gui.x11_dpi(mut self) -> int {
+    for line in self.x11_read_text(self.x11.root, 23, false).lines() {
+        if line.starts_with("Xft.dpi:") {
+            v := line.slice(8, line.len).trim()
+            if v.is_int() {
+                return max(int(v), 48)
+            }
+            if v.is_double() {
+                return max(int(double(v)), 48)
+            }
+        }
+    }
+    return 96
+}
+
+// The text in a property of gui's window (GetProperty, deleting it).
+fn Gui.x11_get_text(mut self, int.long property) -> string {
+    return self.x11_read_text(self.x11.win, property, true)
+}
+
+// The text in a property of a window, taken away with it when `delete`.
+fn Gui.x11_read_text(mut self, int.long window, int.long property, bool delete) -> string {
+    d := 0
+    if delete {
+        d = 1
+    }
+    self.x11_req(20, d, 6)
+    self.x11_u32(window)
+    self.x11_u32(property)
+    self.x11_u32(0)
+    self.x11_u32(0)
+    self.x11_u32(0x100000)
+    if !self.x11_reply() {
+        return ""
+    }
+    // (only 8-bit text: a big paste comes in pieces, INCR, not taken)
+    format := self.x11_r8(1)
+    n := int(self.x11_r32(16))
+    size := 32 + 4 * int(self.x11_r32(4))
+    byte[] b := []
+    if format == 8 {
+        for k in 0..n {
+            b.add(byte(self.x11_r8(32 + k)))
+        }
+    }
+    self.x11_take(size)
+    return from_utf8(b)
+}
+
+// The window's name, as WM_NAME and _NET_WM_NAME (UTF-8).
+fn Gui.x11_title(mut self) {
+    title := utf8(self.title)
+    self.x11_property(39, 31, 8, title)
+    self.x11_property(self.x11_atom("_NET_WM_NAME"), self.x11_atom("UTF8_STRING"), 8, title)
+}
+
+// Moves the window: ConfigureWindow x and y.
+fn Gui.x11_place(mut self, int x, int y) {
+    self.x11_req(12, 0, 5)
+    self.x11_u32(self.x11.win)
+    self.x11_u16(3)
+    self.x11_u16(0)
+    self.x11_u32(x)
+    self.x11_u32(y)
+    self.x11_send()
+}
+
+// Moving the window with the mouse: the pointer let go of, then the window
+// manager asked to move it (_NET_WM_MOVERESIZE, MOVE, button 1).
+fn Gui.x11_drag(mut self) {
+    // (the atom first: asking for it sends what's waiting)
+    move := self.x11_atom("_NET_WM_MOVERESIZE")
+    self.x11_req(27, 0, 2)
+    self.x11_u32(0)
+    self.x11_req(25, 0, 11)
+    self.x11_u32(self.x11.root)
+    self.x11_u32(0x180000)
+    self.x11_u8(33)
+    self.x11_u8(32)
+    self.x11_u16(0)
+    self.x11_u32(self.x11.win)
+    self.x11_u32(move)
+    self.x11_u32(self.x11.root_x)
+    self.x11_u32(self.x11.root_y)
+    self.x11_u32(8)
+    self.x11_u32(1)
+    self.x11_u32(1)
+    self.x11_send()
+}
+
+// The name of a key: the letter it types, or a word (enter, left, f1...).
+fn Gui.x11_key(self, int code, int state) -> string {
+    k := (code - self.x11.min_key) * self.x11.per_key
+    if k < 0 or k >= self.x11.keysyms.len {
+        return ""
+    }
+    // the keyboard's group (a second layout, like Hebrew) picks the
+    // column pair, Shift the one in it
+    group := state >> 13 & 3
+    col := 2 * group
+    if col + 1 >= self.x11.per_key or self.x11.keysyms[k + col] == 0 {
+        col = 0
+    }
+    sym := self.x11.keysyms[k + col]
+    if state & 1 != 0 and col + 1 < self.x11.per_key and self.x11.keysyms[k + col + 1] != 0 {
+        sym = self.x11.keysyms[k + col + 1]
+    }
+    // Ctrl held: a name, not a letter typed
+    ctrl := state & 4 != 0
+    if ctrl and sym >= 32 and sym <= 126 {
+        return "ctrl+{"{char(sym)}".lower()}"
+    }
+    if sym >= 32 and sym <= 126 or sym >= 160 and sym <= 255 {
+        return "{char(sym)}"
+    }
+    // Hebrew letters, and letters given as Unicode
+    if sym >= 0xCE0 and sym <= 0xCFA {
+        return "{char(sym - 0xCE0 + 0x5D0)}"
+    }
+    if sym >= 0x1000100 and sym <= 0x110FFFF {
+        return "{char(sym - 0x1000000)}"
+    }
+    if sym >= 0xFFB0 and sym <= 0xFFB9 {
+        return "{char(sym - 0xFFB0 + 48)}"
+    }
+    return key_name(x11_named(sym), ctrl, state & 1 != 0)
+}
+
+// The names of keys that don't type a letter.
+fn x11_named(int.long sym) -> string {
+    switch sym {
+        case 0xFF0D, 0xFF8D:
+            return "enter"
+        case 0xFF08:
+            return "backspace"
+        case 0xFF09:
+            return "tab"
+        case 0xFF1B:
+            return "escape"
+        case 0xFFFF:
+            return "delete"
+        case 0xFF50:
+            return "home"
+        case 0xFF57:
+            return "end"
+        case 0xFF51:
+            return "left"
+        case 0xFF52:
+            return "up"
+        case 0xFF53:
+            return "right"
+        case 0xFF54:
+            return "down"
+        case 0xFF55:
+            return "pageup"
+        case 0xFF56:
+            return "pagedown"
+    }
+    if sym >= 0xFFBE and sym <= 0xFFC9 {
+        return "f{sym - 0xFFBE + 1}"
+    }
+    return ""
+}
+
+// ---------- talking to the server ----------
+
+fn Gui.x11_id(mut self) -> int.long {
+    self.x11.next_id += 1
+    return self.x11.next_id
+}
+
+// A request's first 4 bytes: what it is, one byte of it, its length in
+// 4-byte words.
+fn Gui.x11_req(mut self, int op, int b, int words) {
+    self.x11_u8(op)
+    self.x11_u8(b)
+    self.x11_u16(words)
+}
+
+fn Gui.x11_u8(mut self, int.long v) {
+    self.x11.out.add(byte(v & 255))
+}
+
+fn Gui.x11_u16(mut self, int.long v) {
+    self.x11_u8(v)
+    self.x11_u8(v >> 8)
+}
+
+fn Gui.x11_u32(mut self, int.long v) {
+    self.x11_u16(v)
+    self.x11_u16(v >> 16)
+}
+
+fn Gui.x11_pad(mut self) {
+    while self.x11.out.len % 4 != 0 {
+        self.x11_u8(0)
+    }
+}
+
+fn Gui.x11_property(mut self, int.long prop, int.long kind, int format, byte[] data) {
+    self.x11_put(self.x11.win, prop, kind, format, data)
+}
+
+// ChangeProperty on any window.
+fn Gui.x11_put(mut self, int.long win, int.long prop, int.long kind, int format, byte[] data) {
+    n := data.len * 8 / format
+    self.x11_req(18, 0, 6 + (data.len + 3) / 4)
+    self.x11_u32(win)
+    self.x11_u32(prop)
+    self.x11_u32(kind)
+    self.x11_u8(format)
+    self.x11_u8(0)
+    self.x11_u16(0)
+    self.x11_u32(n)
+    for b in data {
+        self.x11_u8(b)
+    }
+    self.x11_pad()
+}
+
+fn Gui.x11_atom(mut self, string name) -> int.long {
+    self.x11_req(16, 0, 2 + (name.len + 3) / 4)
+    self.x11_u16(name.len)
+    self.x11_u16(0)
+    for b in utf8(name) {
+        self.x11_u8(b)
+    }
+    self.x11_pad()
+    if !self.x11_reply() {
+        return 0
+    }
+    a := self.x11_r32(8)
+    self.x11_take(32)
+    return a
+}
+
+// Sends what's waiting, then reads until the answer (taking in the events
+// that come before it). False on an error.
+fn Gui.x11_reply(mut self) -> bool {
+    if !self.x11_send() {
+        return false
+    }
+    while true {
+        if !self.x11_need(32, -1) {
+            return false
+        }
+        kind := self.x11_r8(0)
+        if kind == 1 {
+            return self.x11_need(32 + 4 * int(self.x11_r32(4)), -1)
+        }
+        if kind == 0 {
+            self.error = "gui: the X server said: error {self.x11_r8(1)} (request {self.x11_r8(10)})"
+            self.x11_take(32)
+            return false
+        }
+        self.x11_event()
+    }
+    return false
+}
+
+fn Gui.x11_send(mut self) -> bool {
+    if self.x11.out.len == 0 {
+        return true
+    }
+    ok := self.x11_write(unsafe memory(self.x11.out), self.x11.out.len)
+    self.x11.out.clear()
+    return ok
+}
+
+fn Gui.x11_write(mut self, int.long at, int.long n) -> bool {
+    done := int.long(0)
+    while done < n {
+        r := unsafe sys(1, self.x11.fd, at + done, n - done)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            self.closed = true
+            self.error = "gui: lost the X server"
+            return false
+        }
+        done += r
+    }
+    return true
+}
+
+// At least n bytes in: waits up to wait_ms for them (-1: forever).
+fn Gui.x11_need(mut self, int n, int wait_ms) -> bool {
+    while self.x11.have < n {
+        if self.x11.at > 0 {
+            for k in 0..self.x11.have {
+                self.x11.inbox[k] = self.x11.inbox[self.x11.at + k]
+            }
+            self.x11.at = 0
+        }
+        if wait_ms >= 0 {
+            byte[] p := []
+            put32(p, self.x11.fd)
+            put32(p, 1)
+            r := unsafe sys(7, unsafe memory(p), 1, wait_ms)
+            if r <= 0 {
+                return false
+            }
+        }
+        room := self.x11.inbox.len - self.x11.have
+        r := unsafe sys(0, self.x11.fd, unsafe memory(self.x11.inbox) + self.x11.have, room)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            self.closed = true
+            return false
+        }
+        self.x11.have += int(r)
+    }
+    return true
+}
+
+fn Gui.x11_take(mut self, int n) {
+    self.x11.at += n
+    self.x11.have -= n
+}
+
+fn Gui.x11_r8(self, int i) -> int {
+    return int(self.x11.inbox[self.x11.at + i])
+}
+
+fn Gui.x11_r16(self, int i) -> int {
+    return self.x11_r8(i) | self.x11_r8(i + 1) << 8
+}
+
+fn Gui.x11_s16(self, int i) -> int {
+    v := self.x11_r16(i)
+    if v >= 32768 {
+        return v - 65536
+    }
+    return v
+}
+
+fn Gui.x11_r32(self, int i) -> int.long {
+    return int.long(self.x11_r16(i)) | int.long(self.x11_r16(i + 2)) << 16
+}
+
+// ---------- the environment and files, without a C library ----------
+
+// An environment variable, from /proc/self/environ.
+fn x11_env(string name) -> string {
+    data := x11_read("/proc/self/environ")
+    want := utf8("{name}=")
+    start := 0
+    for k in 0..data.len + 1 {
+        if k < data.len and data[k] != 0 {
+            continue
+        }
+        if k - start > want.len {
+            same := true
+            for j in 0..want.len {
+                if data[start + j] != want[j] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                out := ""
+                for j in start + want.len..k {
+                    out += "{char(data[j])}"
+                }
+                return out
+            }
+        }
+        start = k + 1
+    }
+    return ""
+}
+
+// The whole file (empty if it can't be read).
+fn x11_read(string path) -> byte[] {
+    p := utf8(path)
+    p.add(0)
+    byte[] out := []
+    fd := unsafe sys(2, unsafe memory(p), 0x80000, 0)
+    if fd < 0 {
+        return out
+    }
+    byte[] chunk := []
+    for k in 0..4096 {
+        chunk.add(0)
+    }
+    while true {
+        n := unsafe sys(0, fd, unsafe memory(chunk), 4096)
+        if n == -4 {
+            continue
+        }
+        if n <= 0 {
+            break
+        }
+        for k in 0..int(n) {
+            out.add(chunk[k])
+        }
+    }
+    unsafe sys(3, fd)
+    return out
+}
+
+// The MIT-MAGIC-COOKIE-1 for display `number` in .Xauthority (none: empty).
+fn x11_cookie(string number) -> byte[] {
+    path := x11_env("XAUTHORITY")
+    if path == "" {
+        path = x11_env("HOME") + "/.Xauthority"
+    }
+    data := x11_read(path)
+    byte[] any := []
+    at := 0
+    while at + 2 <= data.len {
+        // family, then address, number, name and data, each with its length
+        at += 2
+        string[] parts := []
+        byte[] last := []
+        for f in 0..4 {
+            if at + 2 > data.len {
+                return any
+            }
+            n := int(data[at]) << 8 | int(data[at + 1])
+            at += 2
+            s := ""
+            byte[] raw := []
+            for j in 0..n {
+                if at + j < data.len {
+                    s += "{char(data[at + j])}"
+                    raw.add(data[at + j])
+                }
+            }
+            parts.add(s)
+            last = raw
+            at += n
+        }
+        if parts[2] == "MIT-MAGIC-COOKIE-1" {
+            if parts[1] == number {
+                return last
+            }
+            if any.len == 0 {
+                any = last
+            }
+        }
+    }
+    return any
+}

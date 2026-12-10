@@ -1,0 +1,12 @@
+// regex: the search skips ahead to a letter a match can start with; the
+// steps it marked as done at the old place (here \b, which failed after
+// the ".") must not count as done at the new one, or the match at 3 is
+// missed (it gave "false -1 -1"; Python's re agrees with "true 3 4")
+include modules/regex
+
+re := regex(r"\.?\b[b@]")
+m := re.find(". \nb")
+print(m.found, m.start, m.end)
+re.dfa = false
+m2 := re.find(". \nb")
+print(m2.found, m2.start, m2.end)

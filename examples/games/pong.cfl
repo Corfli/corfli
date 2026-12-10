@@ -1,0 +1,112 @@
+// Pong against the computer. W and S (or the up and down arrows) move
+// your paddle; first to 7 wins. Space starts a new game.
+include modules/corgame
+
+g := game_open(320, 200, "Pong", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+white := rgb(235, 235, 240)
+dim := rgb(70, 75, 95)
+you := 80.0
+it := 80.0
+bx := 160.0
+by := 100.0
+vx := 150.0
+vy := 60.0
+yours := 0
+its := 0
+serve := 1.0
+
+while g.running() {
+    over := yours >= 7 or its >= 7
+    if over and g.pressed("space") {
+        yours = 0
+        its = 0
+        serve = 1.0
+    }
+    if g.key("w") or g.key("up") {
+        you -= 190 * g.dt
+    }
+    if g.key("s") or g.key("down") {
+        you += 190 * g.dt
+    }
+    you = max(12.0, min(you, 160.0))
+    // the computer follows the ball, not quite fast enough
+    target := by - 14
+    if vx < 0 {
+        target = 86.0
+    }
+    step := 125 * g.dt
+    if it < target - step {
+        it += step
+    } else if it > target + step {
+        it -= step
+    }
+    it = max(12.0, min(it, 160.0))
+
+    if !over {
+        if serve > 0 {
+            serve -= g.dt
+        } else {
+            bx += vx * g.dt
+            by += vy * g.dt
+        }
+        if by < 12 {
+            by = 12.0
+            vy = -vy
+        }
+        if by > 194 {
+            by = 194.0
+            vy = -vy
+        }
+        // the paddles send it back, at an angle that depends on where it hit
+        if vx < 0 and bx < 14 and bx > 6 and by + 4 > you and by < you + 28 {
+            vx = -vx * 1.06
+            vy = (by + 2 - (you + 14)) * 9
+            bx = 14.0
+        }
+        if vx > 0 and bx > 302 and bx < 310 and by + 4 > it and by < it + 28 {
+            vx = -vx * 1.06
+            vy = (by + 2 - (it + 14)) * 9
+            bx = 302.0
+        }
+        if bx < -6 or bx > 322 {
+            if bx < 0 {
+                its++
+                vx = 150.0
+            } else {
+                yours++
+                vx = -150.0
+            }
+            bx = 160.0
+            by = 100.0
+            vy = double(random(-70, 70))
+            serve = 0.8
+        }
+    }
+
+    g.fill(rgb(14, 16, 28))
+    for y in 0..10 {
+        g.rect(159, 14 + y * 19, 2, 10, dim)
+    }
+    g.rect(0, 10, 320, 1, dim)
+    g.text("{yours}", 130, 16, white, 2)
+    g.text("{its}", 180, 16, white, 2)
+    g.rect(8, int(you), 5, 28, white)
+    g.rect(307, int(it), 5, 28, white)
+    g.rect(int(bx), int(by), 4, 4, rgb(255, 210, 80))
+    g.text("W/S or arrows", 4, 0, dim)
+    if over {
+        msg := "you win!"
+        if its > yours {
+            msg = "the computer wins"
+        }
+        g.text(msg, 160 - text_width(msg, 2) / 2, 80, white, 2)
+        g.text("space: play again", 109, 110, dim)
+    }
+    g.show()
+    g.tick(60)
+}

@@ -1,0 +1,120 @@
+// Cave: hold space (or up, or the mouse) to rise, let go to sink, and
+// don't touch the rock. The cave narrows as you go; space starts over.
+include modules/corgame
+
+const STEP := 4
+const N := 82
+
+g := game_open(320, 200, "Cave", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+// the cave's roof and how tall the opening is, every STEP pixels
+int[] roof := []
+int[] room := []
+y := 100.0
+vy := 0.0
+far := 0.0
+best := 0.0
+alive := true
+started := false
+drift := 0
+made := 0
+
+// The next slice of cave: the roof wanders, the opening shrinks.
+fn grow() {
+    last := 40
+    if roof.len > 0 {
+        last = roof[roof.len - 1]
+    }
+    if made % 12 == 0 {
+        drift = random(0, 8) - 4
+    }
+    made++
+    tall := max(52, 120 - made / 14)
+    roof.add(max(6, min(194 - tall, last + drift + random(0, 2) - 1)))
+    room.add(tall)
+}
+
+fn reset() {
+    roof.clear()
+    room.clear()
+    made = 0
+    drift = 0
+    for i in 0..N {
+        grow()
+    }
+    y = double(roof[10] + room[10] / 2)
+    vy = 0.0
+    far = 0.0
+    alive = true
+    started = false
+}
+reset()
+
+while g.running() {
+    hold := g.key("space") or g.key("up") or g.key("w") or g.mouse_down
+    if !alive and (g.pressed("space") or g.clicked) {
+        reset()
+        hold = false
+    }
+    if hold {
+        started = true
+    }
+    if alive and started {
+        if hold {
+            vy -= 420 * g.dt
+        } else {
+            vy += 330 * g.dt
+        }
+        vy = max(-150.0, min(vy, 170.0))
+        y += vy * g.dt
+        far += (90 + min(far / 40, 80.0)) * g.dt
+        // slices that went off the left edge are replaced on the right
+        while int(far) / STEP > made - N {
+            roof.remove(0)
+            room.remove(0)
+            grow()
+        }
+        at := (48 + int(far) % STEP) / STEP
+        for k in at..at + 3 {
+            if y - 3 < roof[k] or y + 3 > roof[k] + room[k] {
+                alive = false
+            }
+        }
+        best = max(best, far)
+    }
+
+    g.fill(rgb(14, 16, 26))
+    shift := int(far) % STEP
+    for i in 0..N {
+        sx := i * STEP - shift
+        g.rect(sx, 0, STEP, roof[i], rgb(92, 76, 66))
+        g.rect(sx, roof[i] - 2, STEP, 2, rgb(150, 124, 100))
+        g.rect(sx, roof[i] + room[i], STEP, 200, rgb(92, 76, 66))
+        g.rect(sx, roof[i] + room[i], STEP, 2, rgb(150, 124, 100))
+    }
+    py := int(y)
+    if alive {
+        g.triangle(42, py - 4, 42, py + 4, 56, py, rgb(120, 220, 255))
+        g.rect(40, py - 1, 3, 3, rgb(255, 255, 255))
+        if hold and g.frame % 4 < 2 {
+            g.rect(35, py - 1, 5, 2, rgb(255, 180, 70))
+        }
+    } else {
+        g.ring(48, py, 6 + g.frame % 5, rgb(255, 150, 80))
+    }
+    g.text("{int(far) / 10} m", 4, 2, rgb(240, 240, 250))
+    g.text("best {int(best) / 10}", 240, 2, rgb(190, 180, 170))
+    if !started {
+        g.text("hold space to rise", 106, 92, rgb(240, 240, 250))
+    }
+    if !alive {
+        g.text("crunch", 160 - text_width("crunch", 3) / 2, 60, rgb(255, 255, 255), 3)
+        g.text("space: again", 124, 100, rgb(230, 225, 220))
+    }
+    g.show()
+    g.tick(60)
+}

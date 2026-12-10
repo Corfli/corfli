@@ -1,0 +1,90 @@
+// the regex module on long texts, where its lazy DFA takes over from the
+// Pike VM (and gives up when it runs out of room); each search is done
+// again with the Pike VM only (re.dfa = false) and must give the same
+include modules/regex
+
+// a text of n letters from these, the same on every computer
+fn text_of(string letters, int n, int seed) -> string {
+    cs := letters.chars()
+    x := seed
+    string[] out := []
+    for i in 0..n {
+        x = (x * 75 + 74) % 65537
+        out.add("{cs[x % cs.len]}")
+    }
+    return out.join("")
+}
+
+// n words from these, with a space or a new line after each
+fn words_of(string[] ws, int n, int seed) -> string {
+    x := seed
+    string[] out := []
+    for i in 0..n {
+        x = (x * 75 + 74) % 65537
+        out.add(ws[x % ws.len])
+        if x % 7 == 0 {
+            out.add("\n")
+        } else {
+            out.add(" ")
+        }
+    }
+    return out.join("")
+}
+
+fn spans(Regex re, Match m) -> string {
+    out := "{m.start}-{m.end}"
+    if m.found {
+        for g in 1..re.groups {
+            out += ",{m.starts[g]}-{m.ends[g]}"
+        }
+    }
+    return out
+}
+
+fn show(Regex re, string s) -> string {
+    n := s.len
+    all := re.find_all(s)
+    out := "{re.count(s)} {re.matches(s)} {spans(re, re.find(s))} {spans(re, re.find(s, n / 2))}"
+    if all.len > 0 {
+        out += " last {spans(re, all[all.len - 1])}"
+    }
+    out += " split {re.split(s).len} replace {re.replace(s, "<$1>").len} {re.replace_first(s, "#").len}"
+    return out
+}
+
+fn check(string pat, string s) {
+    re := regex(pat)
+    a := show(re, s)
+    re.dfa = false
+    b := show(re, s)
+    if a == b {
+        print(a)
+    } else {
+        print("DIFFERENT for {pat}:\n  dfa  {a}\n  pike {b}")
+    }
+}
+
+words := words_of(["the", "king", "Bring", "a@b.com", "ring.", "cab", "Cling", "abc", "42", "dab@x.org"], 1500, 1)
+check(r"(\w+)@(\w+)\.(\w+)", words)
+check(r"(?m)^.*ab.*$", words)
+check(r"[a-z]+ing\b", words)
+check(r"(?i)(B|C)\w*?ing", words)
+check(r"\b", words)
+check(r"x*", words)
+check(r"(?m)(\w+)$", words)
+check(r"\A\w*|\w*\z", words)
+check(r"<.+?>", text_of("ab<>c d<", 4000, 2))
+// letters of other alphabets
+mixed := text_of("שלוםו жЖк中😀 a", 5000, 3)
+check(r"([א-ת]+)ו\b", mixed)
+check(r"(?i)(ж+)\W", mixed)
+check(r"[^\s\w]+", mixed)
+// too many states for the DFA's room: it goes back to the Pike VM
+check(r"([ab]*)a[ab]{12}c", text_of("abababc", 8000, 4))
+// patterns that would take a backtracking search forever
+a3 := "a".repeat(3000)
+check(r"(a|aa)*b", a3)
+check(r"(a|aa)*b", a3 + "b")
+xs := "x".repeat(3000)
+check(r"(x+x+)+y", xs)
+check(r"(x+x+)+y", xs + "y")

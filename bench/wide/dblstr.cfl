@@ -1,0 +1,6 @@
+total := 0
+for i in 0..600000 {
+    x := double(i) * 1.37 + 0.001
+    total += "{x}".len
+}
+print(total)

@@ -1,0 +1,19 @@
+use basic
+struct P {
+    string name = ""
+    score = 0
+    w = 0.0
+}
+fun main() {
+    ps = [P("", 0, 0.0)]
+    ps.pop()
+    seed = 3
+    for (i in 0 to 200000) {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        ps.add(P("p{i}", seed % 100000, (seed % 1000) * 0.5))
+    }
+    ps.sort_by(p => p.score)
+    a = ps[0].score
+    ps.sort_by(p => p.w)
+    printl(a, ps[0].w, ps[199999].w)
+}

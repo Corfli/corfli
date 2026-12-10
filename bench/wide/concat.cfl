@@ -1,0 +1,7 @@
+total := 0
+for i in 0..2000000 {
+    a := "ab" + "cd"
+    b := a + "{i % 10}" + a
+    total += b.len
+}
+print(total)

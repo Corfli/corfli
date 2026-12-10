@@ -1,0 +1,206 @@
+// The modules that come with corfli (modules.rs): what `corfli add`,
+// `search`, `remove` and `fix <module>` work with. Their files are in
+// modules_gen.cfl, built into the compiler.
+include modules_gen.cfl
+
+// The modules a module includes, which `corfli add` brings along.
+fn module_needs(string name) -> string[] {
+    if name == "http" {
+        return ["sockets", "hash"]
+    }
+    if name == "protocols" {
+        return ["sockets", "http", "hash"]
+    }
+    string[] none := []
+    return none
+}
+
+// Which of corfli's modules this is (-1: none).
+fn module_index(Module[] all, string name) -> int {
+    for k, m in all {
+        if m.name == name {
+            return k
+        }
+    }
+    return -1
+}
+
+// What a module does: its first line, after the name and ": ".
+fn module_about(Module m) -> string {
+    first := m.texts[0].split("\n")[0]
+    while first.starts_with("/") {
+        first = first.slice(1, first.len)
+    }
+    first = first.trim()
+    i := first.find(": ")
+    if i >= 0 {
+        first = first.slice(i + 2, first.len)
+    }
+    if first.ends_with(".") {
+        first = first.slice(0, first.len - 1)
+    }
+    return first
+}
+
+// Where the project's modules go: modules/ in the folder of the nearest
+// corfli.toml, else in the current folder.
+fn modules_folder() -> string {
+    here := cwd()
+    dir := here
+    while true {
+        if is_file(path_join(dir, "corfli.toml")) {
+            return path_join(dir, "modules")
+        }
+        up := path_parent(dir)
+        if up == "" or up == dir {
+            break
+        }
+        dir = up
+    }
+    return path_join(here, "modules")
+}
+
+fn search_help() -> string {
+    return "Finds modules by their name or by what they do.\n\nUsage: corfli search <word>\n\n  corfli search tab        modules with \"tab\" in their name or description\n  corfli search \"\"         every module\n  corfli add <name>        then copies one into modules/\n"
+}
+
+// The modules a word finds: by name first, then by what they do.
+fn module_search(string word) -> Module[] {
+    w := word.lower()
+    all := builtin_modules()
+    Module[] out := []
+    for rank in 0..3 {
+        for m in all {
+            r := 3
+            if m.name.starts_with(w) {
+                r = 0
+            } else if m.name.contains(w) {
+                r = 1
+            } else if module_about(m).lower().contains(w) {
+                r = 2
+            }
+            if r == rank {
+                out.add(m)
+            }
+        }
+    }
+    return out
+}
+
+priv fn pad_right(string s, int n) -> string {
+    out := s
+    while out.len < n {
+        out += " "
+    }
+    return out
+}
+
+// What `corfli add` without a name prints.
+fn module_list() -> string {
+    s := "Modules that come with corfli (corfli add <name> copies one into modules/):\n\n"
+    for m in builtin_modules() {
+        s += "  " + pad_right(m.name, 10) + " " + module_about(m) + "\n"
+    }
+    s += "\nA folder of your own works too: corfli add path/to/folder\n"
+    return s
+}
+
+// Is `a` a small typo away from `b`?
+fn close_word(string a, string b) -> bool {
+    ac := a.chars()
+    bc := b.chars()
+    int[] prev := []
+    for j in 0..bc.len + 1 {
+        prev.add(j)
+    }
+    for i in 1..ac.len + 1 {
+        int[] cur := [i].repeat(bc.len + 1)
+        for j in 1..bc.len + 1 {
+            same := 1
+            if ac[i - 1] == bc[j - 1] {
+                same = 0
+            }
+            cur[j] = min(min(prev[j] + 1, cur[j - 1] + 1), prev[j - 1] + same)
+        }
+        prev = cur
+    }
+    return prev[bc.len] <= 2
+}
+
+// The files to add for `what`: a module that comes with corfli, or a folder
+// (its .cfl files, the module named after the folder). Gives back the
+// module's name, its files' names and texts, and what's wrong ("": nothing).
+fn module_source(string what) -> (string, string[], string[], string) {
+    all := builtin_modules()
+    string[] none := []
+    k := module_index(all, what)
+    if k >= 0 {
+        return all[k].name, all[k].names, all[k].texts, ""
+    }
+    if is_dir(what) {
+        c := canonical(what)
+        if c == "" {
+            c = what
+        }
+        name := path_name(c)
+        if name == "" {
+            return "", none, none, "can't tell the name of the folder {what}"
+        }
+        names, dirs := list_dir(what)
+        string[] fnames := []
+        for j, n in names {
+            if !dirs[j] and path_ext(n) == "cfl" {
+                fnames.add(n)
+            }
+        }
+        fnames.sort()
+        if !("{name}.cfl" in fnames) {
+            return "", none, none, "{what} has no {name}.cfl, the file a module starts with"
+        }
+        string[] texts := []
+        for n in fnames {
+            texts.add(read_file(path_join(what, n)))
+        }
+        return name, fnames, texts, ""
+    }
+    msg := "there's no module named `{what}`"
+    for m in all {
+        if close_word(m.name, what) {
+            msg += "\n  did you mean `{m.name}`?"
+            break
+        }
+    }
+    msg += "\n  corfli add lists the modules that come with corfli"
+    return "", none, none, msg
+}
+
+// Does modules/<name> still hold exactly what corfli added? 1 yes, 0 no,
+// -1 corfli doesn't know the module, so it can't tell.
+fn module_unchanged(string dir, string name) -> int {
+    all := builtin_modules()
+    k := module_index(all, name)
+    if k < 0 {
+        return -1
+    }
+    names, dirs := list_dir(dir)
+    string[] on_disk := []
+    for n in names {
+        // (out/ is what running its example built, not a change)
+        if n != "out" {
+            on_disk.add(n)
+        }
+    }
+    on_disk.sort()
+    ours := all[k].names
+    ours.sort()
+    if on_disk != ours {
+        return 0
+    }
+    for j, n in all[k].names {
+        p := path_join(dir, n)
+        if !is_file(p) or read_file(p) != all[k].texts[j] {
+            return 0
+        }
+    }
+    return 1
+}

@@ -1,0 +1,564 @@
+// gui's window on Windows: user32 and gdi32, called with win(). Windows'
+// own DefWindowProc runs the window; gui reads what happens from the
+// message queue, and copies its picture in with SetDIBitsToDevice.
+
+include bytes.cfl
+
+struct Win32 {
+    int.long hwnd
+    int.long inst
+    bool tracking
+    byte[] msg
+    byte[] rect
+    int.long brush
+    // resizing done by gui (see win_sizing): the edge held (Windows'
+    // hit-test code, 10 to 17; 0: none), where the mouse was then and the
+    // window's corners then
+    int sizing
+    int size_mx
+    int size_my
+    int size_x0
+    int size_y0
+    int size_x1
+    int size_y1
+}
+
+fn Gui.win_open(mut self) -> bool {
+    inst := unsafe win("GetModuleHandleW", 0)
+    self.win32.inst = inst
+    cls := utf16("CorfliGui")
+    // WNDCLASSEXW (its handles and pointers are pointer-sized)
+    byte[] wc := []
+    put32(wc, 16 + 8 * ptr_size())
+    put32(wc, 0)
+    put_ptr(wc, unsafe win_function("user32.DefWindowProcW"))
+    put32(wc, 0)
+    put32(wc, 0)
+    put_ptr(wc, inst)
+    put_ptr(wc, 0)
+    put_ptr(wc, unsafe win("user32.LoadCursorW", 0, 32512))
+    put_ptr(wc, 0)
+    put_ptr(wc, 0)
+    put_ptr(wc, unsafe memory(cls))
+    put_ptr(wc, 0)
+    // (a second window finds the class there already)
+    unsafe win("user32.RegisterClassExW", unsafe memory(wc))
+    switch self.scaling {
+        case Scaling.sharp:
+            // drawn for the screen's real pixels, so Windows mustn't stretch
+            // it (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            unsafe win("user32.SetProcessDpiAwarenessContext", -4)
+            self.set_scale(int(unsafe win("user32.GetDpiForSystem")) * 100 / 96)
+        default:
+    }
+    // made as big outside as the picture needs inside, where it's asked
+    // to be (CW_USEDEFAULT: where Windows puts it)
+    style := self.win_style()
+    ex := self.win_ex_style()
+    ow := self.win_outer(self.px(self.width), true)
+    oh := self.win_outer(self.px(self.height), false)
+    x := int.long(0x80000000)
+    y := int.long(0x80000000)
+    if self.centered {
+        x = (unsafe win("user32.GetSystemMetrics", 0) - ow) / 2
+        y = (unsafe win("user32.GetSystemMetrics", 1) - oh) / 2
+    } else if self.window_x >= 0 and self.window_y >= 0 {
+        x = self.window_x
+        y = self.window_y
+    }
+    title := utf16(self.title)
+    hwnd := unsafe win("user32.CreateWindowExW", ex, unsafe memory(cls), unsafe memory(title), style, x, y, ow, oh, 0, 0, inst, 0)
+    if hwnd == 0 {
+        self.error = "gui: Windows didn't make the window (error {unsafe win("GetLastError")})"
+        return false
+    }
+    self.win32.hwnd = hwnd
+    switch self.scaling {
+        case Scaling.sharp:
+            // (it may have opened on a screen scaled differently)
+            self.win_dpi_check()
+        default:
+    }
+    byte[] msg := []
+    for k in 0..48 {
+        msg.add(0)
+    }
+    self.win32.msg = msg
+    byte[] rect := []
+    for k in 0..16 {
+        rect.add(0)
+    }
+    self.win32.rect = rect
+    if ex & 0x80000 != 0 {
+        self.win_alpha()
+    }
+    self.win_background()
+    // SW_SHOWMAXIMIZED or SW_SHOW
+    if self.maximized {
+        unsafe win("user32.ShowWindow", hwnd, 3)
+    } else {
+        unsafe win("user32.ShowWindow", hwnd, 5)
+    }
+    return true
+}
+
+// The window's own background (the class brush) in the theme's color:
+// what Windows shows where the window grows while it's being resized,
+// before gui draws there (none would be black).
+fn Gui.win_background(mut self) {
+    c := self.theme.window
+    bgr := (c & 255) << 16 | c & 0xFF00 | c >> 16 & 255
+    brush := unsafe win("gdi32.CreateSolidBrush", bgr)
+    // GCLP_HBRBACKGROUND
+    unsafe win("user32.SetClassLongPtrW", self.win32.hwnd, -10, brush)
+    if self.win32.brush != 0 {
+        unsafe win("gdi32.DeleteObject", self.win32.brush)
+    }
+    self.win32.brush = brush
+}
+
+// The window's width (or height) outside for this much inside.
+fn Gui.win_outer(self, int inner, bool across) -> int.long {
+    byte[] r := []
+    put32(r, 0)
+    put32(r, 0)
+    put32(r, inner)
+    put32(r, inner)
+    switch self.scaling {
+        case Scaling.sharp:
+            unsafe win("user32.AdjustWindowRectExForDpi", unsafe memory(r), self.win_style(), 0, self.win_ex_style(), self.scale * 96 / 100)
+        default:
+            unsafe win("user32.AdjustWindowRectEx", unsafe memory(r), self.win_style(), 0, self.win_ex_style())
+    }
+    if across {
+        return get32s(r, 8) - get32s(r, 0)
+    }
+    return get32s(r, 12) - get32s(r, 4)
+}
+
+// Moving the window with the mouse, as if by its title bar.
+fn Gui.win_drag(mut self) {
+    unsafe win("user32.ReleaseCapture")
+    // WM_NCLBUTTONDOWN on HTCAPTION
+    unsafe win("user32.SendMessageW", self.win32.hwnd, 0xA1, 2, 0)
+}
+
+// WS_POPUP when borderless (and with a sizing frame or a thin border when
+// it only has no title bar), else WS_CAPTION | WS_SYSMENU with the
+// sizing frame unless the size is fixed, and the buttons asked for.
+fn Gui.win_style(self) -> int.long {
+    if self.borderless {
+        return 0x80000000
+    }
+    if !self.title_bar {
+        if self.fixed_size {
+            return 0x80000000 | 0x800000
+        }
+        return 0x80000000 | 0x40000
+    }
+    style := int.long(0xC80000)
+    if !self.fixed_size {
+        style |= 0x40000
+    }
+    if self.minimize_button {
+        style |= 0x20000
+    }
+    if self.maximize_button and !self.fixed_size {
+        style |= 0x10000
+    }
+    return style
+}
+
+// WS_EX_TOPMOST, WS_EX_LAYERED (see-through), WS_EX_TRANSPARENT (clicks
+// go through).
+fn Gui.win_ex_style(self) -> int.long {
+    ex := int.long(0)
+    if self.on_top {
+        ex |= 8
+    }
+    if self.opacity < 1.0 or self.click_through {
+        ex |= 0x80000
+    }
+    if self.click_through {
+        ex |= 0x20
+    }
+    return ex
+}
+
+fn Gui.win_alpha(mut self) {
+    unsafe win("user32.SetLayeredWindowAttributes", self.win32.hwnd, 0, int(self.opacity * 255.0), 2)
+}
+
+// The window options (see Gui) on the open window.
+fn Gui.win_options(mut self) -> bool {
+    h := self.win32.hwnd
+    unsafe win("user32.SetWindowLongPtrW", h, -16, self.win_style() | 0x10000000)
+    ex := self.win_ex_style()
+    unsafe win("user32.SetWindowLongPtrW", h, -20, ex)
+    if ex & 0x80000 != 0 {
+        self.win_alpha()
+    }
+    // the frame redrawn (SWP_FRAMECHANGED), and above the rest or not
+    after := -2
+    if self.on_top {
+        after = -1
+    }
+    return unsafe win("user32.SetWindowPos", h, after, 0, 0, 0, 0, 0x33) != 0
+}
+
+// Draws rows y0 up to y1 of the picture into the window.
+fn Gui.win_show(mut self, int y0, int y1) {
+    rows := y1 - y0
+    byte[] info := []
+    put32(info, 40)
+    put32(info, self.pic_w)
+    put32(info, -rows)
+    put32(info, 1 | 32 << 16)
+    for k in 0..6 {
+        put32(info, 0)
+    }
+    hdc := unsafe win("user32.GetDC", self.win32.hwnd)
+    at := unsafe memory(self.pixels) + 4 * int.long(y0 - self.band_y) * self.pic_w
+    unsafe win("gdi32.SetDIBitsToDevice", hdc, 0, y0, self.pic_w, rows, 0, 0, 0, rows, at, unsafe memory(info), 0)
+    unsafe win("user32.ReleaseDC", self.win32.hwnd, hdc)
+}
+
+// Waits for what happens (up to wait_ms; -1: as long as it takes), then
+// takes in everything that came.
+fn Gui.win_wait(mut self, int wait_ms) {
+    got := false
+    while !self.closed {
+        if unsafe win("user32.PeekMessageW", unsafe memory(self.win32.msg), 0, 0, 0, 1) == 0 {
+            if got {
+                break
+            }
+            // QS_ALLINPUT; INFINITE is 0xFFFFFFFF
+            limit := int.long(wait_ms)
+            if wait_ms < 0 {
+                limit = 0xFFFFFFFF
+            }
+            if unsafe win("user32.MsgWaitForMultipleObjects", 0, 0, 0, limit, 0x4FF) == 258 {
+                break
+            }
+            continue
+        }
+        got = true
+        if self.win_message() {
+            unsafe win("user32.TranslateMessage", unsafe memory(self.win32.msg))
+            unsafe win("user32.DispatchMessageW", unsafe memory(self.win32.msg))
+        }
+        if unsafe win("user32.IsWindow", self.win32.hwnd) == 0 {
+            self.closed = true
+            return
+        }
+    }
+    if !self.closed {
+        self.win_size()
+    }
+}
+
+// A new size? (One outside the limits goes back inside them.)
+fn Gui.win_size(mut self) {
+    switch self.scaling {
+        case Scaling.sharp:
+            self.win_dpi_check()
+        default:
+    }
+    unsafe win("user32.GetClientRect", self.win32.hwnd, unsafe memory(self.win32.rect))
+    w := int(get32s(self.win32.rect, 8))
+    h := int(get32s(self.win32.rect, 12))
+    if w <= 0 or h <= 0 {
+        // (minimized)
+        return
+    }
+    // (the limits are in gui's pixels)
+    if self.size_limited(self.unpx(w), self.unpx(h)) and unsafe win("user32.IsZoomed", self.win32.hwnd) == 0 {
+        if self.min_width > 0 {
+            w = max(w, self.px(self.min_width))
+        }
+        if self.min_height > 0 {
+            h = max(h, self.px(self.min_height))
+        }
+        if self.max_width > 0 {
+            w = min(w, self.px(self.max_width))
+        }
+        if self.max_height > 0 {
+            h = min(h, self.px(self.max_height))
+        }
+        // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        unsafe win("user32.SetWindowPos", self.win32.hwnd, 0, 0, 0, self.win_outer(w, true), self.win_outer(h, false), 0x16)
+    }
+    if w != self.pic_w or h != self.pic_h {
+        self.resized(w, h)
+    }
+}
+
+// The window's screen is scaled differently now (it moved to another one,
+// or the setting changed): drawn for the new scale, and as big as before
+// in gui's pixels.
+fn Gui.win_dpi_check(mut self) {
+    pct := int(unsafe win("user32.GetDpiForWindow", self.win32.hwnd)) * 100 / 96
+    if pct == self.scale or pct < 50 {
+        return
+    }
+    w := self.width
+    h := self.height
+    self.set_scale(pct)
+    // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+    unsafe win("user32.SetWindowPos", self.win32.hwnd, 0, 0, 0, self.win_outer(self.px(w), true), self.win_outer(self.px(h), false), 0x16)
+    self.resized(self.px(w), self.px(h))
+}
+
+// Takes in a message; true when Windows should have it too.
+fn Gui.win_message(mut self) -> bool {
+    // MSG: hwnd, message, wParam, lParam (pointer-sized), time, pt
+    w := ptr_size()
+    m := get32(self.win32.msg, w)
+    wp := get_ptr(self.win32.msg, 2 * w)
+    lp := get_ptr(self.win32.msg, 3 * w)
+    x := s16(int(lp & 0xFFFF))
+    y := s16(int(lp >> 16 & 0xFFFF))
+    switch self.scaling {
+        case Scaling.sharp:
+            // the mouse in gui's pixels (not for a press on the frame, or
+            // the wheel: their places are on the screen)
+            if self.scale != 100 and m != 0xA1 and m != 0x20A {
+                x = self.unpx(x)
+                y = self.unpx(y)
+            }
+        default:
+    }
+    if self.win32.sizing != 0 {
+        // being resized: the mouse is gui's until the button is let go
+        if m == 0x200 or m == 0x202 {
+            self.win_sizing()
+            held := wp & 1 != 0 and unsafe win("user32.GetCapture") == self.win32.hwnd
+            if m == 0x202 or !held {
+                self.win32.sizing = 0
+                unsafe win("user32.ReleaseCapture")
+            }
+            return false
+        }
+    }
+    switch m {
+        case 0xA1:
+            // WM_NCLBUTTONDOWN on an edge or corner: gui resizes the window
+            // itself, drawing it as it goes (Windows' own resizing runs a
+            // loop of its own until the mouse is let go, and gui can't draw
+            // during it: what it uncovers would stay empty)
+            if wp >= 10 and wp <= 17 {
+                unsafe win("user32.GetWindowRect", self.win32.hwnd, unsafe memory(self.win32.rect))
+                self.win32.size_x0 = int(get32s(self.win32.rect, 0))
+                self.win32.size_y0 = int(get32s(self.win32.rect, 4))
+                self.win32.size_x1 = int(get32s(self.win32.rect, 8))
+                self.win32.size_y1 = int(get32s(self.win32.rect, 12))
+                self.win32.size_mx = x
+                self.win32.size_my = y
+                self.win32.sizing = int(wp)
+                unsafe win("user32.SetCapture", self.win32.hwnd)
+                self.win_size_cursor()
+                return false
+            }
+        case 0x200:
+            if !self.win32.tracking {
+                // to hear when the mouse leaves (WM_MOUSELEAVE)
+                // TRACKMOUSEEVENT (TME_LEAVE)
+                byte[] t := []
+                put32(t, 8 + 2 * ptr_size())
+                put32(t, 2)
+                put_ptr(t, self.win32.hwnd)
+                put_ptr(t, 0)
+                unsafe win("user32.TrackMouseEvent", unsafe memory(t))
+                self.win32.tracking = true
+            }
+            self.mouse_move(x, y)
+        case 0x201:
+            unsafe win("user32.SetCapture", self.win32.hwnd)
+            self.mouse_move(x, y)
+            self.mouse_button(true)
+        case 0x202:
+            unsafe win("user32.ReleaseCapture")
+            self.mouse_move(x, y)
+            self.mouse_button(false)
+        case 0x2A3:
+            self.win32.tracking = false
+            self.mouse_left()
+        case 0x20A:
+            // WM_MOUSEWHEEL: 120 a notch, away from you positive; where the
+            // mouse is comes on the screen
+            byte[] pt := []
+            put32(pt, x)
+            put32(pt, y)
+            unsafe win("user32.ScreenToClient", self.win32.hwnd, unsafe memory(pt))
+            self.mouse_move(self.unpx(int(get32s(pt, 0))), self.unpx(int(get32s(pt, 4))))
+            self.wheel(-s16(int(wp >> 16 & 0xFFFF)))
+        case 0x0F:
+            // uncovered: drawn again by gui, and marked done here, so
+            // Windows doesn't first fill it with the background
+            unsafe win("user32.GetUpdateRect", self.win32.hwnd, unsafe memory(self.win32.rect), 0)
+            self.mark_px(int(get32s(self.win32.rect, 0)), int(get32s(self.win32.rect, 4)), int(get32s(self.win32.rect, 8)), int(get32s(self.win32.rect, 12)))
+            unsafe win("user32.ValidateRect", self.win32.hwnd, 0)
+            return false
+        case 0x102:
+            // (letters typed with Ctrl come as control codes: not text)
+            if wp >= 32 and (wp < 0xD800 or wp > 0xDFFF) and wp != 127 {
+                self.key_pressed("{char(int(wp))}")
+            }
+        case 0x100:
+            vk := int(wp)
+            ctrl := unsafe win("user32.GetKeyState", 0x11) & 0x8000 != 0
+            shift := unsafe win("user32.GetKeyState", 0x10) & 0x8000 != 0
+            if ctrl and vk >= 0x41 and vk <= 0x5A {
+                self.key_pressed("ctrl+{char(vk + 32)}")
+            } else {
+                self.key_pressed(key_name(win_key(vk), ctrl, shift))
+            }
+    }
+    return true
+}
+
+// The window resized to where the mouse is now (the message's own place
+// on the screen), inside the size limits, and drawn at once.
+fn Gui.win_sizing(mut self) {
+    edge := self.win32.sizing
+    w := ptr_size()
+    dx := int(get32s(self.win32.msg, 4 * w + 4)) - self.win32.size_mx
+    dy := int(get32s(self.win32.msg, 4 * w + 8)) - self.win32.size_my
+    x0 := self.win32.size_x0
+    y0 := self.win32.size_y0
+    x1 := self.win32.size_x1
+    y1 := self.win32.size_y1
+    // HTLEFT 10, HTRIGHT 11, HTTOP 12, HTTOPLEFT 13, HTTOPRIGHT 14,
+    // HTBOTTOM 15, HTBOTTOMLEFT 16, HTBOTTOMRIGHT 17
+    left := edge == 10 or edge == 13 or edge == 16
+    top := edge >= 12 and edge <= 14
+    if left {
+        x0 += dx
+    } else if edge != 12 and edge != 15 {
+        x1 += dx
+    }
+    if top {
+        y0 += dy
+    } else if edge >= 15 {
+        y1 += dy
+    }
+    // the inside size, kept between the limits (and what Windows allows)
+    fw := self.win_outer(0, true)
+    fh := self.win_outer(0, false)
+    w := max(x1 - x0 - fw, max(self.px(self.min_width), int(unsafe win("user32.GetSystemMetrics", 34)) - fw))
+    h := max(y1 - y0 - fh, max(self.px(self.min_height), int(unsafe win("user32.GetSystemMetrics", 35)) - fh))
+    if self.max_width > 0 {
+        w = min(w, self.px(self.max_width))
+    }
+    if self.max_height > 0 {
+        h = min(h, self.px(self.max_height))
+    }
+    if left {
+        x0 = x1 - w - fw
+    } else {
+        x1 = x0 + w + fw
+    }
+    if top {
+        y0 = y1 - h - fh
+    } else {
+        y1 = y0 + h + fh
+    }
+    // SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS (all of it is drawn)
+    unsafe win("user32.SetWindowPos", self.win32.hwnd, 0, x0, y0, x1 - x0, y1 - y0, 0x114)
+    self.win_size_cursor()
+    self.win_size()
+    self.draw()
+}
+
+// The arrows for the edge being dragged (they'd turn back into the plain
+// pointer otherwise, as the mouse is held by gui).
+fn Gui.win_size_cursor(mut self) {
+    edge := self.win32.sizing
+    // IDC_SIZEWE, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZENESW
+    id := 32644
+    if edge == 12 or edge == 15 {
+        id = 32645
+    } else if edge == 13 or edge == 17 {
+        id = 32642
+    } else if edge == 14 or edge == 16 {
+        id = 32643
+    }
+    unsafe win("user32.SetCursor", unsafe win("user32.LoadCursorW", 0, id))
+}
+
+// Text onto the clipboard (CF_UNICODETEXT, in memory Windows takes over).
+fn Gui.win_copy(mut self, string text) {
+    data := utf16(text)
+    if unsafe win("user32.OpenClipboard", self.win32.hwnd) == 0 {
+        return
+    }
+    unsafe win("user32.EmptyClipboard")
+    // GMEM_MOVEABLE
+    h := unsafe win("GlobalAlloc", 2, data.len)
+    if h != 0 {
+        at := unsafe win("GlobalLock", h)
+        unsafe win("RtlMoveMemory", at, unsafe memory(data), data.len)
+        unsafe win("GlobalUnlock", h)
+        if unsafe win("user32.SetClipboardData", 13, h) == 0 {
+            unsafe win("GlobalFree", h)
+        }
+    }
+    unsafe win("user32.CloseClipboard")
+}
+
+// The text on the clipboard ("" if there's none).
+fn Gui.win_paste(mut self) -> string {
+    if unsafe win("user32.OpenClipboard", self.win32.hwnd) == 0 {
+        return ""
+    }
+    out := ""
+    h := unsafe win("user32.GetClipboardData", 13)
+    if h != 0 {
+        at := unsafe win("GlobalLock", h)
+        if at != 0 {
+            n := unsafe win("lstrlenW", at)
+            byte[] b := [0].repeat(int(2 * n))
+            unsafe win("RtlMoveMemory", unsafe memory(b), at, 2 * n)
+            out = from_utf16(b)
+            unsafe win("GlobalUnlock", h)
+        }
+    }
+    unsafe win("user32.CloseClipboard")
+    return out
+}
+
+// Keys that don't type a letter (letters come with WM_CHAR).
+fn win_key(int vk) -> string {
+    switch vk {
+        case 0x0D:
+            return "enter"
+        case 0x08:
+            return "backspace"
+        case 0x09:
+            return "tab"
+        case 0x1B:
+            return "escape"
+        case 0x2E:
+            return "delete"
+        case 0x24:
+            return "home"
+        case 0x23:
+            return "end"
+        case 0x25:
+            return "left"
+        case 0x26:
+            return "up"
+        case 0x27:
+            return "right"
+        case 0x28:
+            return "down"
+        case 0x21:
+            return "pageup"
+        case 0x22:
+            return "pagedown"
+    }
+    if vk >= 0x70 and vk <= 0x7B {
+        return "f{vk - 0x70 + 1}"
+    }
+    return ""
+}

@@ -1,0 +1,42 @@
+// s += f(): s is read before f runs, so when f can change s (s is a
+// global f writes, or a mut parameter that may be one) the old text must
+// not be appended to in place: f may have freed its block already
+string g := "start"
+string keep := ""
+
+fn f() -> string {
+    g += "x".repeat(200)
+    keep = "QQQQQ" + "{g.len}"
+    return "y"
+}
+
+fn through(mut string w) {
+    w += f()
+}
+
+fn pure(int n) -> string {
+    return "<{n}>"
+}
+
+fn main_part() {
+    g = "abcde" + "{1}"
+    g += f()
+    print(g, keep)
+    g = "abcde" + "{2}"
+    g = g + f()
+    print(g, keep)
+    g = "abcde" + "{3}"
+    g += "{f()}-{f()}"
+    print(g, keep)
+    g = "abcde" + "{4}"
+    through(g)
+    print(g, keep)
+    // calls that leave g alone still add in place
+    g = ""
+    for i in 0..5 {
+        g += pure(i)
+    }
+    print(g)
+}
+
+main_part()

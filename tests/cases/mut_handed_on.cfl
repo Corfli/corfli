@@ -1,0 +1,142 @@
+// mut parameters handed on, recursion, tasks that change the global while
+// a function with a mut parameter waits, a try inside, several globals
+enum Shape {
+    Dot
+    Circle(int)
+    Rect(int, int)
+}
+struct Pt {
+    int x
+    int y
+}
+int ga := 1
+int gb := 2
+string gs := "s"
+Shape gsh := Shape.Dot
+int? gopt := none
+byte gbyte := 250
+Pt[] gpts := [Pt(x = 1, y = 1)]
+
+fn bump_all() {
+    ga += 10
+    gb += 20
+    gs += "!"
+    gsh = Shape.Rect(2, 3)
+    gopt = 5
+    gbyte += 3
+    gpts.add(Pt(x = 9))
+}
+
+fn inner(mut int x) {
+    x += 1
+    bump_all()
+    x += 1
+}
+fn outer(mut int x) {
+    x += 100
+    inner(x)
+    print("outer sees", x, ga, gb)
+}
+fn two(mut int x, mut int y) {
+    x += 1
+    y += 1
+    bump_all()
+    print("two", x, y, ga, gb)
+}
+fn down(mut int x, int n) {
+    if n == 0 {
+        bump_all()
+        return
+    }
+    x += 1
+    down(x, n - 1)
+    x *= 2
+}
+fn shapes(mut Shape s) {
+    s = Shape.Circle(4)
+    bump_all()
+    switch s {
+        case Circle(r): print("circle", r)
+        case Rect(w, h): print("rect", w, h)
+        default: print("dot")
+    }
+}
+fn opts(mut int? o) {
+    o = 1
+    bump_all()
+    print("opt", o)
+    o = none
+}
+fn bytes(mut byte b) {
+    b += 10
+    bump_all()
+    b += 1
+}
+fn points(mut Pt[] ps) {
+    ps[0].x += 5
+    bump_all()
+    ps[0].y += 5
+    print(ps.len)
+}
+fn risky(mut int x) -> int {
+    x += 1
+    if x > 0 {
+        fail("risky")
+    }
+    return x
+}
+fn tries(mut int x) {
+    r := try risky(x)
+    print("tries", r, x, ga)
+    x += 1
+}
+fn local_root() -> int {
+    v := 5
+    outer(v)
+    print("local", v)
+    two(v, ga)
+    print("local", v, ga)
+    tries(v)
+    print("local", v)
+    return 0
+}
+
+outer(ga)
+print(ga, gb)
+two(ga, gb)
+print(ga, gb)
+two(gb, ga)
+print(ga, gb)
+down(ga, 3)
+print(ga)
+shapes(gsh)
+print(gsh)
+opts(gopt)
+print(gopt)
+bytes(gbyte)
+print(gbyte)
+points(gpts)
+print(gpts)
+tries(ga)
+print(ga)
+local_root()
+
+// tasks change the global while a function with a mut parameter waits
+int counter := 0
+async fn ticker(int n) -> int {
+    for i in 0..n {
+        counter += 1000
+        wait(1)
+    }
+    return n
+}
+fn slow(mut int c) {
+    c += 1
+    wait(50)
+    print("slow sees", c, counter)
+    c += 1
+}
+t := ticker(3)
+slow(counter)
+await t
+print(counter)

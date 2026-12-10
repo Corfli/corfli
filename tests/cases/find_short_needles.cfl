@@ -1,0 +1,24 @@
+// find, contains, replace and split with needles of every length (1 and 2
+// bytes, up to 16 as words, longer), many near misses
+string[] hs := ["ababbbbaaabaaaaaaababaabaaaaaaaabbaaaaaaaaaaaabbbaabaaaaaaaaaaaabbabbb", "aaaaabaaaabaaaab", "aabaaabaaababaaa", "ababaaabbaaaaaaabbaaaabbaabaaaa", "abbaaabaabbaaabbaaabaaabaaaaabbabaaaaaaaaaaababaabbaaaaaaaaababaaaaaabbbaaabbbaaabbbaaabbaababaabaabaaabbbaaababaaabaaababaaaaabab", "baabbbbaabbbabaaababbaababbaaaaaaaaaaabaaaaabbabaabaaaaaaabbaabbaaabbabaaaaabbbaaaababaaabaabaaaabbbaabbaaaaaaabaaabbabaaaaaaaaaaa", "", "b", "aaaaaaaabbaaaaaaaabaaababbbbaaaaabbababbaaaabbbaaaabababbaaaabbbbbbaaa", "bbaaaaaabababaaaa", "bbaabaabbaabaaaabaabaaabaaaaabb", "b", "ab", "aabaaaabaabababaaabbababaaaaabb", "aabaaabaabbbbabbbaaabaaabaaaaba", "ab", "", "aabbaaabbaaaaaaababbaaaababaabaaabbaaaaabbaaaabababaababbabaaaaaaaaaaaabaaaaabaaaaaaabaaaaaabaaaaabaaaaaaaababaaaabaaababaaabababa", "ababaaaaaabbaaaabaabbabaaaaabaaaabbbaabaaaaaababaaaaaaaaabaaaabbbaabaa", "aababababaabaaab", "bbabaabaabaaaaaaa", "aabaaabaabbaaaab", "abaaa", "a", "aabaababaaabbabab", "aaabaaaaaaaabaaaa", "bbaaaaaaaabaabaaaaaaaabbabaabbabbaaaaaaa", "aabaaaababaabaaaabaaaabaabaaaaa", "aabbaaaaababaaa", "aa", "aaaaaabaaaababbaaabaabbbbaaaaba", "abababbbaabbbbabaaababbaaaaaaabbbaaaabaaaabaabbbbbaabaaaabaaabaaabbabb", "aaabbbbaaaaaaaba", "ab", "aababbbbbbaaaaabb", "aaaab", "aaaaaabbbbaaaaba", "babaaaabaaaabaabbaaaabaaaaaabababaabbbbaaaaaaaaaabbaaabaaaabaabaaaabaabbaaaaabaaaaaabbabaaaaabaaaaaabbaaaabaaabaaaaaaaaaaaaabaabaa", "aaaab", "a", "babaaaababbbbbbaaaabaaaaaaaaaaaaaaaaaaaaaabbaaaaabaaaaababaabaaaaaabaa", "aa", "abaaaaabbbaaaab", "aaaabbaabaaababaa", "abbaa", "", "aabbb", "aabaa", "aabaaaabaabbabbba", "aabbabaababbaabab", "aaaaaaabbabaaaba", "a", "aa", "aaabaaaabaaabab", "baababababaaaab", "abbaabaaabbbabbabbababbbaaabaabbbbabbaaaaaaaaaabbaaaabaaabaaaaaabaabbb", "aaaaabbabaaaaabab", "ababaabaaabaaaaabaabbbaabaaaababaabaabab", "aaaaaaabaaaaaaa", "aa", "the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog the quick brown fox jumps over the lazy dog ", "שלום עולם שלום", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"]
+string[] ns := ["babbaabababbabbaa", "aaaabbabbbbaaabaa", "aaba", "bbbbbabbbbaaababaaaa", "abbbababbbaa", "abb", "bbbababbbbab", "aaababbbbbbb", "aababbbaaabaaaaa", "babbabaaaabb", "baabbabaa", "abaaa", "a", "bbbbaab", "aabaabaabaaabaababab", "aabaa", "bb", "ba", "bab", "aabbbaabbaaababba", "baaabaabbaba", "aabb", "bbb", "bb", "baabbaab", "the", "fox", "dog ", "שלום", "ם ע", "aaaab", "aaaaaaaaaaaaaaaaab", "lazy dog the"]
+int.long sum := 0
+for h in hs {
+    line := ""
+    for n in ns {
+        f := h.find(n)
+        c := 0
+        if h.contains(n) {
+            c = 1
+        }
+        r := h.replace(n, "<>")
+        sp := 0
+        if n.len > 0 {
+            sp = h.split(n).len
+        }
+        line += "{f}/{c}/{r.len}/{sp} "
+        sum += r.len
+    }
+    print(line)
+}
+print(sum, "a,b,,c".split(","), "x--y--".split("--"), "abcabc".replace("bc", "X"), "aXbXc".replace("X", "long one"))

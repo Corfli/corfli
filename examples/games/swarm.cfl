@@ -1,0 +1,202 @@
+// Swarm: shoot the wasps before they land. The arrow keys (or A and D)
+// move, space shoots, enter starts over. Every wave is faster.
+include modules/corgame
+
+const COLS := 9
+const ROWS := 4
+
+struct Shot {
+    double x
+    double y
+    bool mine
+}
+
+g := game_open(240, 200, "Swarm", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+// a wasp, wings up and wings down
+tints := [-1, rgb(250, 205, 70), rgb(40, 36, 30), rgb(190, 215, 240), rgb(255, 255, 255)]
+bug := sprite([
+    "w...yyy...w",
+    "ww.yoyoy.ww",
+    "wwwyyyyywww",
+    ".wwkkkkkww.",
+    "...yyyyy...",
+    "...kkkkk...",
+    "....yyy....",
+    ".....y.....",
+], ".ykwo", tints)
+bug2 := sprite([
+    "....yyy....",
+    "...yoyoy...",
+    ".wwyyyyyww.",
+    "wwwkkkkkwww",
+    "ww.yyyyy.ww",
+    "w..kkkkk..w",
+    "....yyy....",
+    ".....y.....",
+], ".ykwo", tints)
+
+bool[] bugs := []
+Shot[] shots := []
+ox := 20.0
+oy := 24.0
+dir := 1.0
+px := 112.0
+lives := 3
+score := 0
+best := 0
+wave := 1
+left := 0
+cool := 0.0
+fire := 1.0
+
+fn new_wave() {
+    bugs := [true].repeat(COLS * ROWS)
+    left = COLS * ROWS
+    ox = 20.0
+    oy = 24.0
+    dir = 1.0
+    fire = 1.0
+    shots.clear()
+}
+
+fn reset() {
+    lives = 3
+    score = 0
+    wave = 1
+    px = 112.0
+    new_wave()
+}
+reset()
+
+while g.running() {
+    over := lives <= 0
+    if over and g.pressed("enter") {
+        reset()
+    }
+    if !over {
+        if g.key("left") or g.key("a") {
+            px -= 150 * g.dt
+        }
+        if g.key("right") or g.key("d") {
+            px += 150 * g.dt
+        }
+        px = max(4.0, min(px, 223.0))
+        cool -= g.dt
+        if g.key("space") and cool <= 0 {
+            cool = 0.35
+            shots.add(Shot(x = px + 6, y = 176.0, mine = true))
+        }
+
+        // the swarm goes sideways, and a step down at each edge
+        lo := COLS
+        hi := -1
+        low := -1
+        for b in 0..bugs.len {
+            if bugs[b] {
+                lo = min(lo, b % COLS)
+                hi = max(hi, b % COLS)
+                low = max(low, b / COLS)
+            }
+        }
+        ox += dir * (12.0 + wave * 4 + (COLS * ROWS - left) * 1.2) * g.dt
+        if (dir > 0 and ox + hi * 20 + 11 > 236) or (dir < 0 and ox + lo * 20 < 4) {
+            dir = -dir
+            oy += 6
+        }
+        if oy + low * 14 + 8 >= 174 {
+            lives = 0
+        }
+        fire -= g.dt
+        if fire <= 0 and left > 0 {
+            fire = max(0.25, 1.1 - wave * 0.1)
+            pick := random(0, bugs.len - 1)
+            while !bugs[pick] {
+                pick = (pick + 1) % bugs.len
+            }
+            shots.add(Shot(x = ox + (pick % COLS) * 20 + 5, y = oy + (pick / COLS) * 14 + 8, mine = false))
+        }
+
+        n := 0
+        while n < shots.len {
+            s := shots[n]
+            gone := false
+            if s.mine {
+                shots[n].y -= 220 * g.dt
+                for b in 0..bugs.len {
+                    bx := ox + (b % COLS) * 20
+                    by := oy + (b / COLS) * 14
+                    if bugs[b] and !gone and s.x >= bx - 1 and s.x <= bx + 11 and s.y >= by and s.y <= by + 9 {
+                        bugs[b] = false
+                        left--
+                        score += 10
+                        gone = true
+                    }
+                }
+                if s.y < 0 {
+                    gone = true
+                }
+            } else {
+                shots[n].y += 110 * g.dt
+                if s.y > 174 and s.y < 186 and s.x >= px and s.x <= px + 13 {
+                    lives--
+                    gone = true
+                }
+                if s.y > 200 {
+                    gone = true
+                }
+            }
+            if gone {
+                shots.remove(n)
+            } else {
+                n++
+            }
+        }
+        best = max(best, score)
+        if left == 0 {
+            wave++
+            new_wave()
+        }
+    }
+
+    g.fill(rgb(10, 12, 22))
+    for b in 0..bugs.len {
+        if bugs[b] {
+            bx := int(ox) + (b % COLS) * 20
+            by := int(oy) + (b / COLS) * 14
+            if (g.frame / 12 + b / COLS) % 2 == 0 {
+                g.draw(bug, bx, by)
+            } else {
+                g.draw(bug2, bx, by)
+            }
+        }
+    }
+    for s in shots {
+        if s.mine {
+            g.rect(int(s.x), int(s.y), 2, 6, rgb(255, 240, 150))
+        } else {
+            g.rect(int(s.x), int(s.y), 2, 5, rgb(255, 110, 110))
+        }
+    }
+    if !over {
+        g.rect(int(px), 182, 14, 5, rgb(110, 190, 255))
+        g.rect(int(px) + 5, 177, 4, 5, rgb(170, 220, 255))
+    }
+    g.rect(0, 190, 240, 1, rgb(50, 60, 90))
+    g.text("score {score}", 4, 2, rgb(230, 230, 240))
+    g.text("wave {wave}", 100, 2, rgb(150, 160, 190))
+    g.text("best {best}", 170, 2, rgb(130, 135, 165))
+    for k in 0..lives {
+        g.rect(4 + k * 10, 193, 7, 4, rgb(110, 190, 255))
+    }
+    if over {
+        g.text("they landed", 120 - text_width("they landed", 2) / 2, 80, rgb(255, 130, 110), 2)
+        g.text("enter: again", 84, 110, rgb(150, 155, 180))
+    }
+    g.show()
+    g.tick(60)
+}

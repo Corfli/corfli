@@ -1,0 +1,13 @@
+fn divmod(int a, int b) -> (int, int) {
+    return a / b, a % b
+}
+fn named(int i) -> (string, int) {
+    return "n{i % 10}", i
+}
+total := 0
+for i in 1..3000000 {
+    q, r := divmod(i, 7)
+    s, k := named(i)
+    total += q + r + s.len + k % 3
+}
+print(total)

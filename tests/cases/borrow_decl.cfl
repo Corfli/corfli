@@ -1,0 +1,83 @@
+// `x := path` borrows instead of copying only when nothing could change
+// either side; every case here must print what a copy would
+struct Box {
+    int[] xs
+    string name
+    int n
+}
+fn Box.sum(self) -> int {
+    t := self.xs
+    s := 0
+    for v in t {
+        s += v
+    }
+    return s
+}
+fn Box.grow(mut self) -> int {
+    t := self.xs
+    self.xs.add(99)
+    self.xs[0] = -1
+    return t[0] + t.len
+}
+fn Box.rename(mut self) -> string {
+    old := self.name
+    self.name = "changed"
+    return old
+}
+fn Box.poke(mut self) {
+    self.xs[0] = 1000
+}
+fn Box.via_call(mut self) -> int {
+    t := self.xs
+    self.poke()
+    return t[0]
+}
+b := Box(xs = [1, 2, 3], name = "first")
+print(b.sum(), b.grow(), b.xs, b.rename(), b.name)
+print(b.via_call(), b.xs[0])
+// a local list: borrowed while untouched, copied when changed after
+xs := [10, 20, 30]
+row := xs
+print(row, row.len)
+ys := [1, 2]
+keep := ys
+ys.add(3)
+ys[0] = 7
+print(keep, ys)
+// a list's item, then the list grows (it may move)
+grid := [[1, 2], [3, 4]]
+first := grid[0]
+for i in 0..100 {
+    grid.add([i])
+}
+grid[0][0] = 555
+print(first, grid[0], grid.len)
+// changing the copy
+zs := [5, 6]
+mine := zs
+mine.add(7)
+print(zs, mine)
+// strings
+word := "hello"
+w2 := word
+word = word + "!"
+print(w2, word)
+// a struct held by another
+struct Outer {
+    Box inner
+}
+o := Outer(inner = Box(xs = [4], name = "in"))
+ib := o.inner
+o.inner.xs.add(5)
+print(ib.xs, o.inner.xs)
+// a global changed by a call while borrowed
+int[] g := [1, 2, 3]
+fn bump() {
+    g[0] = 100
+}
+fn read_g() -> int {
+    gt := g
+    bump()
+    return gt[0]
+}
+print(read_g(), g[0])

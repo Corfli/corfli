@@ -1,0 +1,4078 @@
+// The WebAssembly target (wasm.rs): `corfli build --wasm` turns a checked
+// program into a .wasm module, run by the small JavaScript runtime in
+// wasm_rt.js (in a browser, or with Node).
+//
+// Numbers are wasm's own (i32, i64, f64) and arithmetic is done in wasm.
+// Strings, lists, structs and optionals are values of the runtime's
+// (externref): a string is a JavaScript string, a list or a struct an array.
+// The runtime's garbage collector frees them, so nothing here tracks who owns
+// what; a list or struct is copied where Corfli copies it (`b := a`), which
+// keeps every variable its own value.
+//
+// A `mut` parameter works like the native targets' (which pass the
+// variable's address). Given a global (or a mut parameter that is one), the
+// function is made for that global and works on it where it is, so whatever
+// else changes the global meanwhile is seen both ways. Given a local, which
+// nothing else can reach, it goes in as a value and comes back as one more
+// result of the call (wasm functions can give back several), stored into the
+// caller's variable again; an error that a try catches hands it back too
+// (see hand_back). An error is a JavaScript exception thrown by the runtime;
+// `try` catches it with wasm's catch_all.
+//
+// Not in this target yet: key(), term, the gui module and `unsafe` calls to
+// the system. Threads run one after the other (they share nothing, so the
+// results are the same).
+//
+// The code of a function is a list of words: an instruction's kind in the
+// low byte and the number it takes above it; a 64-bit constant is the word
+// after its instruction, and a jump table's targets follow it.
+include wasm_susp.cfl
+include image.cfl
+
+// The JavaScript that runs a wasm program (written next to it).
+const WASM_RT := embed_file("wasm_rt.js")
+
+const WT_I32 := 0x7F
+const WT_I64 := 0x7E
+const WT_F64 := 0x7C
+const WT_REF := 0x6F
+
+const W_OP := 1
+const W_I32 := 2
+// (the value is the next word)
+const W_I64 := 3
+// (its bits are the next word)
+const W_F64 := 4
+const W_LGET := 5
+const W_LSET := 6
+const W_LTEE := 7
+const W_GGET := 8
+const W_GSET := 9
+const W_CALLRT := 10
+const W_CALLFN := 11
+// block / if with a result type (0x40: none)
+const W_BLOCK := 12
+const W_LOOP := 13
+const W_IF := 14
+const W_TRY := 15
+const W_ELSE := 16
+const W_CATCHALL := 17
+const W_END := 18
+const W_BR := 19
+const W_BRIF := 20
+const W_RETURN := 21
+const W_UNREACH := 22
+const W_DROP := 23
+const W_REFNULL := 24
+const W_REFISNULL := 25
+const W_SELECT := 26
+// in a state machine: back to its top, to run the state just set (the
+// number: how many blocks are open around this, in its state)
+const W_DISPATCH := 27
+// how many targets; they follow, then the other one
+const W_TABLE := 28
+// the global that says whether the program is pausing or going on
+const W_MODEGET := 29
+// every variable of the function to the runtime, and back
+const W_SAVE := 30
+const W_RESTORE := 31
+// rethrow what the catch_all around it caught (the number: how deep)
+const W_RETHROW := 32
+// (until finish_hands) a call that may get mut parameters back from an
+// error, to function slot n; and in its catch, one of them (parameter n):
+// the next two words read it
+const W_HANDS := 33
+const W_XREAD := 34
+// get and set xfer global n (see WMod.xfer_of)
+const W_XGET := 35
+const W_XSET := 36
+
+const LB_OTHER := 0
+const LB_BREAK := 1
+const LB_CONT := 2
+
+fn ww(int kind, int.long arg) -> int.long {
+    return int.long(kind) | (arg << 8)
+}
+
+// How many words the instruction at code[k] takes.
+fn wlen(int.long[] code, int k) -> int {
+    kind := int(code[k] & 255)
+    if kind == W_I64 or kind == W_F64 {
+        return 2
+    }
+    if kind == W_TABLE {
+        return 2 + int(code[k] >> 8)
+    }
+    return 1
+}
+
+fn wt_none() -> int[] {
+    int[] none := []
+    return none
+}
+
+// A type's wasm value type (0: none).
+fn wvt(int t) -> int {
+    if t == T_VOID or t == T_NEVER {
+        return 0
+    }
+    if t == T_STR or ty_is_list(t) or ty_is_struct(t) or ty_is_task(t) {
+        return WT_REF
+    }
+    if t == T_I64 or t == T_U64 or t == T_ADDR {
+        return WT_I64
+    }
+    if t == T_F64 {
+        return WT_F64
+    }
+    return WT_I32
+}
+
+fn wvt0(int t) -> int {
+    v := wvt(t)
+    if v == 0 {
+        return WT_I32
+    }
+    return v
+}
+
+fn wheap(int t) -> bool {
+    return ty_is_list(t) or ty_is_struct(t)
+}
+
+fn w_ref_kind(int t) -> bool {
+    return t == T_STR or ty_is_list(t) or ty_is_struct(t) or ty_is_task(t)
+}
+
+// A list item that is a plain number in the runtime's lists as it is in
+// wasm (an int, a short, a byte, a char, an enum: 1; a double: 2), read with
+// an index that is 32 bits (0: neither).
+fn plain_item(int item, int index) -> int {
+    if !(index == T_I32 or index == T_I16 or index == T_U8 or index == T_U16) {
+        return 0
+    }
+    if item == T_I32 or item == T_I16 or item == T_U8 or item == T_U16 or item == T_CHAR or ty_is_enum(item) {
+        return 1
+    }
+    if item == T_F64 {
+        return 2
+    }
+    return 0
+}
+
+// An index as the program wrote it: the checker widens every index to 64
+// bits, which a call out of wasm pays for; a 32-bit one goes as it is.
+fn narrow_index(TExpr i) -> TExpr {
+    switch i.kind {
+        case Cast(inner):
+            if inner.ty == T_I32 or inner.ty == T_I16 or inner.ty == T_U8 or inner.ty == T_U16 {
+                return inner
+            }
+        default:
+    }
+    return i
+}
+
+// A value made fresh by the expression (nobody else holds it).
+fn w_is_temp(TExpr e) -> bool {
+    switch e.kind {
+        case Index(l, i): return w_is_temp(l)
+        case Field(l, i): return w_is_temp(l)
+        case OptValue(l): return w_is_temp(l)
+        case Take(p): return true
+        case TakeField(p, s, i): return true
+        case ListLit(xs): return true
+        case StructNew(id, xs): return true
+        case Call(f, args): return true
+        case Method(m, args): return true
+        case AwaitAll(p): return true
+        case Await(p): return true
+        case ListPop(s): return true
+        case ListRemove(s, i): return true
+        case Concat(ps): return true
+        default: return false
+    }
+}
+
+fn wvers(int[] vers, int ver) -> int {
+    if ver < vers.len {
+        return vers[ver]
+    }
+    if vers.len > 0 {
+        return vers[0]
+    }
+    return T_I32
+}
+
+fn wkey(int a, int b) -> int.long {
+    return (int.long(a) << 32) | int.long(b)
+}
+
+// The function being made.
+struct WFn {
+    int.long[] code
+    // locals after the parameters
+    int[] locals
+    int nparams
+    int[int.long] local_at
+    int[] labels
+    int fid
+    // the mut parameters' locals, in order: given back with every return
+    int[] muts
+    // for each parameter, the wasm global a mut one stands for (-1: none,
+    // it's a local); empty when none does
+    int[] binds
+    // an error in it may be caught by a try in a function that called it:
+    // what its mut parameters hold then goes back to the caller (see
+    // hand_back)
+    bool in_try
+    // (see WMod.hands_of) the mut parameters it sets itself; the ones it
+    // hands to a function's mut parameter, as (parameter, function slot,
+    // its parameter); and whether what's set now is that coming back
+    bool[] sets
+    int[] passes
+    bool coming_back
+    // a pausing function: built as a state machine. Its code so far by
+    // state (`code` is the state being written, `cur`), the local that holds
+    // the state, how many labels were open when it started, and for each loop
+    // that's part of the machine: where break and continue go
+    bool machine
+    int.long[][] segs
+    int cur
+    int state
+    int base
+    int[] loop_out
+    int[] loop_next
+}
+
+struct WMod {
+    Program prog
+    SourceFile[] srcs
+    Writes[] writes
+    Diag[] diags
+    // runtime imports: name (with its signature), parameter and result types
+    string[] imp_names
+    int[][] imp_params
+    int[][] imp_results
+    int[string] import_ids
+    // string literals -> the global that holds each
+    string[] lits
+    int[string] lit_ids
+    // wasm globals: types (the program's globals first, then literals)
+    int[] globals
+    // (global, version) -> wasm global
+    int[int.long] global_at
+    int lit_base
+    // functions made: wasm function order -> program function, and the
+    // globals its mut parameters stand for (see WFn.binds)
+    int[] order
+    int[][] order_binds
+    int[int] fn_index
+    int[string] spec_at
+    // the functions that may run inside a try (a catch function's own
+    // included), and the globals an error hands mut parameters back
+    // through: their kinds, and kind * 1000 + n -> the n-th of that kind
+    // (they come after the literals)
+    bool[] in_try
+    int[] xfer_kinds
+    int[int] xfer_ids
+    // for each function slot: the mut parameters it hands back on an error,
+    // and what hands_of works that out from; whether a call to it may take
+    // them (any_hands: any such call)
+    bool any_hands
+    bool[] wanted
+    int[][] hands
+    bool[][] sets
+    int[][] passes
+    // a debug build: a result that doesn't fit its type stops the program
+    bool debug
+    // the functions that can pause (see wasm_susp.cfl)
+    bool[] susp
+    // the functions started as tasks or threads: the runtime runs them by
+    // their number here
+    int[] spawned
+    WFn f
+}
+
+// ---------- words ----------
+
+fn WMod.new_local(mut self, int t) -> int {
+    self.f.locals.add(t)
+    return self.f.nparams + self.f.locals.len - 1
+}
+
+fn WMod.w(mut self, int.long x) {
+    self.f.code.add(x)
+}
+
+fn WMod.op(mut self, int b) {
+    self.f.code.add(ww(W_OP, b))
+}
+
+fn WMod.k32(mut self, int.long v) {
+    self.f.code.add(ww(W_I32, v))
+}
+
+fn WMod.k64(mut self, int.long v) {
+    self.f.code.add(ww(W_I64, 0))
+    self.f.code.add(v)
+}
+
+fn WMod.kf64(mut self, int.long bits) {
+    self.f.code.add(ww(W_F64, 0))
+    self.f.code.add(bits)
+}
+
+fn WMod.lget(mut self, int l) {
+    self.f.code.add(ww(W_LGET, l))
+}
+
+fn WMod.lset(mut self, int l) {
+    self.f.code.add(ww(W_LSET, l))
+}
+
+fn WMod.ltee(mut self, int l) {
+    self.f.code.add(ww(W_LTEE, l))
+}
+
+fn WMod.plain(mut self, int kind) {
+    self.f.code.add(ww(kind, 0))
+}
+
+fn WMod.open(mut self, int.long x, int l) {
+    self.f.code.add(x)
+    self.f.labels.add(l)
+}
+
+fn WMod.close(mut self) {
+    self.f.code.add(ww(W_END, 0))
+    self.f.labels.pop()
+}
+
+fn WMod.depth_of(self, int idx) -> int {
+    return self.f.labels.len - 1 - idx
+}
+
+// The depth of the nearest label of this kind (-1: none).
+fn WMod.nearest(self, int l) -> int {
+    i := self.f.labels.len - 1
+    while i >= 0 {
+        if self.f.labels[i] == l {
+            return self.depth_of(i)
+        }
+        i -= 1
+    }
+    return -1
+}
+
+priv fn wcode(int[] ts) -> string {
+    s := ""
+    for t in ts {
+        if t == WT_I32 {
+            s += "i"
+        } else if t == WT_I64 {
+            s += "l"
+        } else if t == WT_F64 {
+            s += "d"
+        } else {
+            s += "r"
+        }
+    }
+    return s
+}
+
+// A call of a runtime routine (imported the first time).
+fn WMod.rt_w(mut self, string name, int[] params, int[] results) -> int.long {
+    key := "{name}${wcode(params)}_{wcode(results)}"
+    if key in self.import_ids {
+        return ww(W_CALLRT, self.import_ids[key])
+    }
+    i := self.imp_names.len
+    self.imp_names.add(key)
+    self.imp_params.add(params)
+    self.imp_results.add(results)
+    self.import_ids[key] = i
+    return ww(W_CALLRT, i)
+}
+
+fn WMod.rt(mut self, string name, int[] params, int[] results) {
+    x := self.rt_w(name, params, results)
+    self.f.code.add(x)
+}
+
+fn WMod.lit_w(mut self, string s) -> int.long {
+    if s in self.lit_ids {
+        return ww(W_GGET, self.lit_ids[s])
+    }
+    g := self.lit_base + self.lits.len
+    self.lits.add(s)
+    self.lit_ids[s] = g
+    return ww(W_GGET, g)
+}
+
+fn WMod.lit(mut self, string s) {
+    x := self.lit_w(s)
+    self.f.code.add(x)
+}
+
+fn WMod.place_text(self, int.long sp) -> string {
+    fi := span_file(sp)
+    line, col := self.srcs[fi].line_col(span_lo(sp))
+    return "  --> {self.srcs[fi].display}:{line}:{col}\n"
+}
+
+fn WMod.error_text(self, int.long sp, string msg) -> string {
+    return "error: {msg}\n{self.place_text(sp)}"
+}
+
+fn WMod.unsupported(mut self, int.long sp, string what) {
+    self.diags.add(Diag(msg = "{what} isn't in the wasm target yet", has_span = true, span = sp, notes = ["build it for Linux or Windows, or leave this part out of the wasm build"]))
+}
+
+// The description of a type the runtime prints values by.
+fn WMod.desc(self, int t) -> string {
+    if t == T_I64 or t == T_U64 {
+        return "l"
+    }
+    if t == T_BOOL {
+        return "b"
+    }
+    if t == T_CHAR {
+        return "c"
+    }
+    if t == T_STR {
+        return "s"
+    }
+    if t == T_F64 {
+        return "d"
+    }
+    if t == T_ADDR {
+        return "a"
+    }
+    if ty_is_enum(t) {
+        return "E{ty_num(t)};"
+    }
+    if ty_is_struct(t) {
+        return "S{ty_num(t)};"
+    }
+    if ty_is_list(t) {
+        inner := self.desc(self.prog.types.elem(t))
+        if self.prog.types.is_opt(t) {
+            return "O" + inner
+        }
+        return "L" + inner
+    }
+    return "i"
+}
+
+// Every struct and enum the runtime may have to print: one per line.
+fn WMod.type_table(self) -> string {
+    out := ""
+    for id, def in self.prog.types.structs {
+        out += "S{id}|{def.name}"
+        for f in def.fields {
+            out += "|{f.name}={self.desc(f.ty)}"
+        }
+        out += "\n"
+        if self.prog.types.is_tuple(id) {
+            out += "T{id}\n"
+        }
+        if self.prog.types.is_map(id) {
+            out += "M{id}\n"
+        }
+        // an enum that carries values: each value's name and fields
+        if def.variants.len > 0 {
+            out += "V{id}"
+            for v in def.variants {
+                out += "|{v.name}"
+                for fi in v.fields {
+                    out += ":{fi}"
+                }
+            }
+            out += "\n"
+        }
+    }
+    for id, e in self.prog.types.enums {
+        ms := e.members.join("|")
+        out += "E{id}|{e.name}|{ms}\n"
+    }
+    return out
+}
+
+// ---------- variables ----------
+
+fn WMod.var_ty(self, int.long r) -> int {
+    key := ref_key(r)
+    if key_is_global(key) {
+        return wvers(self.prog.globals[key_index(key)].vers, ref_ver(r))
+    }
+    return wvers(self.prog.funcs[self.f.fid].locals[key].vers, ref_ver(r))
+}
+
+fn WMod.place_ty(self, int.long p) -> int {
+    return self.var_ty(place_var(p))
+}
+
+fn WMod.get(mut self, int.long r) {
+    key := ref_key(r)
+    g := self.var_global(r)
+    if g >= 0 {
+        self.f.code.add(ww(W_GGET, g))
+    } else {
+        l := self.local(key, ref_ver(r))
+        self.f.code.add(ww(W_LGET, l))
+    }
+}
+
+fn WMod.set(mut self, int.long r) {
+    key := ref_key(r)
+    g := self.var_global(r)
+    if g >= 0 {
+        self.f.code.add(ww(W_GSET, g))
+    } else {
+        l := self.local(key, ref_ver(r))
+        self.f.code.add(ww(W_LSET, l))
+        if !self.f.coming_back and l < self.f.sets.len {
+            self.f.sets[l] = true
+        }
+    }
+}
+
+// The wasm global a variable is: a global's, or the one a mut parameter
+// stands for (it was given a global); -1 for a local.
+fn WMod.var_global(self, int.long r) -> int {
+    key := ref_key(r)
+    if key_is_global(key) {
+        return self.global(key_index(key), ref_ver(r))
+    }
+    if self.f.binds.len == 0 {
+        return -1
+    }
+    switch self.prog.funcs[self.f.fid].locals[key].kind {
+        case MutParam(i): return self.f.binds[i]
+        default: return -1
+    }
+}
+
+fn WMod.local(mut self, int i, int ver) -> int {
+    // a variable replaced from an inner block is one variable at run time:
+    // its versions share a local (one per kind of value)
+    v := self.prog.funcs[self.f.fid].locals[i]
+    kind := wvt0(wvers(v.vers, ver))
+    key := wkey(i, ver)
+    if v.dynamic {
+        key = wkey(i, 1000000 + kind)
+    }
+    if key in self.f.local_at {
+        return self.f.local_at[key]
+    }
+    if v.dynamic {
+        // (a parameter's first version is the parameter itself)
+        k0 := wkey(i, 0)
+        if k0 in self.f.local_at and v.vers.len > 0 and wvt0(v.vers[0]) == kind {
+            l := self.f.local_at[k0]
+            self.f.local_at[key] = l
+            return l
+        }
+    }
+    l := self.new_local(kind)
+    self.f.local_at[key] = l
+    return l
+}
+
+fn WMod.global(self, int g, int ver) -> int {
+    top := max(self.prog.globals[g].vers.len - 1, 0)
+    v := ver
+    if v > top {
+        v = top
+    }
+    return self.global_at[wkey(g, v)]
+}
+
+// ---------- small pieces ----------
+
+// Stops with this error (the message, then the place).
+fn WMod.fail(mut self, int.long sp, string msg) {
+    text := self.error_text(sp, msg)
+    self.lit(text)
+    self.rt("fail", [WT_REF], wt_none())
+    self.plain(W_UNREACH)
+}
+
+// The i32 on the stack is a condition: stops with this error if it's true.
+fn WMod.fail_if(mut self, int.long sp, string msg) {
+    self.open(ww(W_IF, 0x40), LB_OTHER)
+    self.fail(sp, msg)
+    self.close()
+}
+
+// The value on the stack (of type t) as a runtime value, and back.
+fn WMod.boxv(mut self, int t) {
+    if w_ref_kind(t) or t == T_VOID or t == T_NEVER {
+        return
+    }
+    if t == T_I64 or t == T_ADDR {
+        self.rt("box_l", [WT_I64], [WT_REF])
+    } else if t == T_U64 {
+        self.rt("box_ul", [WT_I64], [WT_REF])
+    } else if t == T_F64 {
+        self.rt("box_d", [WT_F64], [WT_REF])
+    } else if t == T_U32 {
+        self.rt("box_u", [WT_I32], [WT_REF])
+    } else if t == T_BOOL {
+        self.rt("box_b", [WT_I32], [WT_REF])
+    } else {
+        self.rt("box_i", [WT_I32], [WT_REF])
+    }
+}
+
+fn WMod.unbox(mut self, int t) {
+    if w_ref_kind(t) {
+        return
+    }
+    if t == T_VOID or t == T_NEVER {
+        self.plain(W_DROP)
+    } else if t == T_I64 or t == T_U64 or t == T_ADDR {
+        self.rt("unbox_l", [WT_REF], [WT_I64])
+    } else if t == T_F64 {
+        self.rt("unbox_d", [WT_REF], [WT_F64])
+    } else {
+        self.rt("unbox_i", [WT_REF], [WT_I32])
+    }
+}
+
+// Keeps a narrow number inside its type after arithmetic.
+fn WMod.norm(mut self, int t) {
+    if t == T_I16 {
+        self.op(0xC1)
+    } else if t == T_U8 {
+        self.k32(0xFF)
+        self.op(0x71)
+    } else if t == T_U16 {
+        self.k32(0xFFFF)
+        self.op(0x71)
+    }
+}
+
+// The expression's value, as one this side owns: a list or struct read from
+// a variable (or from inside one) is copied.
+fn WMod.stored(mut self, TExpr e) {
+    self.expr(e)
+    if wheap(e.ty) and !w_is_temp(e) {
+        self.rt("copy", [WT_REF], [WT_REF])
+    }
+}
+
+// A whole number as 64 bits (an index, a position).
+fn WMod.expr64(mut self, TExpr e) {
+    self.expr(e)
+    c := wvt(e.ty)
+    if c == WT_I64 {
+        return
+    }
+    if c == WT_F64 {
+        self.op(0xB0)
+    } else if ty_is_signed(e.ty) {
+        self.op(0xAC)
+    } else {
+        self.op(0xAD)
+    }
+}
+
+fn WMod.konst(mut self, int t, int.long hi, unsigned int.long lo) {
+    c := wvt(t)
+    v := i64_of(lo)
+    if c == WT_I64 {
+        self.k64(v)
+    } else if c == WT_F64 {
+        self.kf64(bits_of(double(v)))
+    } else {
+        self.k32(sext32(v))
+    }
+}
+
+fn WMod.push_zero(mut self, int t) {
+    c := wvt(t)
+    if c == WT_I64 {
+        self.k64(0)
+    } else if c == WT_F64 {
+        self.kf64(0)
+    } else if c == WT_REF {
+        self.plain(W_REFNULL)
+    } else if c != 0 {
+        self.k32(0)
+    }
+}
+
+// A global the callee may change goes as a copy.
+fn WMod.copies(self, int fid, int ai, bool self_mut, TExpr v) -> bool {
+    if !wheap(v.ty) {
+        return false
+    }
+    g := borrowed_global(v)
+    if g < 0 {
+        return false
+    }
+    if ai == 0 and self_mut {
+        // (a mut self method works on the struct itself: here nothing is
+        // freed under it, and a copy would lose what the method does)
+        return false
+    }
+    return self.writes[fid].changes(g)
+}
+
+// ---------- state machines (pausing functions) ----------
+
+fn WMod.new_seg(mut self) -> int {
+    int.long[] fresh := []
+    self.f.segs.add(fresh)
+    return self.f.segs.len - 1
+}
+
+// From here on, the code belongs to state k.
+fn WMod.start_seg(mut self, int k) {
+    done := self.f.code
+    cur := self.f.cur
+    self.f.segs[cur] = done
+    self.f.code = self.f.segs[k]
+    int.long[] fresh := []
+    self.f.segs[k] = fresh
+    self.f.cur = k
+}
+
+// Go on with state k.
+fn WMod.goto(mut self, int k) {
+    self.k32(k)
+    st := self.f.state
+    self.lset(st)
+    inner := self.f.labels.len - self.f.base
+    self.f.code.add(ww(W_DISPATCH, inner))
+}
+
+// A new state, entered right here: where a pause comes back to.
+fn WMod.split(mut self) -> int {
+    k := self.new_seg()
+    self.goto(k)
+    self.start_seg(k)
+    return k
+}
+
+// After something that may have paused (in state k): if the program is
+// pausing, this function's variables are saved and it returns; called again
+// later, it starts state k over.
+fn WMod.pause_check(mut self, int k) {
+    self.plain(W_MODEGET)
+    self.k32(1)
+    self.op(0x46)
+    self.open(ww(W_IF, 0x40), LB_OTHER)
+    self.k32(k)
+    st := self.f.state
+    self.lset(st)
+    self.plain(W_SAVE)
+    ps, rs := self.sig_b(self.f.fid, self.f.binds)
+    for t in rs {
+        if t == WT_I64 {
+            self.k64(0)
+        } else if t == WT_F64 {
+            self.kf64(0)
+        } else if t == WT_REF {
+            self.plain(W_REFNULL)
+        } else {
+            self.k32(0)
+        }
+    }
+    self.plain(W_RETURN)
+    self.close()
+}
+
+// The wait's time in milliseconds, as a double (from a value of type t).
+fn WMod.to_ms(mut self, int t) {
+    c := wvt(t)
+    if c == WT_I64 {
+        self.op(0xB9)
+    } else if c != WT_F64 {
+        self.op(0xB7)
+    }
+}
+
+// An expression where the program can pause, with nothing half done around
+// it (sp_hoist sees to that). Its value ends up on the stack, in a new state.
+fn WMod.point(mut self, TExpr e) {
+    if !self.f.machine {
+        // (can't happen: a function with a pause in it is a machine)
+        self.unsupported(e.span, "pausing here")
+        self.push_zero(e.ty)
+        return
+    }
+    switch e.kind {
+        case Call(fid, args):
+            self_mut := self.prog.funcs[fid].self_mut
+            binds := self.arg_binds(args)
+            int[] back := []
+            int[] temps := []
+            for ai, a in args {
+                t := 0
+                switch a {
+                    case Val(v):
+                        self.arg_val(fid, ai, self_mut, v, back)
+                        t = wvt(v.ty)
+                    case Ref(p, sp):
+                        if !wbound(binds, ai) {
+                            self.get(place_var(p))
+                            t = wvt(self.place_ty(p))
+                        }
+                }
+                if t != 0 {
+                    l := self.new_local(t)
+                    self.lset(l)
+                    temps.add(l)
+                }
+            }
+            k := self.split()
+            for l in temps {
+                self.lget(l)
+            }
+            fi := self.fn_slot_b(fid, binds)
+            self.call_slot(fi, fid, args, binds)
+            self.pause_check(k)
+            self.call_back(fi, args, binds, back)
+        case Wait(v, kind):
+            self.expr(v)
+            switch kind {
+                case WaitIn.Ns:
+                    self.op(0xB9)
+                    self.kf64(bits_of(1000000.0))
+                    self.op(0xA3)
+                case WaitIn.Ms: self.to_ms(v.ty)
+                default:
+            }
+            ms := self.new_local(WT_F64)
+            self.lset(ms)
+            k := self.split()
+            self.lget(ms)
+            self.rt("wait", [WT_F64], wt_none())
+            self.pause_check(k)
+        case Await(p):
+            thread := ty_is_thread(self.place_ty(p))
+            msg := "there's no task here to await (it was awaited already)"
+            if thread {
+                msg = "there's no thread here to await (it was awaited already)"
+            }
+            gone := self.error_text(e.span, msg)
+            k := self.split()
+            self.get(place_var(p))
+            self.lit(gone)
+            self.rt("await", [WT_REF, WT_REF], [WT_REF])
+            self.pause_check(k)
+            res := self.new_local(WT_REF)
+            self.lset(res)
+            self.plain(W_REFNULL)
+            self.set(place_var(p))
+            if wvt(e.ty) != 0 {
+                self.lget(res)
+                self.unbox(e.ty)
+            }
+        case AwaitAll(p):
+            k := self.split()
+            self.get(place_var(p))
+            self.rt("await_all", [WT_REF], [WT_REF])
+            self.pause_check(k)
+            res := self.new_local(WT_REF)
+            self.lset(res)
+            self.rt("list_new", wt_none(), [WT_REF])
+            self.set(place_var(p))
+            if wvt(e.ty) != 0 {
+                self.lget(res)
+            }
+        case Input(prompt, has_place, place, secret):
+            self.concat(prompt)
+            text := self.new_local(WT_REF)
+            self.lset(text)
+            k := self.split()
+            self.lget(text)
+            self.input(has_place, place, secret, k)
+        case Key(ms):
+            self.expr(ms)
+            self.to_ms(ms.ty)
+            t := self.new_local(WT_F64)
+            self.lset(t)
+            k := self.split()
+            self.lget(t)
+            self.rt("key", [WT_F64], [WT_REF])
+            self.pause_check(k)
+        default: self.expr(e)
+    }
+}
+
+// An expression that may be a pause itself (its parts aren't).
+fn WMod.root(mut self, TExpr e) {
+    if sp_is_point(e, self.susp) {
+        self.point(e)
+    } else {
+        self.expr(e)
+    }
+}
+
+fn WMod.mstmts(mut self, TStmt[] ss) {
+    for s in ss {
+        self.mstmt(s)
+    }
+}
+
+fn WMod.is_borrowed(self, int.long r) -> bool {
+    key := ref_key(r)
+    if key_is_global(key) {
+        return false
+    }
+    switch self.prog.funcs[self.f.fid].locals[key].kind {
+        case Borrowed: return true
+        default: return false
+    }
+}
+
+// A statement of a state machine: one with no pause in it is built as
+// usual, inside the state it falls in; one with pauses is cut into states.
+fn WMod.mstmt(mut self, TStmt s) {
+    if !sp_stmt_has(s, self.susp) {
+        self.stmt(s)
+        return
+    }
+    switch s {
+        case Decl(r, e): self.m_decl(r, e)
+        case Replace(r, e): self.m_decl(r, e)
+        case Assign(p, e, sp):
+            self.root(e)
+            if wheap(e.ty) and !w_is_temp(e) {
+                self.rt("copy", [WT_REF], [WT_REF])
+            }
+            if wvt(e.ty) != 0 {
+                self.set(place_var(p))
+            }
+        case Do(e):
+            self.root(e)
+            if wvt(e.ty) != 0 {
+                self.plain(W_DROP)
+            }
+        case ReturnStmt(re):
+            if re != none {
+                self.root(re.value)
+                self.return_value(re.value)
+            } else {
+                self.stmt(s)
+            }
+        case IfStmt(arms, els):
+            join := self.new_seg()
+            int[] at := []
+            for a in arms {
+                self.expr(a.cond)
+                self.open(ww(W_IF, 0x40), LB_OTHER)
+                t := self.new_seg()
+                self.goto(t)
+                self.close()
+                at.add(t)
+            }
+            other := join
+            if els.present {
+                other = self.new_seg()
+            }
+            self.goto(other)
+            for i, a in arms {
+                self.start_seg(at[i])
+                self.mstmts(a.body)
+                self.goto(join)
+            }
+            if els.present {
+                self.start_seg(other)
+                self.mstmts(els.stmts)
+                self.goto(join)
+            }
+            self.start_seg(join)
+        case WhileStmt(c, body):
+            head := self.new_seg()
+            out := self.new_seg()
+            self.goto(head)
+            self.start_seg(head)
+            self.expr(c)
+            self.op(0x45)
+            self.open(ww(W_IF, 0x40), LB_OTHER)
+            self.goto(out)
+            self.close()
+            self.f.loop_out.add(out)
+            self.f.loop_next.add(head)
+            self.mstmts(body)
+            self.f.loop_out.pop()
+            self.f.loop_next.pop()
+            self.goto(head)
+            self.start_seg(out)
+        case ForStmt(fl):
+            class := wvt0(fl.ty)
+            wide := class == WT_I64
+            stop := self.new_local(class)
+            self.expr(fl.start)
+            self.set(fl.var)
+            self.expr(fl.end)
+            self.lset(stop)
+            head := self.new_seg()
+            step := self.new_seg()
+            out := self.new_seg()
+            self.goto(head)
+            self.start_seg(head)
+            self.get(fl.var)
+            self.lget(stop)
+            self.op(past_end(wide, ty_is_signed(fl.ty), fl.inclusive))
+            self.open(ww(W_IF, 0x40), LB_OTHER)
+            self.goto(out)
+            self.close()
+            self.f.loop_out.add(out)
+            self.f.loop_next.add(step)
+            self.mstmts(fl.body)
+            self.f.loop_out.pop()
+            self.f.loop_next.pop()
+            self.goto(step)
+            self.start_seg(step)
+            if fl.inclusive {
+                self.get(fl.var)
+                self.lget(stop)
+                if wide {
+                    self.op(0x51)
+                } else {
+                    self.op(0x46)
+                }
+                self.open(ww(W_IF, 0x40), LB_OTHER)
+                self.goto(out)
+                self.close()
+            }
+            self.get(fl.var)
+            if wide {
+                self.k64(1)
+                self.op(0x7C)
+            } else {
+                self.k32(1)
+                self.op(0x6A)
+            }
+            self.set(fl.var)
+            self.goto(head)
+            self.start_seg(out)
+        case SwitchStmt(subject, cases, def):
+            st := T_BOOL
+            if subject != none {
+                st = subject.value.ty
+            }
+            subj := self.new_local(wvt0(st))
+            if subject != none {
+                self.expr(subject.value)
+                self.lset(subj)
+            }
+            end := self.new_seg()
+            dflt := end
+            if def.present {
+                dflt = self.new_seg()
+            }
+            int[] at := []
+            for c in cases {
+                at.add(self.new_seg())
+            }
+            for i, c in cases {
+                for p in c.pats {
+                    self.pat_cond(subj, st, p)
+                    self.open(ww(W_IF, 0x40), LB_OTHER)
+                    self.goto(at[i])
+                    self.close()
+                }
+            }
+            self.goto(dflt)
+            for i, c in cases {
+                self.start_seg(at[i])
+                self.mstmts(c.body)
+                next := end
+                if c.falls {
+                    if i + 1 < cases.len {
+                        next = at[i + 1]
+                    } else {
+                        next = dflt
+                    }
+                }
+                self.goto(next)
+            }
+            if def.present {
+                self.start_seg(dflt)
+                self.mstmts(def.stmts)
+                self.goto(end)
+            }
+            self.start_seg(end)
+        default: self.stmt(s)
+    }
+}
+
+fn WMod.m_decl(mut self, int.long r, TExpr e) {
+    borrowed := self.is_borrowed(r)
+    self.root(e)
+    if wheap(e.ty) and !w_is_temp(e) and !borrowed {
+        self.rt("copy", [WT_REF], [WT_REF])
+    }
+    if wvt(e.ty) != 0 {
+        self.set(r)
+    }
+}
+
+// The value on the stack is what the function gives back.
+fn WMod.return_value(mut self, TExpr e) {
+    // a list or struct that isn't this function's own to hand over is copied
+    own := w_is_temp(e)
+    switch e.kind {
+        case Load(p):
+            if !place_is_deref(p) and !key_is_global(ref_key(p)) {
+                own = false
+                switch self.prog.funcs[self.f.fid].locals[ref_key(p)].kind {
+                    case Normal: own = true
+                    default:
+                }
+            }
+        default:
+    }
+    if wheap(e.ty) and !own {
+        self.rt("copy", [WT_REF], [WT_REF])
+    }
+    muts := self.f.muts
+    for l in muts {
+        self.lget(l)
+    }
+    self.plain(W_RETURN)
+}
+
+// Is the subject (in a local) what this case names? An i32 on the stack.
+fn WMod.pat_cond(mut self, int subj, int st, Pat p) {
+    wide := wvt(st) == WT_I64
+    s := ty_is_signed(st)
+    switch p {
+        case IntPat(hi, lo):
+            self.lget(subj)
+            self.konst(st, hi, lo)
+            if wide {
+                self.op(0x51)
+            } else {
+                self.op(0x46)
+            }
+        case RangePat(ahi, alo, bhi, blo):
+            self.lget(subj)
+            self.konst(st, ahi, alo)
+            if wide and s {
+                self.op(0x59)
+            } else if wide {
+                self.op(0x5A)
+            } else if s {
+                self.op(0x4E)
+            } else {
+                self.op(0x4F)
+            }
+            self.lget(subj)
+            self.konst(st, bhi, blo)
+            if wide and s {
+                self.op(0x57)
+            } else if wide {
+                self.op(0x58)
+            } else if s {
+                self.op(0x4C)
+            } else {
+                self.op(0x4D)
+            }
+            self.op(0x71)
+        case StrPat(text):
+            self.lget(subj)
+            self.lit(text)
+            self.rt("str_eq", [WT_REF, WT_REF], [WT_I32])
+        case CondPat(e): self.expr(e)
+    }
+}
+
+// ---------- expressions ----------
+
+fn WMod.expr(mut self, TExpr e) {
+    switch e.kind {
+        case Int(hi, lo):
+            if ty_is_struct(e.ty) {
+                // (a struct an enum's value doesn't carry now: nothing)
+                self.rt("nothing", wt_none(), [WT_REF])
+            } else {
+                self.konst(e.ty, hi, lo)
+            }
+        case Float(bits): self.kf64(i64_of(bits))
+        case Bool(b):
+            if b {
+                self.k32(1)
+            } else {
+                self.k32(0)
+            }
+        case Str(s): self.lit(s)
+        case Load(p): self.get(place_var(p))
+        case Take(p): self.get(place_var(p))
+        case TakeField(p, sid, i):
+            self.get(place_var(p))
+            self.k32(i)
+            self.rt("get", [WT_REF, WT_I32], [WT_REF])
+            self.unbox(e.ty)
+        case Unary(op, a):
+            if op == UnOp.Not {
+                self.expr(a)
+                self.op(0x45)
+            } else if op == UnOp.Neg {
+                c := wvt(a.ty)
+                if self.debug and c != WT_F64 and ty_is_int(e.ty) and ty_is_signed(e.ty) {
+                    // -(the smallest number) doesn't fit: a debug build stops
+                    t := e.ty
+                    x := self.new_local(c)
+                    int.long low := -1
+                    low = low << (ty_bits(t) - 1)
+                    self.expr(a)
+                    self.lset(x)
+                    self.lget(x)
+                    if c == WT_I64 {
+                        self.k64(low)
+                        self.op(0x51)
+                    } else {
+                        self.k32(low)
+                        self.op(0x46)
+                    }
+                    self.fail_if(e.span, "the result doesn't fit in {self.prog.types.name(t)} ({ty_min(t).text()} to {ty_max(t).text()})")
+                    if c == WT_I64 {
+                        self.k64(0)
+                        self.lget(x)
+                        self.op(0x7D)
+                    } else {
+                        self.k32(0)
+                        self.lget(x)
+                        self.op(0x6B)
+                        self.norm(e.ty)
+                    }
+                } else if c == WT_F64 {
+                    self.expr(a)
+                    self.op(0x9A)
+                } else if c == WT_I64 {
+                    self.k64(0)
+                    self.expr(a)
+                    self.op(0x7D)
+                } else {
+                    self.k32(0)
+                    self.expr(a)
+                    self.op(0x6B)
+                    self.norm(e.ty)
+                }
+            } else {
+                self.expr(a)
+                if wvt(a.ty) == WT_I64 {
+                    self.k64(-1)
+                    self.op(0x85)
+                } else {
+                    self.k32(-1)
+                    self.op(0x73)
+                    self.norm(e.ty)
+                }
+            }
+        case Binary(op, a, b): self.binary(op, a, b, e)
+        case Cast(a): self.cast(a, e.ty, e.span)
+        case Call(fid, args): self.call(fid, args)
+        case StrLen(s):
+            self.expr(s)
+            self.rt("str_len", [WT_REF], [WT_I32])
+        case StrEq(a, b):
+            self.expr(a)
+            self.expr(b)
+            self.rt("str_eq", [WT_REF, WT_REF], [WT_I32])
+        case StrAt(s, i):
+            self.expr(s)
+            self.expr64(i)
+            text := self.error_text(e.span, "this index is outside the string")
+            self.lit(text)
+            self.rt("str_at", [WT_REF, WT_I64, WT_REF], [WT_I32])
+        case OptValue(o):
+            self.expr(o)
+            text := self.error_text(e.span, "this has no value: it's none")
+            self.lit(text)
+            self.rt("opt_value", [WT_REF, WT_REF], [WT_REF])
+            self.unbox(e.ty)
+        case OptOr(o, d):
+            t := self.new_local(WT_REF)
+            self.expr(o)
+            self.ltee(t)
+            self.rt("len", [WT_REF], [WT_I32])
+            self.open(ww(W_IF, wvt0(e.ty)), LB_OTHER)
+            self.lget(t)
+            self.k32(0)
+            self.rt("get", [WT_REF, WT_I32], [WT_REF])
+            self.unbox(e.ty)
+            self.plain(W_ELSE)
+            self.expr(d)
+            self.close()
+        case StrDecode(s, at):
+            self.expr(s)
+            self.expr64(at)
+            self.rt("str_decode", [WT_REF, WT_I64], [WT_I32])
+        case StrNext(s, at):
+            self.expr(s)
+            self.expr64(at)
+            self.rt("str_next", [WT_REF, WT_I64], [WT_I64])
+        case RandRange(a, b):
+            ta := self.new_local(WT_I64)
+            tb := self.new_local(WT_I64)
+            self.expr64(a)
+            self.lset(ta)
+            self.expr64(b)
+            self.lset(tb)
+            self.lget(ta)
+            self.lget(tb)
+            self.op(0x55)
+            self.fail_if(e.span, "random(a, b) needs a to be at most b")
+            self.lget(ta)
+            self.lget(tb)
+            self.rt("rand_range", [WT_I64, WT_I64], [WT_I64])
+            if wvt(e.ty) != WT_I64 {
+                self.op(0xA7)
+            }
+        case Method(m, args): self.method(m, args, e)
+        case Concat(ps): self.concat(ps)
+        case Address(p):
+            // no real addresses here: each variable gets a number of its own
+            r := place_var(p)
+            key := ref_key(r)
+            n := int.long(0)
+            if key_is_global(key) {
+                n = 0x00600000 + (int.long(key_index(key)) << 12) + int.long(ref_ver(r)) * 16
+            } else {
+                n = 0x7ffd00000000 + (int.long(key) << 12) + int.long(ref_ver(r)) * 16
+            }
+            self.k64(n)
+        case Input(ps, hp, pl, secret): self.point(e)
+        case Key(a): self.point(e)
+        case Await(p): self.point(e)
+        case AwaitAll(p): self.point(e)
+        case Wait(a, how): self.point(e)
+        case Exit(code):
+            self.expr(code)
+            if wvt(code.ty) == WT_I64 {
+                self.op(0xA7)
+            }
+            self.rt("exit", [WT_I32], wt_none())
+            self.plain(W_UNREACH)
+        case File(op, args):
+            for a in args {
+                self.expr(a)
+            }
+            place := self.place_text(e.span)
+            switch op {
+                case FileOp.Read:
+                    self.lit(place)
+                    self.rt("file_read", [WT_REF, WT_REF], [WT_REF])
+                case FileOp.Write:
+                    self.lit(place)
+                    self.rt("file_write", [WT_REF, WT_REF, WT_REF], wt_none())
+                case FileOp.Append:
+                    self.lit(place)
+                    self.rt("file_append", [WT_REF, WT_REF, WT_REF], wt_none())
+                case FileOp.Exists: self.rt("file_exists", [WT_REF], [WT_I32])
+                default:
+                    self.lit(place)
+                    self.rt("file_delete", [WT_REF, WT_REF], wt_none())
+            }
+        case Spawn(fid, args): self.spawn(fid, args)
+        case Thread(fid, args): self.spawn(fid, args)
+        case TaskDone(p):
+            self.get(place_var(p))
+            self.rt("task_done", [WT_REF], [WT_I32])
+        case Clock: self.rt("clock", wt_none(), [WT_I64])
+        case ListLit(items): self.new_list(items)
+        case StructNew(sid, vals): self.new_list(vals)
+        case Index(l, i0):
+            i := narrow_index(i0)
+            kind := plain_item(e.ty, i.ty)
+            if kind != 0 {
+                // a list of plain numbers, a plain index: the number itself
+                // comes back (nothing wrapped on the way)
+                self.expr(l)
+                self.expr(i)
+                place := self.place_text(e.span)
+                self.lit(place)
+                if kind == 2 {
+                    self.rt("at_d", [WT_REF, WT_I32, WT_REF], [WT_F64])
+                } else {
+                    self.rt("at_i", [WT_REF, WT_I32, WT_REF], [WT_I32])
+                }
+                return
+            }
+            self.expr(l)
+            self.expr64(i)
+            place := self.place_text(e.span)
+            self.lit(place)
+            self.rt("at", [WT_REF, WT_I64, WT_REF], [WT_REF])
+            self.unbox(e.ty)
+        case ListLen(l):
+            self.expr(l)
+            self.rt("len", [WT_REF], [WT_I32])
+        case Field(s, i):
+            self.expr(s)
+            self.k32(i)
+            self.rt("get", [WT_REF, WT_I32], [WT_REF])
+            self.unbox(e.ty)
+        case ListPop(sl):
+            self.slot_value(sl, sl.path.len)
+            text := self.error_text(e.span, "pop() on an empty list")
+            self.lit(text)
+            self.rt("pop", [WT_REF, WT_REF], [WT_REF])
+            self.unbox(e.ty)
+        case ListRemove(sl, i):
+            self.slot_value(sl, sl.path.len)
+            self.expr64(i)
+            place := self.place_text(e.span)
+            self.lit(place)
+            self.rt("remove", [WT_REF, WT_I64, WT_REF], [WT_REF])
+            self.unbox(e.ty)
+        case Args: self.rt("args", wt_none(), [WT_REF])
+        case Parse(s):
+            self.expr(s)
+            text := self.error_text(e.span, w_parse_msg(self.prog.types, e.ty))
+            if e.ty == T_F64 {
+                self.lit(text)
+                self.rt("parse_d", [WT_REF, WT_REF], [WT_F64])
+            } else {
+                self.lit(ty_min(e.ty).text())
+                self.lit(ty_max(e.ty).text())
+                self.lit(text)
+                self.rt("parse_l", [WT_REF, WT_REF, WT_REF, WT_REF], [WT_I64])
+                if wvt(e.ty) != WT_I64 {
+                    self.op(0xA7)
+                }
+            }
+    }
+}
+
+fn w_parse_msg(Types types, int dst) -> string {
+    if dst == T_F64 {
+        return "this text isn't a number"
+    }
+    return "this text isn't a whole number that fits in {types.name(dst)} ({ty_min(dst).text()} to {ty_max(dst).text()})"
+}
+
+// A list (or a struct: a list of its fields) of these values.
+fn WMod.new_list(mut self, TExpr[] items) {
+    t := self.new_local(WT_REF)
+    self.rt("list_new", wt_none(), [WT_REF])
+    self.lset(t)
+    for it in items {
+        self.lget(t)
+        self.stored(it)
+        self.boxv(it.ty)
+        self.rt("push", [WT_REF, WT_REF], wt_none())
+    }
+    self.lget(t)
+}
+
+// The runtime starts it right away, with its own copies of what it's
+// given; the handle is the runtime's.
+fn WMod.spawn(mut self, int fid, TArg[] args) {
+    list := self.new_local(WT_REF)
+    self.rt("list_new", wt_none(), [WT_REF])
+    self.lset(list)
+    for a in args {
+        switch a {
+            case Val(v):
+                self.lget(list)
+                self.expr(v)
+                if wheap(v.ty) {
+                    self.rt("copy", [WT_REF], [WT_REF])
+                }
+                self.boxv(v.ty)
+                self.rt("push", [WT_REF, WT_REF], wt_none())
+            default:
+        }
+    }
+    n := self.spawn_slot(fid)
+    self.k32(n)
+    self.lget(list)
+    self.rt("spawn", [WT_I32, WT_REF], [WT_REF])
+}
+
+fn WMod.binary(mut self, BinOp op, TExpr a, TExpr b, TExpr e) {
+    if op == BinOp.And or op == BinOp.Or {
+        self.expr(a)
+        self.open(ww(W_IF, WT_I32), LB_OTHER)
+        if op == BinOp.And {
+            self.expr(b)
+            self.plain(W_ELSE)
+            self.k32(0)
+        } else {
+            self.k32(1)
+            self.plain(W_ELSE)
+            self.expr(b)
+        }
+        self.close()
+        return
+    }
+    // dividing by a number written out (not 0, not -1): nothing to check, and
+    // the engine turns it into a multiplication
+    if op == BinOp.Div or op == BinOp.Rem {
+        switch b.kind {
+            case Int(hi, lo):
+                class := wvt(a.ty)
+                zero := hi == 0 and lo == 0
+                minus1 := hi == -1 and i64_of(lo) == -1
+                if !zero and !minus1 and ty_is_int(a.ty) and class == wvt(b.ty) and (class == WT_I32 or class == WT_I64) {
+                    self.expr(a)
+                    self.expr(b)
+                    wide := class == WT_I64
+                    s := ty_is_signed(a.ty)
+                    code := 0x70
+                    if op == BinOp.Div {
+                        if wide and s {
+                            code = 0x7F
+                        } else if wide {
+                            code = 0x80
+                        } else if s {
+                            code = 0x6D
+                        } else {
+                            code = 0x6E
+                        }
+                    } else {
+                        if wide and s {
+                            code = 0x81
+                        } else if wide {
+                            code = 0x82
+                        } else if s {
+                            code = 0x6F
+                        }
+                    }
+                    self.op(code)
+                    self.norm(a.ty)
+                    return
+                }
+            default:
+        }
+    }
+    self.expr(a)
+    self.expr(b)
+    self.binop(op, a.ty, b.ty, e.span)
+}
+
+// Both operands are on the stack.
+fn WMod.binop(mut self, BinOp op, int t, int bt, int.long sp) {
+    class := wvt0(t)
+    s := ty_is_signed(t)
+    // (a char and a whole number: the number comes as the char's size)
+    if op != BinOp.Shl and op != BinOp.Shr {
+        bc := wvt(bt)
+        if class == WT_I32 and bc == WT_I64 {
+            self.op(0xA7)
+        } else if class == WT_I64 and bc == WT_I32 {
+            if ty_is_signed(bt) {
+                self.op(0xAC)
+            } else {
+                self.op(0xAD)
+            }
+        }
+    }
+    if class == WT_F64 {
+        switch op {
+            case BinOp.Add: self.op(0xA0)
+            case BinOp.Sub: self.op(0xA1)
+            case BinOp.Mul: self.op(0xA2)
+            case BinOp.Div: self.op(0xA3)
+            case BinOp.Rem: self.rt("fmod", [WT_F64, WT_F64], [WT_F64])
+            case BinOp.Eq: self.op(0x61)
+            case BinOp.Ne: self.op(0x62)
+            case BinOp.Lt: self.op(0x63)
+            case BinOp.Gt: self.op(0x64)
+            case BinOp.Le: self.op(0x65)
+            case BinOp.Ge: self.op(0x66)
+            default:
+        }
+        return
+    }
+    if class == WT_REF {
+        // (strings are compared by StrEq and Cmp; this is == on handles)
+        self.rt("eq", [WT_REF, WT_REF], [WT_I32])
+        if op == BinOp.Ne {
+            self.op(0x45)
+        }
+        return
+    }
+    wide := class == WT_I64
+    if op == BinOp.Shl or op == BinOp.Shr {
+        // the count is 64 bits; a 32-bit value is shifted as 64 and cut
+        count_wide := wvt(bt) == WT_I64
+        code := 0x88
+        if op == BinOp.Shl {
+            code = 0x86
+        } else if s {
+            code = 0x87
+        }
+        if wide {
+            if !count_wide {
+                self.op(0xAD)
+            }
+            self.op(code)
+        } else {
+            c := self.new_local(WT_I64)
+            if !count_wide {
+                self.op(0xAD)
+            }
+            self.lset(c)
+            if s {
+                self.op(0xAC)
+            } else {
+                self.op(0xAD)
+            }
+            self.lget(c)
+            self.op(code)
+            self.op(0xA7)
+            self.norm(t)
+        }
+        return
+    }
+    if op == BinOp.Div or op == BinOp.Rem {
+        a := self.new_local(class)
+        b := self.new_local(class)
+        self.lset(b)
+        self.lset(a)
+        self.lget(b)
+        if wide {
+            self.op(0x50)
+        } else {
+            self.op(0x45)
+        }
+        self.fail_if(sp, "dividing by zero")
+        if op == BinOp.Div and s {
+            // the smallest number / -1 doesn't fit: it wraps, as on x86 it
+            // would stop; here it gives the smallest number back
+            self.lget(b)
+            if wide {
+                self.k64(-1)
+                self.op(0x51)
+            } else {
+                self.k32(-1)
+                self.op(0x46)
+            }
+            self.open(ww(W_IF, class), LB_OTHER)
+            if self.debug {
+                // (a debug build stops there, like the native ones)
+                // (the type's smallest number: -2^(bits-1))
+                int.long low := -1
+                low = low << (ty_bits(t) - 1)
+                self.lget(a)
+                if wide {
+                    self.k64(low)
+                    self.op(0x51)
+                } else {
+                    self.k32(low)
+                    self.op(0x46)
+                }
+                self.fail_if(sp, "the result doesn't fit in {self.prog.types.name(t)} ({ty_min(t).text()} to {ty_max(t).text()})")
+            }
+            if wide {
+                self.k64(0)
+                self.lget(a)
+                self.op(0x7D)
+            } else {
+                self.k32(0)
+                self.lget(a)
+                self.op(0x6B)
+            }
+            self.plain(W_ELSE)
+            self.lget(a)
+            self.lget(b)
+            if wide {
+                self.op(0x7F)
+            } else {
+                self.op(0x6D)
+            }
+            self.close()
+            self.norm(t)
+            return
+        }
+        self.lget(a)
+        self.lget(b)
+        code := 0x70
+        if op == BinOp.Div and wide and !s {
+            code = 0x80
+        } else if op == BinOp.Rem and wide and s {
+            code = 0x81
+        } else if op == BinOp.Rem and wide and !s {
+            code = 0x82
+        } else if op == BinOp.Div and !wide and !s {
+            code = 0x6E
+        } else if op == BinOp.Rem and !wide and s {
+            code = 0x6F
+        }
+        self.op(code)
+        self.norm(t)
+        return
+    }
+    if self.debug and ty_is_int(t) and (op == BinOp.Add or op == BinOp.Sub or op == BinOp.Mul) {
+        self.checked(op, t, sp)
+        return
+    }
+    arith := true
+    code := 0x01
+    switch op {
+        case BinOp.Add:
+            code = 0x6A
+            if wide {
+                code = 0x7C
+            }
+        case BinOp.Sub:
+            code = 0x6B
+            if wide {
+                code = 0x7D
+            }
+        case BinOp.Mul:
+            code = 0x6C
+            if wide {
+                code = 0x7E
+            }
+        case BinOp.BitAnd:
+            code = 0x71
+            if wide {
+                code = 0x83
+            }
+        case BinOp.BitOr:
+            code = 0x72
+            if wide {
+                code = 0x84
+            }
+        case BinOp.BitXor:
+            code = 0x73
+            if wide {
+                code = 0x85
+            }
+        case BinOp.Eq:
+            arith = false
+            code = 0x46
+            if wide {
+                code = 0x51
+            }
+        case BinOp.Ne:
+            arith = false
+            code = 0x47
+            if wide {
+                code = 0x52
+            }
+        case BinOp.Lt:
+            arith = false
+            code = w_cmp(wide, s, 0x53, 0x54, 0x48, 0x49)
+        case BinOp.Gt:
+            arith = false
+            code = w_cmp(wide, s, 0x55, 0x56, 0x4A, 0x4B)
+        case BinOp.Le:
+            arith = false
+            code = w_cmp(wide, s, 0x57, 0x58, 0x4C, 0x4D)
+        case BinOp.Ge:
+            arith = false
+            code = w_cmp(wide, s, 0x59, 0x5A, 0x4E, 0x4F)
+        default: arith = false
+    }
+    self.op(code)
+    if arith {
+        self.norm(t)
+        if t == T_CHAR {
+            c := self.new_local(WT_I32)
+            self.ltee(c)
+            self.k32(0x10FFFF)
+            self.op(0x4B)
+            self.fail_if(sp, "this isn't a valid char (chars go from 0 to 1114111)")
+            self.lget(c)
+        }
+    }
+}
+
+fn w_cmp(bool wide, bool s, int ws, int wu, int ns, int nu) -> int {
+    if wide and s {
+        return ws
+    }
+    if wide {
+        return wu
+    }
+    if s {
+        return ns
+    }
+    return nu
+}
+
+// + - * in a debug build: the program stops if the result doesn't fit the
+// type. Both operands are on the stack.
+fn WMod.checked(mut self, BinOp op, int t, int.long sp) {
+    msg := "the result doesn't fit in {self.prog.types.name(t)} ({ty_min(t).text()} to {ty_max(t).text()})"
+    s := ty_is_signed(t)
+    ext := 0xAD
+    if s {
+        ext = 0xAC
+    }
+    if wvt(t) != WT_I64 {
+        // worked out in 64 bits, where it always fits, then looked at
+        b := self.new_local(WT_I64)
+        r := self.new_local(WT_I64)
+        self.op(ext)
+        self.lset(b)
+        self.op(ext)
+        self.lget(b)
+        if op == BinOp.Add {
+            self.op(0x7C)
+        } else if op == BinOp.Sub {
+            self.op(0x7D)
+        } else {
+            self.op(0x7E)
+        }
+        self.ltee(r)
+        self.k64(wide_i64(ty_min(t)))
+        self.op(0x53)
+        self.lget(r)
+        self.k64(wide_i64(ty_max(t)))
+        self.op(0x55)
+        self.op(0x72)
+        self.fail_if(sp, msg)
+        self.lget(r)
+        self.op(0xA7)
+        return
+    }
+    a := self.new_local(WT_I64)
+    b := self.new_local(WT_I64)
+    r := self.new_local(WT_I64)
+    self.lset(b)
+    self.lset(a)
+    if op == BinOp.Mul {
+        // (the runtime multiplies with numbers of any size)
+        self.lget(a)
+        self.lget(b)
+        if s {
+            self.k32(1)
+        } else {
+            self.k32(0)
+        }
+        self.rt("mul_fits", [WT_I64, WT_I64, WT_I32], [WT_I32])
+        self.op(0x45)
+        self.fail_if(sp, msg)
+        self.lget(a)
+        self.lget(b)
+        self.op(0x7E)
+        return
+    }
+    add := op == BinOp.Add
+    self.lget(a)
+    self.lget(b)
+    if add {
+        self.op(0x7C)
+    } else {
+        self.op(0x7D)
+    }
+    self.lset(r)
+    if s {
+        // signs: a + b went wrong if a and b agree and r doesn't; a - b if a
+        // and b differ and r isn't like a
+        self.lget(a)
+        if add {
+            self.lget(r)
+        } else {
+            self.lget(b)
+        }
+        self.op(0x85)
+        if add {
+            self.lget(b)
+        } else {
+            self.lget(a)
+        }
+        self.lget(r)
+        self.op(0x85)
+        self.op(0x83)
+        self.k64(0)
+        self.op(0x53)
+    } else if add {
+        self.lget(r)
+        self.lget(a)
+        self.op(0x54)
+    } else {
+        self.lget(a)
+        self.lget(b)
+        self.op(0x54)
+    }
+    self.fail_if(sp, msg)
+    self.lget(r)
+}
+
+fn WMod.cast(mut self, TExpr a, int dst, int.long sp) {
+    self.expr(a)
+    from := a.ty
+    if from == dst or from == T_NEVER {
+        return
+    }
+    fc := wvt0(from)
+    tc := wvt0(dst)
+    if fc == WT_REF or tc == WT_REF {
+        return
+    }
+    if dst == T_F64 {
+        if fc == WT_I64 and from == T_U64 {
+            self.op(0xBA)
+        } else if fc == WT_I64 {
+            self.op(0xB9)
+        } else if ty_is_signed(from) {
+            self.op(0xB7)
+        } else {
+            self.op(0xB8)
+        }
+        return
+    }
+    msg := "this value doesn't fit in {self.prog.types.name(dst)} ({ty_min(dst).text()} to {ty_max(dst).text()})"
+    if from == T_F64 {
+        lo, hi := double_range(dst)
+        d := self.new_local(WT_F64)
+        self.lset(d)
+        // must fit once cut toward zero (nan fails both tests)
+        self.lget(d)
+        self.kf64(bits_of(lo))
+        if dst == T_I64 {
+            self.op(0x66)
+        } else {
+            self.op(0x64)
+        }
+        self.lget(d)
+        self.kf64(bits_of(hi))
+        self.op(0x63)
+        self.op(0x71)
+        self.op(0x45)
+        self.fail_if(sp, msg)
+        self.lget(d)
+        if tc == WT_I64 and dst == T_U64 {
+            self.op(0xB1)
+        } else if tc == WT_I64 {
+            self.op(0xB0)
+        } else if ty_is_signed(dst) {
+            self.op(0xAA)
+        } else {
+            self.op(0xAB)
+        }
+        return
+    }
+    // whole number dst whole number (or char, enum, bool): through 64 bits
+    v := self.new_local(WT_I64)
+    if fc != WT_I64 {
+        if ty_is_signed(from) {
+            self.op(0xAC)
+        } else {
+            self.op(0xAD)
+        }
+    }
+    self.lset(v)
+    if dst == T_CHAR {
+        self.lget(v)
+        self.k64(0x10FFFF)
+        self.op(0x56)
+        self.fail_if(sp, "this value isn't a char (chars go from 0 to 1114111)")
+    } else if ty_is_int(dst) and !(from == T_BOOL or (wide_cmp(ty_min(from), ty_min(dst)) >= 0 and wide_cmp(ty_max(from), ty_max(dst)) <= 0)) {
+        if (from == T_U64 and ty_is_signed(dst)) or (ty_is_signed(from) and dst == T_U64) {
+            self.lget(v)
+            self.k64(0)
+            self.op(0x53)
+            self.fail_if(sp, msg)
+        }
+        if ty_bits(dst) < 64 {
+            self.lget(v)
+            self.k64(wide_i64(ty_min(dst)))
+            self.op(0x53)
+            self.lget(v)
+            self.k64(wide_i64(ty_max(dst)))
+            self.op(0x55)
+            self.op(0x72)
+            self.fail_if(sp, msg)
+        }
+    }
+    self.lget(v)
+    if tc != WT_I64 {
+        self.op(0xA7)
+    }
+}
+
+fn WMod.call(mut self, int fid, TArg[] args) {
+    self_mut := self.prog.funcs[fid].self_mut
+    binds := self.arg_binds(args)
+    int[] back := []
+    for ai, a in args {
+        switch a {
+            case Val(v): self.arg_val(fid, ai, self_mut, v, back)
+            case Ref(p, sp):
+                if !wbound(binds, ai) {
+                    self.get(place_var(p))
+                }
+        }
+    }
+    fi := self.fn_slot_b(fid, binds)
+    self.call_slot(fi, fid, args, binds)
+    self.call_back(fi, args, binds, back)
+}
+
+// The globals a call's mut arguments are (see WFn.binds): a global, or a
+// mut parameter that stands for one, isn't passed; the function made for
+// it works on the global itself. Empty when there's none.
+fn WMod.arg_binds(self, TArg[] args) -> int[] {
+    int[] out := []
+    any := false
+    for a in args {
+        g := -1
+        switch a {
+            case Ref(p, sp): g = self.var_global(place_var(p))
+            default:
+        }
+        if g >= 0 {
+            any = true
+        }
+        out.add(g)
+    }
+    if !any {
+        int[] none := []
+        return none
+    }
+    return out
+}
+
+fn WMod.is_mut_param(self, int.long r) -> bool {
+    return self.mut_param_of(r) >= 0
+}
+
+// Which mut parameter of this function a variable is (-1: none).
+fn WMod.mut_param_of(self, int.long r) -> int {
+    key := ref_key(r)
+    if key_is_global(key) {
+        return -1
+    }
+    switch self.prog.funcs[self.f.fid].locals[key].kind {
+        case MutParam(i): return i
+        default: return -1
+    }
+}
+
+// A value argument. A mut self method's struct goes as the native targets
+// pass it (lower_val.cfl's user_call): itself; or, when the method changes
+// that global some other way too, a copy, which a whole variable gets back
+// after unless it was replaced meanwhile (back: the locals with the struct
+// it held and the copy).
+fn WMod.arg_val(mut self, int fid, int ai, bool self_mut, TExpr v, mut int[] back) {
+    self.expr(v)
+    if ai == 0 and self_mut {
+        if self_back(self.writes, self.prog.globals, fid, v) {
+            orig := self.new_local(WT_REF)
+            copy := self.new_local(WT_REF)
+            self.ltee(orig)
+            self.rt("copy", [WT_REF], [WT_REF])
+            self.ltee(copy)
+            back.add(orig)
+            back.add(copy)
+            return
+        }
+        g := borrowed_global(v)
+        if wheap(v.ty) and g >= 0 and fid < self.writes.len and self.writes[fid].changes_itself(g) {
+            self.rt("copy", [WT_REF], [WT_REF])
+        }
+        return
+    }
+    // a global the callee may change goes as a copy
+    if self.copies(fid, ai, self_mut, v) {
+        self.rt("copy", [WT_REF], [WT_REF])
+    }
+}
+
+// The call. In a function that may run inside a try, what an error hands
+// back (see hand_back) goes into this function's own mut parameters first,
+// then the error goes on up.
+fn WMod.call_slot(mut self, int fi, int fid, TArg[] args, int[] binds) {
+    hand := false
+    if self.f.in_try {
+        for ai, a in args {
+            switch a {
+                case Ref(p, sp):
+                    if !wbound(binds, ai) and self.is_mut_param(place_var(p)) {
+                        hand = true
+                    }
+                default:
+            }
+        }
+    }
+    if !hand {
+        self.f.code.add(ww(W_CALLFN, fi))
+        return
+    }
+    // (finish_hands makes it a try, or a plain call again)
+    self.any_hands = true
+    self.wanted[fi] = true
+    self.open(ww(W_HANDS, fi), LB_OTHER)
+    self.f.code.add(ww(W_CALLFN, fi))
+    self.plain(W_CATCHALL)
+    for ai, a in args {
+        switch a {
+            case Ref(p, sp):
+                if !wbound(binds, ai) and self.is_mut_param(place_var(p)) {
+                    // (the xfer global's get goes in the second word)
+                    self.f.code.add(ww(W_XREAD, ai))
+                    self.f.code.add(ww(W_XGET, 0))
+                    self.f.coming_back = true
+                    self.set(place_var(p))
+                    self.f.coming_back = false
+                }
+            default:
+        }
+    }
+    self.f.code.add(ww(W_RETHROW, 0))
+    self.close()
+}
+
+// After the call: what the mut parameters hold now goes back into the
+// variables, and a mut self method's copy (see arg_val).
+fn WMod.call_back(mut self, int fi, TArg[] args, int[] binds, int[] back) {
+    self.f.coming_back = true
+    j := args.len - 1
+    while j >= 0 {
+        switch args[j] {
+            case Ref(p, sp):
+                if !wbound(binds, j) {
+                    r := place_var(p)
+                    self.set(r)
+                    mp := self.mut_param_of(r)
+                    if mp >= 0 {
+                        self.f.passes.add(mp)
+                        self.f.passes.add(fi)
+                        self.f.passes.add(j)
+                    }
+                }
+            default:
+        }
+        j -= 1
+    }
+    self.f.coming_back = false
+    if back.len == 0 {
+        return
+    }
+    switch args[0] {
+        case Val(v):
+            r := place_var(back_place(v))
+            self.get(r)
+            self.lget(back[0])
+            self.lget(back[1])
+            self.rt("self_back", [WT_REF, WT_REF, WT_REF], [WT_REF])
+            self.set(r)
+        default:
+    }
+}
+
+fn WMod.to_str(mut self, Piece p) {
+    switch p {
+        case Words(t): self.lit(t)
+        case Value(e):
+            self.expr(e)
+            if e.ty != T_STR {
+                self.boxv(e.ty)
+                d := self.desc(e.ty)
+                self.lit(d)
+                self.rt("show", [WT_REF, WT_REF], [WT_REF])
+            }
+    }
+}
+
+fn WMod.concat(mut self, Piece[] ps) {
+    if ps.len == 0 {
+        self.lit("")
+        return
+    }
+    self.to_str(ps[0])
+    for k in 1..ps.len {
+        self.to_str(ps[k])
+        self.rt("cat", [WT_REF, WT_REF], [WT_REF])
+    }
+}
+
+// The prompt is on the stack (state k: an input can pause).
+fn WMod.input(mut self, bool has_place, int.long place, bool secret, int k) {
+    sec := 0
+    if secret {
+        sec = 1
+    }
+    if !has_place {
+        self.k32(sec)
+        self.rt("input_line", [WT_REF, WT_I32], [WT_REF])
+        self.pause_check(k)
+        return
+    }
+    t := self.place_ty(place)
+    kind := 2
+    if t == T_STR {
+        kind = 0
+    } else if t == T_CHAR {
+        kind = 3
+    } else if t == T_BOOL {
+        kind = 4
+    } else if t == T_F64 {
+        kind = 5
+    } else if ty_is_signed(t) {
+        kind = 1
+    }
+    self.k32(kind)
+    lo := ""
+    hi := ""
+    if ty_is_int(t) {
+        lo = ty_min(t).text()
+        hi = ty_max(t).text()
+    }
+    self.lit(lo)
+    self.lit(hi)
+    self.k32(sec)
+    self.rt("input_typed", [WT_REF, WT_I32, WT_REF, WT_REF, WT_I32], [WT_REF])
+    self.pause_check(k)
+    line := self.new_local(WT_REF)
+    self.ltee(line)
+    self.plain(W_REFISNULL)
+    self.open(ww(W_IF, WT_I32), LB_OTHER)
+    self.k32(0)
+    self.plain(W_ELSE)
+    self.lget(line)
+    if t == T_CHAR {
+        self.rt("in_c", [WT_REF], [WT_I32])
+    } else if t == T_BOOL {
+        self.rt("in_b", [WT_REF], [WT_I32])
+    } else if t == T_F64 {
+        self.rt("in_d", [WT_REF], [WT_F64])
+    } else if t != T_STR {
+        self.rt("in_l", [WT_REF], [WT_I64])
+        if wvt(t) != WT_I64 {
+            self.op(0xA7)
+        }
+    }
+    self.set(place_var(place))
+    self.k32(1)
+    self.close()
+}
+
+fn WMod.method(mut self, Meth m, TExpr[] args, TExpr e) {
+    w := m.which
+    if w == M.Sqrt or w == M.Floor or w == M.Ceil or w == M.AbsF {
+        self.expr(args[0])
+        if w == M.Sqrt {
+            self.op(0x9F)
+        } else if w == M.Floor {
+            self.op(0x9C)
+        } else if w == M.Ceil {
+            self.op(0x9B)
+        } else {
+            self.op(0x99)
+        }
+        if w == M.Floor or w == M.Ceil {
+            // never -0: native code gives 0 there (-0 + 0 is 0)
+            self.kf64(0)
+            self.op(0xA0)
+        }
+        return
+    }
+    if w == M.MinF or w == M.MaxF or w == M.MinI or w == M.MaxI or w == M.MinU or w == M.MaxU {
+        // b < a ? b : a (or >), by the numbers' own compare
+        c := wvt0(args[0].ty)
+        a := self.new_local(c)
+        b := self.new_local(c)
+        self.expr(args[0])
+        self.lset(a)
+        self.expr(args[1])
+        self.lset(b)
+        // (the second if it's smaller / bigger, else the first: so with a NaN
+        // the first stays, as in native code)
+        self.lget(b)
+        self.lget(a)
+        self.lget(b)
+        self.lget(a)
+        less := w == M.MinF or w == M.MinI or w == M.MinU
+        s := !(w == M.MinU or w == M.MaxU)
+        code := 0
+        if c == WT_F64 {
+            code = 0x64
+            if less {
+                code = 0x63
+            }
+        } else if c == WT_I64 {
+            code = w_cmp(true, s, 0x55, 0x56, 0, 0)
+            if less {
+                code = w_cmp(true, s, 0x53, 0x54, 0, 0)
+            }
+        } else {
+            code = w_cmp(false, s, 0, 0, 0x4A, 0x4B)
+            if less {
+                code = w_cmp(false, s, 0, 0, 0x48, 0x49)
+            }
+        }
+        self.op(code)
+        self.plain(W_SELECT)
+        return
+    }
+    if w == M.AbsI {
+        c := wvt0(args[0].ty)
+        a := self.new_local(c)
+        self.expr(args[0])
+        self.lset(a)
+        if c == WT_I64 {
+            self.k64(0)
+            self.lget(a)
+            self.op(0x7D)
+            self.lget(a)
+            self.lget(a)
+            self.k64(0)
+            self.op(0x53)
+        } else {
+            self.k32(0)
+            self.lget(a)
+            self.op(0x6B)
+            self.lget(a)
+            self.lget(a)
+            self.k32(0)
+            self.op(0x48)
+        }
+        self.plain(W_SELECT)
+        return
+    }
+    if w == M.FindInt or w == M.FindStr or w == M.FindStruct or w == M.FindNested {
+        self.expr(args[0])
+        self.expr(args[1])
+        self.boxv(args[1].ty)
+        self.rt("find", [WT_REF, WT_REF], [WT_I32])
+        return
+    }
+    if w == M.ListEq or w == M.StructEq {
+        // (with the type: a map inside skips its hash table)
+        self.expr(args[0])
+        self.expr(args[1])
+        d := self.desc(args[0].ty)
+        self.lit(d)
+        self.rt("eq_t", [WT_REF, WT_REF, WT_REF], [WT_I32])
+        return
+    }
+    if w == M.Sort or w == M.SortS or w == M.SortF {
+        self.expr(args[0])
+        self.rt("sort", [WT_REF], wt_none())
+        return
+    }
+    if w == M.SortBy {
+        self.expr(args[0])
+        self.k32(m.b)
+        self.rt("sort_by", [WT_REF, WT_I32], wt_none())
+        return
+    }
+    if w == M.Reverse {
+        self.expr(args[0])
+        self.rt("reverse", [WT_REF], wt_none())
+        return
+    }
+    if w == M.Shuffle {
+        self.expr(args[0])
+        self.rt("shuffle", [WT_REF], wt_none())
+        return
+    }
+    if w == M.Cores {
+        self.k32(1)
+        return
+    }
+    if w == M.WrapAdd or w == M.WrapSub or w == M.WrapMul {
+        self.expr(args[0])
+        self.expr(args[1])
+        wide := wvt(args[0].ty) == WT_I64
+        if w == M.WrapAdd {
+            if wide {
+                self.op(0x7C)
+            } else {
+                self.op(0x6A)
+            }
+        } else if w == M.WrapSub {
+            if wide {
+                self.op(0x7D)
+            } else {
+                self.op(0x6B)
+            }
+        } else if wide {
+            self.op(0x7E)
+        } else {
+            self.op(0x6C)
+        }
+        self.norm(args[0].ty)
+        return
+    }
+    if w == M.StrHash {
+        self.expr(args[0])
+        self.rt("str_hash", [WT_REF], [WT_I64])
+        return
+    }
+    if w == M.Bits {
+        // i64.reinterpret_f64 / f64.reinterpret_i64
+        self.expr(args[0])
+        if e.ty == T_F64 {
+            self.op(0xBF)
+        } else {
+            self.op(0xBD)
+        }
+        return
+    }
+    if w == M.Web {
+        // the page's own call: its name, and the values as a list
+        self.expr(args[0])
+        list := self.new_local(WT_REF)
+        self.rt("list_new", wt_none(), [WT_REF])
+        self.lset(list)
+        for k in 1..args.len {
+            self.lget(list)
+            self.expr(args[k])
+            self.boxv(args[k].ty)
+            self.rt("push", [WT_REF, WT_REF], wt_none())
+        }
+        self.lget(list)
+        self.rt("web", [WT_REF, WT_REF], [WT_I64])
+        return
+    }
+    if w == M.Sys or w == M.Win or w == M.WinFn or w == M.Memory or w == M.MemoryText {
+        self.unsupported(e.span, "an unsafe call to the system")
+        self.push_zero(e.ty)
+        return
+    }
+    // one runtime routine, named after the method: the values as they are
+    int[] params := []
+    for a in args {
+        self.expr(a)
+        t := wvt(a.ty)
+        if t != 0 {
+            params.add(t)
+        }
+    }
+    int[] results := []
+    if wvt(e.ty) != 0 {
+        results.add(wvt(e.ty))
+    }
+    self.rt("m_{w}", params, results)
+}
+
+// The value a slot's first `upto` steps lead to (a list or struct).
+fn WMod.slot_value(mut self, Slot s, int upto) {
+    self.get(place_var(s.root))
+    for k in 0..upto {
+        switch s.path[k] {
+            case FieldStep(i):
+                self.k32(i)
+                self.rt("get", [WT_REF, WT_I32], [WT_REF])
+            case ItemStep(i):
+                self.expr64(i)
+                place := self.place_text(s.span)
+                self.lit(place)
+                self.rt("at", [WT_REF, WT_I64, WT_REF], [WT_REF])
+        }
+    }
+}
+
+// The slot's value (upto steps in) with its indexes already worked out:
+// idx[k] is the local holding step k's index (see slot_indexes).
+fn WMod.slot_value_in(mut self, Slot s, int upto, int[] idx) {
+    self.get(place_var(s.root))
+    for k in 0..upto {
+        switch s.path[k] {
+            case FieldStep(i):
+                self.k32(i)
+                self.rt("get", [WT_REF, WT_I32], [WT_REF])
+            case ItemStep(i):
+                self.lget(idx[k])
+                place := self.place_text(s.span)
+                self.lit(place)
+                self.rt("at", [WT_REF, WT_I64, WT_REF], [WT_REF])
+        }
+    }
+}
+
+// Each item step's index (the first upto steps), worked out once, in
+// order, into a local of its own; -1 for a field step.
+fn WMod.slot_indexes(mut self, Slot s, int upto) -> int[] {
+    int[] idx
+    for k in 0..upto {
+        switch s.path[k] {
+            case FieldStep(i): idx.add(-1)
+            case ItemStep(i):
+                l := self.new_local(WT_I64)
+                self.expr64(i)
+                self.lset(l)
+                idx.add(l)
+        }
+    }
+    return idx
+}
+
+// true when working out e runs no code but its own (no call, no wait): a
+// change to a slot can then find the slot before working e out. Anything
+// not known here counts as running code.
+fn w_quiet(TExpr e) -> bool {
+    switch e.kind {
+        case Int(a, b): return true
+        case Float(a): return true
+        case Bool(a): return true
+        case Str(a): return true
+        case Load(a): return true
+        case Take(a): return true
+        case TakeField(a, b, c): return true
+        case Address(a): return true
+        case Clock: return true
+        case Args: return true
+        case Unary(op, a): return w_quiet(a)
+        case Cast(a): return w_quiet(a)
+        case StrLen(a): return w_quiet(a)
+        case OptValue(a): return w_quiet(a)
+        case ListLen(a): return w_quiet(a)
+        case Field(a, i): return w_quiet(a)
+        case Binary(op, a, b): return w_quiet(a) and w_quiet(b)
+        case StrEq(a, b): return w_quiet(a) and w_quiet(b)
+        case StrAt(a, b): return w_quiet(a) and w_quiet(b)
+        case OptOr(a, b): return w_quiet(a) and w_quiet(b)
+        case Index(a, b): return w_quiet(a) and w_quiet(b)
+        case ListLit(xs): return w_all_quiet(xs)
+        case StructNew(id, xs): return w_all_quiet(xs)
+        case Method(m, xs): return w_all_quiet(xs)
+        case Concat(ps):
+            for p in ps {
+                switch p {
+                    case Value(v):
+                        if !w_quiet(v) {
+                            return false
+                        }
+                    default:
+                }
+            }
+            return true
+        default: return false
+    }
+}
+
+fn w_all_quiet(TExpr[] xs) -> bool {
+    for x in xs {
+        if !w_quiet(x) {
+            return false
+        }
+    }
+    return true
+}
+
+fn WMod.slot_ty(self, Slot s) -> int {
+    t := self.place_ty(s.root)
+    for st in s.path {
+        switch st {
+            case FieldStep(i): t = self.prog.types.structs[ty_num(t)].fields[i].ty
+            case ItemStep(e): t = self.prog.types.elem(t)
+        }
+    }
+    return t
+}
+
+// ---------- statements ----------
+
+fn WMod.stmts(mut self, TStmt[] ss) {
+    for s in ss {
+        self.stmt(s)
+    }
+}
+
+fn WMod.stmt(mut self, TStmt s) {
+    switch s {
+        case Decl(r, e):
+            if self.is_borrowed(r) {
+                self.expr(e)
+            } else {
+                self.stored(e)
+            }
+            if wvt(e.ty) != 0 {
+                self.set(r)
+            }
+        case Replace(r, e):
+            if self.is_borrowed(r) {
+                self.expr(e)
+            } else {
+                self.stored(e)
+            }
+            if wvt(e.ty) != 0 {
+                self.set(r)
+            }
+        case Assign(p, e, sp):
+            self.stored(e)
+            if wvt(e.ty) != 0 {
+                self.set(place_var(p))
+            }
+        case OpAssign(p, op, e, sp):
+            t := self.place_ty(p)
+            if w_quiet(e) {
+                self.get(place_var(p))
+                self.expr(e)
+            } else {
+                // a value that may run code is worked out first and the
+                // variable read after it, as natively (lower_stmt.cfl)
+                v := self.new_local(wvt0(e.ty))
+                self.expr(e)
+                self.lset(v)
+                self.get(place_var(p))
+                self.lget(v)
+            }
+            self.binop(op, t, e.ty, sp)
+            self.set(place_var(p))
+        case IncDec(p, inc, sp):
+            t := self.place_ty(p)
+            self.get(place_var(p))
+            self.konst(t, 0, 1)
+            if inc {
+                self.binop(BinOp.Add, t, t, sp)
+            } else {
+                self.binop(BinOp.Sub, t, t, sp)
+            }
+            self.set(place_var(p))
+        case Do(e):
+            self.expr(e)
+            if wvt(e.ty) != 0 {
+                self.plain(W_DROP)
+            }
+        case IfStmt(arms, els):
+            for a in arms {
+                self.expr(a.cond)
+                self.open(ww(W_IF, 0x40), LB_OTHER)
+                self.stmts(a.body)
+                self.plain(W_ELSE)
+            }
+            if els.present {
+                self.stmts(els.stmts)
+            }
+            for a in arms {
+                self.close()
+            }
+        case WhileStmt(c, body):
+            self.open(ww(W_BLOCK, 0x40), LB_BREAK)
+            self.open(ww(W_LOOP, 0), LB_OTHER)
+            self.expr(c)
+            self.op(0x45)
+            self.f.code.add(ww(W_BRIF, 1))
+            self.open(ww(W_BLOCK, 0x40), LB_CONT)
+            self.stmts(body)
+            self.close()
+            self.f.code.add(ww(W_BR, 0))
+            self.close()
+            self.close()
+        case ForStmt(fl):
+            class := wvt0(fl.ty)
+            wide := class == WT_I64
+            stop := self.new_local(class)
+            self.expr(fl.start)
+            self.set(fl.var)
+            self.expr(fl.end)
+            self.lset(stop)
+            self.open(ww(W_BLOCK, 0x40), LB_BREAK)
+            self.open(ww(W_LOOP, 0), LB_OTHER)
+            // past the end: out
+            self.get(fl.var)
+            self.lget(stop)
+            self.op(past_end(wide, ty_is_signed(fl.ty), fl.inclusive))
+            self.f.code.add(ww(W_BRIF, 1))
+            self.open(ww(W_BLOCK, 0x40), LB_CONT)
+            self.stmts(fl.body)
+            self.close()
+            if fl.inclusive {
+                // the last round was the end itself: done (adding one could
+                // wrap around)
+                self.get(fl.var)
+                self.lget(stop)
+                if wide {
+                    self.op(0x51)
+                } else {
+                    self.op(0x46)
+                }
+                self.f.code.add(ww(W_BRIF, 1))
+            }
+            self.get(fl.var)
+            if wide {
+                self.k64(1)
+                self.op(0x7C)
+            } else {
+                self.k32(1)
+                self.op(0x6A)
+            }
+            self.set(fl.var)
+            self.f.code.add(ww(W_BR, 0))
+            self.close()
+            self.close()
+        case SwitchStmt(subject, cases, def): self.switch_stmt(subject, cases, def)
+        case BreakStmt:
+            // (a loop built in wasm is always inside the machine's loops)
+            d := self.nearest(LB_BREAK)
+            if d >= 0 {
+                self.f.code.add(ww(W_BR, d))
+            } else if self.f.loop_out.len > 0 {
+                self.goto(self.f.loop_out[self.f.loop_out.len - 1])
+            } else {
+                self.plain(W_UNREACH)
+            }
+        case ContinueStmt:
+            d := self.nearest(LB_CONT)
+            if d >= 0 {
+                self.f.code.add(ww(W_BR, d))
+            } else if self.f.loop_next.len > 0 {
+                self.goto(self.f.loop_next[self.f.loop_next.len - 1])
+            } else {
+                self.plain(W_UNREACH)
+            }
+        case ReturnStmt(re):
+            if re != none {
+                self.expr(re.value)
+                self.return_value(re.value)
+            } else {
+                muts := self.f.muts
+                for l in muts {
+                    self.lget(l)
+                }
+                self.plain(W_RETURN)
+            }
+        case Destroy(r, t, sp):
+            self.push_zero(t)
+            if wvt(t) != 0 {
+                self.set(r)
+            }
+        case Print(ps):
+            self.concat(ps)
+            self.rt("print", [WT_REF], wt_none())
+        case SetField(at, op, value, span):
+            if !w_quiet(value) {
+                // the value's calls may replace what holds the slot (the
+                // global itself, the list the item is in): the new value
+                // goes where the slot is once it's worked out, as natively
+                self.set_field_late(at, op, value, span)
+                return
+            }
+            n := at.path.len
+            t := self.slot_ty(at)
+            cont := self.new_local(WT_REF)
+            self.slot_value(at, n - 1)
+            self.lset(cont)
+            switch at.path[n - 1] {
+                case FieldStep(i):
+                    self.lget(cont)
+                    self.k32(i)
+                    if op != none {
+                        self.lget(cont)
+                        self.k32(i)
+                        self.rt("get", [WT_REF, WT_I32], [WT_REF])
+                        self.unbox(t)
+                        self.expr(value)
+                        self.binop(op.value, t, value.ty, span)
+                    } else {
+                        self.stored(value)
+                    }
+                    self.boxv(t)
+                    self.rt("set", [WT_REF, WT_I32, WT_REF], wt_none())
+                case ItemStep(i0):
+                    ni := narrow_index(i0)
+                    kind := plain_item(t, ni.ty)
+                    if kind != 0 {
+                        // (as below, for a list of plain numbers: see Index)
+                        class := WT_I32
+                        get := "at_i"
+                        put := "set_i"
+                        if kind == 2 {
+                            class = WT_F64
+                            get = "at_d"
+                            put = "set_d"
+                        }
+                        idx := self.new_local(WT_I32)
+                        self.expr(ni)
+                        self.lset(idx)
+                        place := self.place_text(at.span)
+                        self.lget(cont)
+                        self.lget(idx)
+                        if op != none {
+                            self.lget(cont)
+                            self.lget(idx)
+                            self.lit(place)
+                            self.rt(get, [WT_REF, WT_I32, WT_REF], [class])
+                            self.expr(value)
+                            self.binop(op.value, t, value.ty, span)
+                        } else {
+                            self.expr(value)
+                        }
+                        self.lit(place)
+                        self.rt(put, [WT_REF, WT_I32, class, WT_REF], wt_none())
+                    } else {
+                        idx := self.new_local(WT_I64)
+                        self.expr64(i0)
+                        self.lset(idx)
+                        place := self.place_text(at.span)
+                        self.lget(cont)
+                        self.lget(idx)
+                        if op != none {
+                            self.lget(cont)
+                            self.lget(idx)
+                            self.lit(place)
+                            self.rt("at", [WT_REF, WT_I64, WT_REF], [WT_REF])
+                            self.unbox(t)
+                            self.expr(value)
+                            self.binop(op.value, t, value.ty, span)
+                        } else {
+                            self.stored(value)
+                        }
+                        self.boxv(t)
+                        self.lit(place)
+                        self.rt("set_at", [WT_REF, WT_I64, WT_REF, WT_REF], wt_none())
+                    }
+            }
+        case ListAdd(sl, e):
+            if !w_quiet(e) {
+                // (the item's calls may replace the list: added to the
+                // list as it is after them, as natively)
+                v := self.new_local(WT_REF)
+                self.stored(e)
+                self.boxv(e.ty)
+                self.lset(v)
+                idx := self.slot_indexes(sl, sl.path.len)
+                self.slot_value_in(sl, sl.path.len, idx)
+                self.lget(v)
+            } else {
+                self.slot_value(sl, sl.path.len)
+                self.stored(e)
+                self.boxv(e.ty)
+            }
+            self.rt("push", [WT_REF, WT_REF], wt_none())
+        case ListClear(sl):
+            self.slot_value(sl, sl.path.len)
+            self.rt("clear", [WT_REF], wt_none())
+        case ListInsert(list, index, value, span):
+            self.slot_value(list, list.path.len)
+            self.expr64(index)
+            self.stored(value)
+            self.boxv(value.ty)
+            place := self.place_text(span)
+            self.lit(place)
+            self.rt("insert", [WT_REF, WT_I64, WT_REF, WT_REF], wt_none())
+        case Assert(c, ps):
+            self.expr(c)
+            self.op(0x45)
+            self.open(ww(W_IF, 0x40), LB_OTHER)
+            self.concat(ps)
+            self.rt("fail", [WT_REF], wt_none())
+            self.plain(W_UNREACH)
+            self.close()
+    }
+}
+
+// A field or item set (or changed by op) to a value that may run code,
+// in native's order (lower_stmt.cfl): the value first, then the slot's
+// indexes, then (for op) the slot's old value, and the slot is set.
+fn WMod.set_field_late(mut self, Slot at, BinOp? op, TExpr value, int.long span) {
+    n := at.path.len
+    t := self.slot_ty(at)
+    place := self.place_text(at.span)
+    nv := self.new_local(WT_REF)
+    if op != none {
+        v := self.new_local(wvt0(value.ty))
+        self.expr(value)
+        self.lset(v)
+        idx := self.slot_indexes(at, n)
+        self.slot_value_in(at, n, idx)
+        self.unbox(t)
+        self.lget(v)
+        self.binop(op.value, t, value.ty, span)
+        self.boxv(t)
+        self.lset(nv)
+        self.store_late(at, idx, nv, place)
+        return
+    }
+    self.stored(value)
+    self.boxv(t)
+    self.lset(nv)
+    idx := self.slot_indexes(at, n)
+    self.store_late(at, idx, nv, place)
+}
+
+// Sets slot `at` (its indexes in idx) to the boxed value in local nv.
+fn WMod.store_late(mut self, Slot at, int[] idx, int nv, string place) {
+    n := at.path.len
+    self.slot_value_in(at, n - 1, idx)
+    switch at.path[n - 1] {
+        case FieldStep(i):
+            self.k32(i)
+            self.lget(nv)
+            self.rt("set", [WT_REF, WT_I32, WT_REF], wt_none())
+        case ItemStep(i0):
+            self.lget(idx[n - 1])
+            self.lget(nv)
+            self.lit(place)
+            self.rt("set_at", [WT_REF, WT_I64, WT_REF, WT_REF], wt_none())
+    }
+}
+
+fn WMod.switch_stmt(mut self, TExpr? subject, TCase[] cases, Body def) {
+    st := T_BOOL
+    if subject != none {
+        st = subject.value.ty
+    }
+    subj := self.new_local(wvt0(st))
+    if subject != none {
+        self.expr(subject.value)
+        self.lset(subj)
+    }
+    self.open(ww(W_BLOCK, 0x40), LB_OTHER)
+    end := self.f.labels.len - 1
+    self.open(ww(W_BLOCK, 0x40), LB_OTHER)
+    dflt := self.f.labels.len - 1
+    int[] at := [0].repeat(cases.len)
+    i := cases.len - 1
+    while i >= 0 {
+        self.open(ww(W_BLOCK, 0x40), LB_OTHER)
+        at[i] = self.f.labels.len - 1
+        i -= 1
+    }
+    for k, c in cases {
+        for p in c.pats {
+            self.pat_cond(subj, st, p)
+            d := self.depth_of(at[k])
+            self.f.code.add(ww(W_BRIF, d))
+        }
+    }
+    d := self.depth_of(dflt)
+    self.f.code.add(ww(W_BR, d))
+    for c in cases {
+        self.close()
+        self.stmts(c.body)
+        if !c.falls {
+            d2 := self.depth_of(end)
+            self.f.code.add(ww(W_BR, d2))
+        }
+    }
+    self.close()
+    if def.present {
+        self.stmts(def.stmts)
+    }
+    self.close()
+}
+
+// ---------- functions ----------
+
+// The wasm function slot (among the program's own) of a function, queued to
+// be made if this is the first call to it.
+fn WMod.fn_slot(mut self, int fid) -> int {
+    if fid in self.fn_index {
+        return self.fn_index[fid]
+    }
+    i := self.order.len
+    self.order.add(fid)
+    int[] plain := []
+    self.order_binds.add(plain)
+    self.new_slot()
+    self.fn_index[fid] = i
+    return i
+}
+
+// The slot of the function made for these globals in its mut parameters
+// (see WFn.binds; none: the plain one). It works on them where they are,
+// as the native targets' do through their addresses: each set of globals
+// it's called with gets a function of its own.
+fn WMod.fn_slot_b(mut self, int fid, int[] binds) -> int {
+    key := "{fid}"
+    any := false
+    for b in binds {
+        key += ",{b}"
+        if b >= 0 {
+            any = true
+        }
+    }
+    if !any {
+        return self.fn_slot(fid)
+    }
+    if key in self.spec_at {
+        return self.spec_at[key]
+    }
+    i := self.order.len
+    self.order.add(fid)
+    self.order_binds.add(binds)
+    self.new_slot()
+    self.spec_at[key] = i
+    return i
+}
+
+fn WMod.new_slot(mut self) {
+    int[] none := []
+    self.wanted.add(false)
+    self.hands.add(none)
+    bool[] nothing := []
+    self.sets.add(nothing)
+    self.passes.add(none)
+}
+
+fn wbound(int[] binds, int i) -> bool {
+    return i < binds.len and binds[i] >= 0
+}
+
+// The number the runtime starts a function by, as a task or thread.
+fn WMod.spawn_slot(mut self, int fid) -> int {
+    self.fn_slot(fid)
+    for i, f in self.spawned {
+        if f == fid {
+            return i
+        }
+    }
+    self.spawned.add(fid)
+    return self.spawned.len - 1
+}
+
+fn WMod.sig(self, int fid) -> (int[], int[]) {
+    int[] plain := []
+    return self.sig_b(fid, plain)
+}
+
+// (a mut parameter that stands for a global isn't passed)
+fn WMod.sig_b(self, int fid, int[] binds) -> (int[], int[]) {
+    int[] params := []
+    int[] results := []
+    for i, p in self.prog.funcs[fid].params {
+        if !wbound(binds, i) {
+            params.add(wvt0(p.ty))
+        }
+    }
+    r := wvt(self.prog.funcs[fid].ret)
+    if r != 0 {
+        results.add(r)
+    }
+    for i, p in self.prog.funcs[fid].params {
+        if p.is_mut and !wbound(binds, i) {
+            results.add(wvt0(p.ty))
+        }
+    }
+    return params, results
+}
+
+// Saving and restoring one value of a kind, in the runtime.
+fn WMod.frame_call(mut self, int t, bool save) -> int.long {
+    name := "rs_i"
+    if save {
+        name = "sv_i"
+    }
+    if t == WT_I64 {
+        name = "rs_l"
+        if save {
+            name = "sv_l"
+        }
+    } else if t == WT_F64 {
+        name = "rs_d"
+        if save {
+            name = "sv_d"
+        }
+    } else if t == WT_REF {
+        name = "rs_r"
+        if save {
+            name = "sv_r"
+        }
+    }
+    if save {
+        return self.rt_w(name, [t], wt_none())
+    }
+    return self.rt_w(name, wt_none(), [t])
+}
+
+fn WMod.w_ends(mut self, int ret) {
+    if wvt(ret) != 0 {
+        // (every path returned already)
+        self.plain(W_UNREACH)
+    } else {
+        muts := self.f.muts
+        for l in muts {
+            self.lget(l)
+        }
+        self.plain(W_RETURN)
+    }
+}
+
+// A list or struct parameter replaced from an inner block may still be
+// changed in place after (when it wasn't): it gets a copy of its own, as
+// lower.cfl's parameter setup does.
+fn WMod.own_replaced_params(mut self) {
+    if self.prog.funcs[self.f.fid].owns_params {
+        return
+    }
+    for i, v in self.prog.funcs[self.f.fid].locals {
+        switch v.kind {
+            case Param(p):
+                if v.dynamic and v.vers.len > 0 and wheap(v.vers[0]) {
+                    l := self.local(i, 0)
+                    self.lget(l)
+                    self.rt("copy", [WT_REF], [WT_REF])
+                    self.lset(l)
+                }
+            default:
+        }
+    }
+}
+
+// What a function's code changes of its mut parameters: itself, or
+// by handing one to a function that does (see hands_of).
+fn WMod.keep_changes(mut self, int slot) {
+    self.sets[slot] = self.f.sets
+    self.passes[slot] = self.f.passes
+}
+
+// Which mut parameters each function hands back on an error (hands): the
+// ones it may change, in a function that may run inside a try and is
+// called where that's taken (but not a catch function: that one gives
+// them back as it returns).
+fn WMod.hands_of(mut self) {
+    n := self.order.len
+    bool[][] changed := self.sets
+    while true {
+        more := false
+        for k in 0..n {
+            ps := self.passes[k]
+            q := 0
+            while q < ps.len {
+                l := ps[q]
+                if !changed[k][l] and changed[ps[q + 1]][ps[q + 2]] {
+                    changed[k][l] = true
+                    more = true
+                }
+                q += 3
+            }
+        }
+        if !more {
+            break
+        }
+    }
+    for k in 0..n {
+        fid := self.order[k]
+        if !self.wanted[k] or !self.in_try[fid] or self.prog.funcs[fid].name.starts_with("\x01tryH") {
+            continue
+        }
+        for i, p in self.prog.funcs[fid].params {
+            if p.is_mut and !wbound(self.order_binds[k], i) and changed[k][i] {
+                self.hands[k].add(i)
+            }
+        }
+    }
+}
+
+// A function with mut parameters that may run inside a try: an error in
+// it leaves what they hold now in the xfer globals, for the caller to put
+// back in its variables (see call_slot), and goes on up. The try goes
+// around all of its code: no branch goes to it.
+fn WMod.hand_back(mut self, int slot, int.long[] code) -> int.long[] {
+    hands := self.hands[slot]
+    if hands.len == 0 {
+        return code
+    }
+    binds := self.order_binds[slot]
+    params := self.prog.funcs[self.order[slot]].params
+    out := [ww(W_TRY, 0)]
+    out.extend(code)
+    out.add(ww(W_CATCHALL, 0))
+    for l in hands {
+        // (its local as renumber numbered it)
+        at := l
+        for j in 0..l {
+            if wbound(binds, j) {
+                at -= 1
+            }
+        }
+        out.add(ww(W_LGET, at))
+        out.add(ww(W_XSET, self.xfer_of(params, hands, l)))
+    }
+    out.add(ww(W_RETHROW, 0))
+    out.add(ww(W_END, 0))
+    out.add(ww(W_UNREACH, 0))
+    return out
+}
+
+// The xfer global that mut parameter i of a function goes back through:
+// one of its kind, numbered among the ones the function hands back.
+fn WMod.xfer_of(mut self, FParam[] params, int[] hands, int i) -> int {
+    k := xkind(wvt0(params[i].ty))
+    n := 0
+    for j in hands {
+        if j < i and xkind(wvt0(params[j].ty)) == k {
+            n += 1
+        }
+    }
+    key := k * 1000 + n
+    if key in self.xfer_ids {
+        return self.xfer_ids[key]
+    }
+    self.xfer_kinds.add([WT_I32, WT_I64, WT_F64, WT_REF][k])
+    self.xfer_ids[key] = self.xfer_kinds.len - 1
+    return self.xfer_kinds.len - 1
+}
+
+// The calls that may get mut parameters back from an error (see call_slot),
+// now that it's known what each function hands back: a call to one that
+// hands back none of them is a plain call again.
+fn WMod.finish_hands(mut self, int.long[] code) -> int.long[] {
+    int.long[] out := []
+    j := 0
+    while j < code.len {
+        x := code[j]
+        if int(x & 255) != W_HANDS {
+            ln := wlen(code, j)
+            for q in j..j + ln {
+                out.add(code[q])
+            }
+            j += ln
+            continue
+        }
+        fi := int(x >> 8)
+        call := code[j + 1]
+        q := j + 3
+        int.long[] reads := []
+        hands := self.hands[fi]
+        params := self.prog.funcs[self.order[fi]].params
+        while int(code[q] & 255) == W_XREAD {
+            i := int(code[q] >> 8)
+            if hands.find(i) >= 0 {
+                reads.add(ww(W_XGET, self.xfer_of(params, hands, i)))
+                reads.add(code[q + 2])
+            }
+            q += 3
+        }
+        if reads.len == 0 {
+            out.add(call)
+        } else {
+            out.add(ww(W_TRY, int.long(fi + 1)))
+            out.add(call)
+            out.add(ww(W_CATCHALL, 0))
+            out.extend(reads)
+            out.add(ww(W_RETHROW, 0))
+            out.add(ww(W_END, 0))
+        }
+        // (past the rethrow and the end)
+        j = q + 2
+    }
+    return out
+}
+
+// The four kinds of wasm value, numbered (for the xfer globals).
+fn xkind(int t) -> int {
+    if t == WT_I64 {
+        return 1
+    }
+    if t == WT_F64 {
+        return 2
+    }
+    if t == WT_REF {
+        return 3
+    }
+    return 0
+}
+
+// The function behind a `try`: an error inside comes back here, and it
+// gives back false.
+fn WMod.w_caught(mut self) {
+    self.plain(W_CATCHALL)
+    self.rt("caught", wt_none(), wt_none())
+    self.k32(0)
+    muts := self.f.muts
+    for l in muts {
+        self.lget(l)
+    }
+    self.plain(W_RETURN)
+    self.close()
+    self.plain(W_UNREACH)
+}
+
+fn WMod.function(mut self, int slot) -> (int[], int.long[]) {
+    fid := self.order[slot]
+    binds := self.order_binds[slot]
+    machine := self.susp[fid]
+    params := self.prog.funcs[fid].params
+    self.f = WFn(nparams = params.len, fid = fid, machine = machine, binds = binds, in_try = self.in_try[fid], sets = [false].repeat(params.len))
+    locals := self.prog.funcs[fid].locals
+    for i, v in locals {
+        switch v.kind {
+            case Param(p): self.f.local_at[wkey(i, 0)] = p
+            case MutParam(p): self.f.local_at[wkey(i, 0)] = p
+            default:
+        }
+    }
+    for i, p in params {
+        if p.is_mut and !wbound(binds, i) {
+            self.f.muts.add(i)
+        }
+    }
+    catch := self.prog.funcs[fid].name.starts_with("\x01tryH")
+    ret := self.prog.funcs[fid].ret
+    body := self.prog.funcs[fid].body
+    if !machine {
+        if catch {
+            self.open(ww(W_TRY, 0), LB_OTHER)
+        }
+        self.own_replaced_params()
+        self.stmts(body)
+        if catch {
+            self.w_caught()
+        } else {
+            self.w_ends(ret)
+        }
+        self.keep_changes(slot)
+        return self.f.locals, self.renumber(self.f.code)
+    }
+    // a pausing function, as a state machine: a loop around a jump to the
+    // state it's in; state 0 is its start
+    st := self.new_local(WT_I32)
+    self.f.state = st
+    if catch {
+        // (its try word goes in below, before the loop, not in state 0)
+        self.f.labels.add(LB_OTHER)
+    }
+    self.f.base = self.f.labels.len
+    int.long[] first := []
+    self.f.segs.add(first)
+    self.own_replaced_params()
+    self.mstmts(body)
+    self.w_ends(ret)
+    last := self.f.code
+    cur := self.f.cur
+    self.f.segs[cur] = last
+    segs := self.f.segs
+    int.long[][] gone := []
+    self.f.segs = gone
+    n := segs.len
+    // going on after a pause: the variables come back first
+    int.long[] code := [ww(W_MODEGET, 0), ww(W_I32, 2), ww(W_OP, 0x46), ww(W_IF, 0x40), ww(W_RESTORE, 0), ww(W_END, 0)]
+    if catch {
+        code.add(ww(W_TRY, 0))
+    }
+    code.add(ww(W_LOOP, 0))
+    for k in 0..n {
+        code.add(ww(W_BLOCK, 0x40))
+    }
+    code.add(ww(W_LGET, st))
+    code.add(ww(W_TABLE, n))
+    for k in 0..n {
+        code.add(int.long(k))
+    }
+    code.add(0)
+    for k, seg in segs {
+        code.add(ww(W_END, 0))
+        j := 0
+        while j < seg.len {
+            x := seg[j]
+            ln := wlen(seg, j)
+            if int(x & 255) == W_DISPATCH {
+                code.add(ww(W_BR, (x >> 8) + int.long(n - 1 - k)))
+            } else {
+                for q in j..j + ln {
+                    code.add(seg[q])
+                }
+            }
+            j += ln
+        }
+    }
+    code.add(ww(W_END, 0))
+    code.add(ww(W_UNREACH, 0))
+    self.f.code = code
+    if catch {
+        while self.f.labels.len > 1 {
+            self.f.labels.pop()
+        }
+        self.w_caught()
+    }
+    self.keep_changes(slot)
+    // the frame: every parameter and local, in order
+    int[] frame := []
+    int[] kinds := []
+    for i, p in params {
+        if !wbound(binds, i) {
+            frame.add(i)
+            kinds.add(wvt0(p.ty))
+        }
+    }
+    for j, t in self.f.locals {
+        frame.add(params.len + j)
+        kinds.add(t)
+    }
+    int.long[] out := []
+    all := self.f.code
+    j := 0
+    while j < all.len {
+        x := all[j]
+        ln := wlen(all, j)
+        kind := int(x & 255)
+        if kind == W_SAVE {
+            for l, t in kinds {
+                out.add(ww(W_LGET, frame[l]))
+                out.add(self.frame_call(t, true))
+            }
+        } else if kind == W_RESTORE {
+            l := kinds.len - 1
+            while l >= 0 {
+                out.add(self.frame_call(kinds[l], false))
+                out.add(ww(W_LSET, frame[l]))
+                l -= 1
+            }
+        } else {
+            for q in j..j + ln {
+                out.add(all[q])
+            }
+        }
+        j += ln
+    }
+    return self.f.locals, self.renumber(out)
+}
+
+// The code with its locals numbered as wasm has them: a mut parameter that
+// stands for a global isn't one of the function's parameters.
+fn WMod.renumber(self, int.long[] code) -> int.long[] {
+    np := self.f.nparams
+    binds := self.f.binds
+    nb := 0
+    int[] at := []
+    for i in 0..np {
+        at.add(i - nb)
+        if wbound(binds, i) {
+            nb += 1
+        }
+    }
+    if nb == 0 {
+        return code
+    }
+    out := code
+    j := 0
+    while j < out.len {
+        x := out[j]
+        kind := int(x & 255)
+        if kind == W_LGET or kind == W_LSET or kind == W_LTEE {
+            l := int(x >> 8)
+            if l < np {
+                l = at[l]
+            } else {
+                l -= nb
+            }
+            out[j] = ww(kind, l)
+        }
+        j += wlen(out, j)
+    }
+    return out
+}
+
+// What the runtime calls to run a task: the function by its number, with
+// what it was given (a list), giving back its result.
+fn WMod.dispatcher(mut self) -> int.long[] {
+    n := self.spawned.len
+    int.long[] code := []
+    if n == 0 {
+        code.add(ww(W_REFNULL, 0))
+        return code
+    }
+    for k in 0..n {
+        code.add(ww(W_BLOCK, 0x40))
+    }
+    code.add(ww(W_LGET, 0))
+    code.add(ww(W_TABLE, n))
+    for k in 0..n {
+        code.add(int.long(k))
+    }
+    code.add(0)
+    for k in 0..n {
+        code.add(ww(W_END, 0))
+        fid := self.spawned[k]
+        params := self.prog.funcs[fid].params
+        for i, p in params {
+            code.add(ww(W_LGET, 1))
+            code.add(ww(W_I32, i))
+            code.add(self.rt_w("get", [WT_REF, WT_I32], [WT_REF]))
+            t := p.ty
+            if w_ref_kind(t) {
+            } else if t == T_I64 or t == T_U64 or t == T_ADDR {
+                code.add(self.rt_w("unbox_l", [WT_REF], [WT_I64]))
+            } else if t == T_F64 {
+                code.add(self.rt_w("unbox_d", [WT_REF], [WT_F64]))
+            } else {
+                code.add(self.rt_w("unbox_i", [WT_REF], [WT_I32]))
+            }
+        }
+        code.add(ww(W_CALLFN, self.fn_slot(fid)))
+        r := self.prog.funcs[fid].ret
+        if r == T_VOID or r == T_NEVER {
+            code.add(ww(W_REFNULL, 0))
+        } else if w_ref_kind(r) {
+        } else if r == T_I64 or r == T_ADDR {
+            code.add(self.rt_w("box_l", [WT_I64], [WT_REF]))
+        } else if r == T_U64 {
+            code.add(self.rt_w("box_ul", [WT_I64], [WT_REF]))
+        } else if r == T_F64 {
+            code.add(self.rt_w("box_d", [WT_F64], [WT_REF]))
+        } else if r == T_U32 {
+            code.add(self.rt_w("box_u", [WT_I32], [WT_REF]))
+        } else if r == T_BOOL {
+            code.add(self.rt_w("box_b", [WT_I32], [WT_REF]))
+        } else {
+            code.add(self.rt_w("box_i", [WT_I32], [WT_REF]))
+        }
+        code.add(ww(W_RETURN, 0))
+    }
+    code.add(ww(W_UNREACH, 0))
+    return code
+}
+
+// The compare that says a counting loop is past its end.
+fn past_end(bool wide, bool signed, bool inclusive) -> int {
+    if wide {
+        if inclusive {
+            if signed {
+                return 0x55
+            }
+            return 0x56
+        }
+        if signed {
+            return 0x59
+        }
+        return 0x5A
+    }
+    if inclusive {
+        if signed {
+            return 0x4A
+        }
+        return 0x4B
+    }
+    if signed {
+        return 0x4E
+    }
+    return 0x4F
+}
+
+// ---------- the module's bytes ----------
+
+fn leb(mut byte[] out, int.long v0) {
+    v := v0
+    while true {
+        b := int(v & 0x7F)
+        v = v >> 7
+        if v == 0 {
+            out.add(byte(b))
+            return
+        }
+        out.add(byte(b | 0x80))
+    }
+}
+
+fn sleb(mut byte[] out, int.long v0) {
+    v := v0
+    while true {
+        b := int(v & 0x7F)
+        v = v >> 7
+        done := (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0)
+        if done {
+            out.add(byte(b))
+            return
+        }
+        out.add(byte(b | 0x80))
+    }
+}
+
+fn wname(mut byte[] out, string s) {
+    bs := to_bytes(s)
+    leb(out, bs.len)
+    for b in bs {
+        out.add(b)
+    }
+}
+
+fn wsection(mut byte[] out, int id, byte[] body) {
+    out.add(byte(id))
+    leb(out, body.len)
+    for b in body {
+        out.add(b)
+    }
+}
+
+fn wencode(int.long[] code, int nimports, int mode, int xbase, int[] fn_types, mut byte[] out) {
+    k := 0
+    while k < code.len {
+        x := code[k]
+        kind := int(x & 255)
+        arg := x >> 8
+        k += 1
+        if kind == W_OP {
+            out.add(byte(int(arg)))
+        } else if kind == W_I32 {
+            out.add(0x41)
+            sleb(out, arg)
+        } else if kind == W_I64 {
+            out.add(0x42)
+            sleb(out, code[k])
+            k += 1
+        } else if kind == W_F64 {
+            out.add(0x44)
+            put64(out, code[k])
+            k += 1
+        } else if kind == W_LGET {
+            out.add(0x20)
+            leb(out, arg)
+        } else if kind == W_LSET {
+            out.add(0x21)
+            leb(out, arg)
+        } else if kind == W_LTEE {
+            out.add(0x22)
+            leb(out, arg)
+        } else if kind == W_GGET {
+            out.add(0x23)
+            leb(out, arg)
+        } else if kind == W_GSET {
+            out.add(0x24)
+            leb(out, arg)
+        } else if kind == W_XGET {
+            out.add(0x23)
+            leb(out, int.long(xbase) + arg)
+        } else if kind == W_XSET {
+            out.add(0x24)
+            leb(out, int.long(xbase) + arg)
+        } else if kind == W_MODEGET {
+            out.add(0x23)
+            leb(out, mode)
+        } else if kind == W_CALLRT {
+            out.add(0x10)
+            leb(out, arg)
+        } else if kind == W_CALLFN {
+            out.add(0x10)
+            leb(out, nimports + arg)
+        } else if kind == W_BLOCK {
+            out.add(0x02)
+            out.add(byte(int(arg)))
+        } else if kind == W_LOOP {
+            out.add(0x03)
+            out.add(0x40)
+        } else if kind == W_IF {
+            out.add(0x04)
+            out.add(byte(int(arg)))
+        } else if kind == W_TRY {
+            // (n > 0: the type of function slot n - 1, its parameters in
+            // and its results out)
+            out.add(0x06)
+            if arg == 0 {
+                out.add(0x40)
+            } else {
+                sleb(out, int.long(fn_types[int(arg) - 1]))
+            }
+        } else if kind == W_RETHROW {
+            out.add(0x09)
+            leb(out, arg)
+        } else if kind == W_ELSE {
+            out.add(0x05)
+        } else if kind == W_CATCHALL {
+            out.add(0x19)
+        } else if kind == W_END {
+            out.add(0x0B)
+        } else if kind == W_BR {
+            out.add(0x0C)
+            leb(out, arg)
+        } else if kind == W_BRIF {
+            out.add(0x0D)
+            leb(out, arg)
+        } else if kind == W_TABLE {
+            out.add(0x0E)
+            leb(out, arg)
+            for j in 0..int(arg) {
+                leb(out, code[k])
+                k += 1
+            }
+            leb(out, code[k])
+            k += 1
+        } else if kind == W_RETURN {
+            out.add(0x0F)
+        } else if kind == W_DROP {
+            out.add(0x1A)
+        } else if kind == W_REFNULL {
+            out.add(0xD0)
+            out.add(byte(WT_REF))
+        } else if kind == W_REFISNULL {
+            out.add(0xD1)
+        } else if kind == W_SELECT {
+            out.add(0x1B)
+        } else {
+            // unreachable (and the ones worked out before a function's code
+            // gets here)
+            out.add(0x00)
+        }
+    }
+}
+
+// The type section's number for a signature (each signature once).
+priv fn wtype_of(mut int[][] tp, mut int[][] tr, mut int[string] tkey, int[] p, int[] r) -> int {
+    key := "{wcode(p)}|{wcode(r)}"
+    if key in tkey {
+        return tkey[key]
+    }
+    tp.add(p)
+    tr.add(r)
+    tkey[key] = tp.len - 1
+    return tp.len - 1
+}
+
+priv fn wtypes(mut byte[] s, int[] ts) {
+    leb(s, ts.len)
+    for t in ts {
+        s.add(byte(t))
+    }
+}
+
+// ---------- what's known while compiling ----------
+
+priv fn w_text(TExpr e) -> (bool, string) {
+    switch e.kind {
+        case Str(s): return true, s
+        default: return false, ""
+    }
+}
+
+// A condition known while compiling, like `os == "windows"`: 1 true, 0
+// false, -1 not known. (Only one with nothing in it to run is known.)
+fn w_known(TExpr e) -> int {
+    switch e.kind {
+        case Bool(b):
+            if b {
+                return 1
+            }
+            return 0
+        case StrEq(a, b):
+            ka, ta := w_text(a)
+            kb, tb := w_text(b)
+            if ka and kb {
+                if ta == tb {
+                    return 1
+                }
+                return 0
+            }
+        case Unary(op, a):
+            if op == UnOp.Not {
+                k := w_known(a)
+                if k >= 0 {
+                    return 1 - k
+                }
+            }
+        case Binary(op, a, b):
+            k := w_known(a)
+            if op == BinOp.And {
+                if k == 0 {
+                    return 0
+                }
+                if k == 1 {
+                    return w_known(b)
+                }
+            } else if op == BinOp.Or {
+                if k == 1 {
+                    return 1
+                }
+                if k == 0 {
+                    return w_known(b)
+                }
+            }
+        default:
+    }
+    return -1
+}
+
+// The statements with the branches that can't run left out (what's in them
+// may be beyond this target, like `unsafe` calls to the system).
+fn w_fold(TStmt[] ss) -> TStmt[] {
+    TStmt[] out := []
+    for s in ss {
+        switch s {
+            case IfStmt(arms, els):
+                TArm[] kept := []
+                rest := els
+                for a in arms {
+                    k := w_known(a.cond)
+                    if k == 0 {
+                        continue
+                    }
+                    if k == 1 {
+                        // it always runs when it's reached: the else of the ones before
+                        rest = Body(present = true, stmts = a.body)
+                        break
+                    }
+                    kept.add(TArm(cond = a.cond, body = w_fold(a.body)))
+                }
+                if rest.present {
+                    rest = Body(present = true, stmts = w_fold(rest.stmts))
+                }
+                if kept.len > 0 {
+                    out.add(TStmt.IfStmt(kept, rest))
+                } else if rest.present {
+                    for x in rest.stmts {
+                        out.add(x)
+                    }
+                }
+            case WhileStmt(c, body): out.add(TStmt.WhileStmt(c, w_fold(body)))
+            case ForStmt(fl0):
+                fl := fl0
+                fl.body = w_fold(fl.body)
+                out.add(TStmt.ForStmt(fl))
+            case SwitchStmt(subject, cases, def):
+                TCase[] cs := []
+                for c in cases {
+                    cs.add(TCase(pats = c.pats, body = w_fold(c.body), falls = c.falls))
+                }
+                d := def
+                if d.present {
+                    d = Body(present = true, stmts = w_fold(d.stmts))
+                }
+                out.add(TStmt.SwitchStmt(subject, cs, d))
+            default: out.add(s)
+        }
+    }
+    return out
+}
+
+// The program as a wasm module (true), or what in it this target can't do
+// yet (false).
+fn wasm_generate(Program prog_in, SourceFile[] srcs, bool debug) -> (bool, byte[], Diag[]) {
+    prog0 := prog_in
+    for i in 0..prog0.funcs.len {
+        prog0.funcs[i].body = w_fold(prog0.funcs[i].body)
+    }
+    // the pausing functions, rewritten so a pause never comes in the middle
+    // of working something out (see wasm_susp.cfl)
+    susp := sp_pausing(prog0)
+    Diag[] diags := []
+    Func[] funcs := []
+    for i, f in prog0.funcs {
+        if susp[i] {
+            funcs.add(sp_hoist(f, susp, diags))
+        } else {
+            funcs.add(f)
+        }
+    }
+    prog := prog0
+    prog.funcs = funcs
+    m := WMod(prog = prog, srcs = srcs, writes = global_writes(prog), diags = diags, debug = debug, susp = susp)
+    for gi, g in prog.globals {
+        // (a replaced variable's versions share a global, one per kind of
+        // value: see WMod.local)
+        int[int] shared := {}
+        for ver in 0..max(g.vers.len, 1) {
+            t := T_I32
+            if ver < g.vers.len {
+                t = g.vers[ver]
+            }
+            kind := wvt0(t)
+            if g.dynamic {
+                if kind in shared {
+                    m.global_at[wkey(gi, ver)] = shared[kind]
+                    continue
+                }
+                shared[kind] = m.globals.len
+            }
+            m.global_at[wkey(gi, ver)] = m.globals.len
+            m.globals.add(kind)
+        }
+    }
+    // the functions that may run inside a try: the tries' own and what
+    // they call
+    m.in_try = [false].repeat(prog.funcs.len)
+    int[] todo := []
+    for f, pf in prog.funcs {
+        if pf.name.starts_with("\x01tryP") or pf.name.starts_with("\x01tryH") {
+            m.in_try[f] = true
+            todo.add(f)
+        }
+    }
+    int[] cs := []
+    while todo.len > 0 {
+        f := todo.pop()
+        cs.clear()
+        calls_of_stmts(prog.funcs[f].body, cs)
+        for c in cs {
+            if !m.in_try[c] {
+                m.in_try[c] = true
+                todo.add(c)
+            }
+        }
+    }
+    m.lit_base = m.globals.len
+    // the functions that are reached, from the program's own code on
+    m.fn_slot(prog.main)
+    int[][] body_locals := []
+    int.long[][] body_codes := []
+    i := 0
+    while i < m.order.len {
+        bl, bc := m.function(i)
+        body_locals.add(bl)
+        body_codes.add(bc)
+        i += 1
+    }
+    if m.any_hands {
+        m.hands_of()
+        for k in 0..body_codes.len {
+            body_codes[k] = m.hand_back(k, m.finish_hands(body_codes[k]))
+        }
+    }
+    if m.diags.len > 0 {
+        byte[] nothing := []
+        return false, nothing, m.diags
+    }
+    run_task := m.dispatcher()
+    // the start: every literal becomes a runtime string, and the types are
+    // handed over
+    types := m.type_table()
+    int.long[] init := []
+    types_lit := m.lit_w(types)
+    lit_call := m.rt_w("lit", [WT_I32, WT_I32], [WT_REF])
+    types_call := m.rt_w("types", [WT_REF], wt_none())
+    deep := overflow_message(prog)
+    deep_lit := int.long(0)
+    deep_call := int.long(0)
+    if deep != "" {
+        deep_lit = m.lit_w(deep)
+        deep_call = m.rt_w("overflow", [WT_REF], wt_none())
+    }
+    byte[] data := []
+    for k, s in m.lits {
+        bs := to_bytes(s)
+        init.add(ww(W_I32, data.len))
+        init.add(ww(W_I32, bs.len))
+        init.add(lit_call)
+        init.add(ww(W_GSET, m.lit_base + k))
+        for b in bs {
+            data.add(b)
+        }
+    }
+    init.add(types_lit)
+    init.add(types_call)
+    if deep != "" {
+        init.add(deep_lit)
+        init.add(deep_call)
+    }
+    nimports := m.imp_names.len
+    nuser := m.order.len
+
+    // the type section: each signature once
+    int[][] tp := []
+    int[][] tr := []
+    int[string] tkey := {}
+    int[] import_types := []
+    for k in 0..nimports {
+        import_types.add(wtype_of(tp, tr, tkey, m.imp_params[k], m.imp_results[k]))
+    }
+    int[] fn_types := []
+    for k, fid in m.order {
+        ps, rs := m.sig_b(fid, m.order_binds[k])
+        fn_types.add(wtype_of(tp, tr, tkey, ps, rs))
+    }
+    fn_types.add(wtype_of(tp, tr, tkey, wt_none(), wt_none()))
+    fn_types.add(wtype_of(tp, tr, tkey, [WT_I32, WT_REF], [WT_REF]))
+
+    byte[] out := []
+    for b in [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00] {
+        out.add(byte(b))
+    }
+    byte[] s1 := []
+    leb(s1, tp.len)
+    for k in 0..tp.len {
+        s1.add(0x60)
+        wtypes(s1, tp[k])
+        wtypes(s1, tr[k])
+    }
+    wsection(out, 1, s1)
+    byte[] s2 := []
+    leb(s2, nimports)
+    for k, n in m.imp_names {
+        wname(s2, "rt")
+        wname(s2, n)
+        s2.add(0x00)
+        leb(s2, import_types[k])
+    }
+    wsection(out, 2, s2)
+    byte[] s3 := []
+    leb(s3, fn_types.len)
+    for t in fn_types {
+        leb(s3, t)
+    }
+    wsection(out, 3, s3)
+    // one memory: the literals' bytes
+    pages := (data.len + 65535) / 65536
+    byte[] s5 := []
+    s5.add(0x01)
+    s5.add(0x00)
+    leb(s5, max(pages, 1))
+    wsection(out, 5, s5)
+    // the globals: the program's, the literals, the xfer ones, and last the
+    // mode (0 running, 1 pausing, 2 going on after a pause), which the
+    // runtime sets
+    byte[] s6 := []
+    xbase := m.globals.len + m.lits.len
+    nglobals := xbase + m.xfer_kinds.len
+    mode := nglobals
+    leb(s6, nglobals + 1)
+    for k in 0..nglobals + 1 {
+        t := WT_REF
+        if k == nglobals {
+            t = WT_I32
+        } else if k < m.globals.len {
+            t = m.globals[k]
+        } else if k >= xbase {
+            t = m.xfer_kinds[k - xbase]
+        }
+        s6.add(byte(t))
+        s6.add(0x01)
+        if t == WT_I64 {
+            s6.add(0x42)
+            s6.add(0x00)
+        } else if t == WT_F64 {
+            s6.add(0x44)
+            put64(s6, 0)
+        } else if t == WT_REF {
+            s6.add(0xD0)
+            s6.add(byte(WT_REF))
+        } else {
+            s6.add(0x41)
+            s6.add(0x00)
+        }
+        s6.add(0x0B)
+    }
+    wsection(out, 6, s6)
+    byte[] s7 := []
+    leb(s7, 5)
+    wname(s7, "mem")
+    s7.add(0x02)
+    s7.add(0x00)
+    wname(s7, "mode")
+    s7.add(0x03)
+    leb(s7, mode)
+    wname(s7, "main")
+    s7.add(0x00)
+    leb(s7, nimports)
+    wname(s7, "init")
+    s7.add(0x00)
+    leb(s7, nimports + nuser)
+    wname(s7, "run_task")
+    s7.add(0x00)
+    leb(s7, nimports + nuser + 1)
+    wsection(out, 7, s7)
+    int[] no_locals := []
+    body_locals.add(no_locals)
+    body_codes.add(init)
+    body_locals.add(no_locals)
+    body_codes.add(run_task)
+    byte[] s10 := []
+    leb(s10, body_codes.len)
+    for k in 0..body_codes.len {
+        byte[] b := []
+        leb(b, body_locals[k].len)
+        for t in body_locals[k] {
+            b.add(0x01)
+            b.add(byte(t))
+        }
+        wencode(body_codes[k], nimports, mode, xbase, fn_types, b)
+        b.add(0x0B)
+        leb(s10, b.len)
+        for x in b {
+            s10.add(x)
+        }
+    }
+    wsection(out, 10, s10)
+    if data.len > 0 {
+        byte[] s11 := []
+        for x in [0x01, 0x00, 0x41, 0x00, 0x0B] {
+            s11.add(byte(x))
+        }
+        leb(s11, data.len)
+        for x in data {
+            s11.add(x)
+        }
+        wsection(out, 11, s11)
+    }
+    Diag[] none_d := []
+    return true, out, none_d
+}

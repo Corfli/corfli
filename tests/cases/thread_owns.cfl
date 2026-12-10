@@ -1,0 +1,131 @@
+// a function only ever started as a thread owns what it's given: its
+// strings, lists and structs are moved on (not copied) and freed by it.
+// Functions that are also called keep the old way.
+struct Box {
+    string name
+    int[] items
+}
+
+// hands its list on, changed (the list moves into the result)
+fn grow(int[] xs, int n) -> int[] {
+    mine := xs
+    for i in 0..n {
+        mine.add(i)
+    }
+    return mine
+}
+
+// gives its parameter straight back
+fn same(string s) -> string {
+    return s
+}
+
+// puts its parameters in a struct
+fn boxed(string name, int[] items) -> Box {
+    return Box(name = name, items = items)
+}
+
+// takes the items out of its list one by one
+fn drain(Box[] bs) -> string {
+    mine := bs
+    out := ""
+    while mine.len > 0 {
+        one := mine.pop()
+        out += "{one.name}:{one.items.len} "
+    }
+    return out
+}
+
+// a string replaced from an inner block
+fn renamed(string s, bool twice) -> string {
+    if twice {
+        s := s + s
+        return s
+    }
+    return s + "!"
+}
+
+// a list replaced from an inner block
+fn relist(int[] xs, bool again) -> int[] {
+    if again {
+        xs := [xs.len, 2]
+        return xs
+    }
+    return xs
+}
+
+// only reads them (each is freed at the end)
+fn total(Box b, int[] extra) -> int {
+    t := 0
+    for v in b.items {
+        t += v
+    }
+    for v in extra {
+        t += v
+    }
+    return t + b.name.len
+}
+
+// started as a thread and called too: it borrows, as any function
+fn both(int[] xs) -> int {
+    mine := xs
+    mine.add(1)
+    return mine.len
+}
+
+data := [1, 2, 3]
+a := thread grow(data, 3)
+b := thread grow([9], 2)
+print(await a, await b, data)
+
+word := "hello"
+c := thread same(word)
+d := thread same("lit")
+print(await c, await d, word)
+
+e := thread boxed(word, data)
+print(await e)
+
+Box[] shelf := [Box(name = "x", items = [1]), Box(name = "y", items = [1, 2])]
+f := thread drain(shelf)
+print(await f, shelf.len)
+
+g := thread renamed("ab", true)
+h := thread renamed("ab", false)
+print(await g, await h)
+l1 := thread relist(data, true)
+l2 := thread relist(data, false)
+print(await l1, await l2)
+
+i := thread total(Box(name = "four", items = [10, 20]), data)
+print(await i)
+
+j := thread both(data)
+print(await j, both(data), data)
+
+// many rounds: what each thread owns is freed once, by it
+thread int[] rounds := []
+for k in 0..200 {
+    big := [k].repeat(1000)
+    rounds.add(thread total(Box(name = "r{k}", items = big), [k]))
+    rl := thread relist(big, k % 2 == 0)
+    if (await rl).len == 0 {
+        print("empty")
+    }
+    if rounds.len == 8 {
+        sum := 0
+        for r in await rounds {
+            sum += r
+        }
+        if k == 199 {
+            print(sum)
+        }
+    }
+}
+string[] ws := []
+for k in 0..20 {
+    t := thread same("w{k}")
+    ws.add("{k}")
+    ws[k] = await t
+}
+print(ws.join(","))

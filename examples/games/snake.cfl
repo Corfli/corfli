@@ -1,0 +1,128 @@
+// Snake: eat the apples, don't bite yourself or the wall. The arrow keys
+// (or W A S D) steer; space starts over.
+include modules/corgame
+
+const CELL := 10
+const COLS := 32
+const ROWS := 19
+
+g := game_open(COLS * CELL, ROWS * CELL + 10, "Snake", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+int[] xs := []
+int[] ys := []
+dx := 1
+dy := 0
+next_dx := 1
+next_dy := 0
+apple_x := 0
+apple_y := 0
+alive := true
+score := 0
+best := 0
+timer := 0.0
+
+fn place_apple() {
+    while true {
+        apple_x = random(0, COLS - 1)
+        apple_y = random(0, ROWS - 1)
+        free := true
+        for i in 0..xs.len {
+            if xs[i] == apple_x and ys[i] == apple_y {
+                free = false
+            }
+        }
+        if free {
+            return
+        }
+    }
+}
+
+fn reset() {
+    xs := [8, 7, 6]
+    ys := [9, 9, 9]
+    dx = 1
+    dy = 0
+    next_dx = 1
+    next_dy = 0
+    alive = true
+    score = 0
+    timer = 0.0
+    place_apple()
+}
+reset()
+
+while g.running() {
+    if (g.pressed("left") or g.pressed("a")) and dx == 0 {
+        next_dx = -1
+        next_dy = 0
+    }
+    if (g.pressed("right") or g.pressed("d")) and dx == 0 {
+        next_dx = 1
+        next_dy = 0
+    }
+    if (g.pressed("up") or g.pressed("w")) and dy == 0 {
+        next_dx = 0
+        next_dy = -1
+    }
+    if (g.pressed("down") or g.pressed("s")) and dy == 0 {
+        next_dx = 0
+        next_dy = 1
+    }
+    if !alive and g.pressed("space") {
+        reset()
+    }
+
+    // a step every so often, sooner as the snake grows
+    timer += g.dt
+    pace := max(0.05, 0.13 - 0.002 * xs.len)
+    if alive and timer >= pace {
+        timer -= pace
+        dx = next_dx
+        dy = next_dy
+        hx := xs[0] + dx
+        hy := ys[0] + dy
+        if hx < 0 or hy < 0 or hx >= COLS or hy >= ROWS {
+            alive = false
+        }
+        for i in 0..xs.len - 1 {
+            if xs[i] == hx and ys[i] == hy {
+                alive = false
+            }
+        }
+        if alive {
+            xs.insert(0, hx)
+            ys.insert(0, hy)
+            if hx == apple_x and hy == apple_y {
+                score++
+                best = max(best, score)
+                place_apple()
+            } else {
+                xs.pop()
+                ys.pop()
+            }
+        }
+    }
+
+    g.fill(rgb(16, 22, 18))
+    g.rect(0, 0, g.width, 10, rgb(26, 36, 30))
+    g.text("score {score}", 4, 0, rgb(220, 235, 220))
+    g.text("best {best}", g.width - 70, 0, rgb(140, 170, 140))
+    g.rect(apple_x * CELL + 2, apple_y * CELL + 12, CELL - 4, CELL - 4, rgb(235, 80, 80))
+    for i in 0..xs.len {
+        c := rgb(90, 190, 100)
+        if i == 0 {
+            c = rgb(150, 235, 140)
+        }
+        g.rect(xs[i] * CELL + 1, ys[i] * CELL + 11, CELL - 2, CELL - 2, c)
+    }
+    if !alive {
+        g.text("ouch!", 160 - text_width("ouch!", 2) / 2, 80, rgb(255, 255, 255), 2)
+        g.text("space: again", 124, 108, rgb(150, 180, 150))
+    }
+    g.show()
+    g.tick(60)
+}

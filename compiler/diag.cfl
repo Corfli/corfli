@@ -1,0 +1,38 @@
+// Where something is in the source, and what's wrong with it.
+
+// A span is where something is: which file, and from which byte to which.
+// It's kept in one int.long (file in the top 12 bits, then 26 bits each
+// for the start and the end: 4,096 files of 64 MB), so a tree's nodes
+// each hold theirs without a block of its own.
+fn span_new(int file, int lo, int hi) -> int.long {
+    return int.long(file) << 52 | int.long(lo) << 26 | int.long(hi)
+}
+
+fn span_file(int.long s) -> int {
+    return int(s >> 52)
+}
+
+fn span_lo(int.long s) -> int {
+    return int(s >> 26 & 0x3FFFFFF)
+}
+
+fn span_hi(int.long s) -> int {
+    return int(s & 0x3FFFFFF)
+}
+
+// The span from the start of one to the end of the other.
+fn span_join(int.long a, int.long b) -> int.long {
+    return span_new(span_file(a), min(span_lo(a), span_lo(b)), max(span_hi(a), span_hi(b)))
+}
+
+struct Diag {
+    string msg
+    bool has_span
+    int.long span
+    string label
+    string[] notes
+}
+
+fn diag_at(int file, int lo, int hi, string msg) -> Diag {
+    return Diag(msg = msg, has_span = true, span = span_new(file, lo, hi))
+}

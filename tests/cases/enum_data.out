@@ -1,0 +1,10 @@
+(2 + (3 * -abcd)) = -10
+sum(1, (2 + (3 * -abcd)), nothing, 10) = 1
+leaf 1
+nothing
+leaf x
+true true false true
+5 6
+1999000
+Label("hi", 3) Dot Circle(1.5) Framed(Label("hi", 3)) Group([Label("hi", 3), Dot]) Card(s = Label("hi", 3), n = 2)
+15

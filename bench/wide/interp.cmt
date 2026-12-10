@@ -1,0 +1,10 @@
+use basic
+fun main() {
+    total = 0
+    string name = "player"
+    for (i in 0 to 1000000) {
+        string s = "{name} #{i} has {i * 3} points ({i % 7} wins)"
+        total += len(s)
+    }
+    printl(total)
+}

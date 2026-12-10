@@ -1,0 +1,1436 @@
+// The optimizer, part 5 (opt.rs, codegen.rs): calls replaced by the
+// callee's body, a function's own calls turned into loops, and the order the
+// program's functions are optimized in.
+include opt4.cfl
+include lower_val.cfl
+
+const SELF_DEPTH := 3
+
+// ---------- inlining ----------
+
+fn is_divide(int o) -> bool {
+    return o == OP_SDIV or o == OP_SREM or o == OP_UDIV or o == OP_UREM or o == OP_SDIV32 or o == OP_SREM32 or o == OP_UDIV32 or o == OP_UREM32
+}
+
+// What an easy-case check may hold.
+fn stub_cheap(Inst i) -> bool {
+    if i.op == I_PARAM or i.op == I_CONST or i.op == I_COPY or i.op == I_UN or i.op == I_CMP {
+        return true
+    }
+    // a division can fault; it stays in the function
+    return i.op == I_BIN and !is_divide(i.sub)
+}
+
+// A function that starts by checking for an easy case and returns it right
+// away gets a small copy of just that: the check, the easy return, and a
+// call of the whole function for the rest (ok: false when it has none).
+fn easy_stub(LFunc callee, int id) -> (bool, LFunc) {
+    if callee.catch or callee.blocks.len == 0 {
+        return false, LFunc()
+    }
+    b0 := callee.blocks[0]
+    if b0.phis.len > 0 or b0.insts.len > 12 {
+        return false, LFunc()
+    }
+    for i in b0.insts {
+        if !stub_cheap(i) {
+            return false, LFunc()
+        }
+    }
+    if b0.term.kind != TM_BR {
+        return false, LFunc()
+    }
+    t := b0.term.t
+    other := b0.term.f
+    easy := -1
+    for e in [t, other] {
+        blk := callee.blocks[e]
+        if e != 0 and blk.phis.len == 0 and blk.preds.len == 1 and blk.preds[0] == 0 and blk.insts.len <= 8 and blk.term.kind == TM_RET {
+            all := true
+            for i in blk.insts {
+                if !stub_cheap(i) {
+                    all = false
+                }
+            }
+            if all {
+                easy = e
+                break
+            }
+        }
+    }
+    if easy < 0 {
+        return false, LFunc()
+    }
+    slow := t
+    if easy == t {
+        slow = other
+    }
+    if slow == easy {
+        return false, LFunc()
+    }
+    // the parameters, by index: all of them, each once
+    int[] pidx := []
+    int[] pval := []
+    for i in b0.insts {
+        if i.op == I_PARAM {
+            pidx.add(i.msg)
+            pval.add(i.d)
+        }
+    }
+    for x in 1..pidx.len {
+        j := x
+        while j > 0 and (pidx[j - 1] > pidx[j] or (pidx[j - 1] == pidx[j] and pval[j - 1] > pval[j])) {
+            a := pidx[j - 1]
+            pidx[j - 1] = pidx[j]
+            pidx[j] = a
+            c := pval[j - 1]
+            pval[j - 1] = pval[j]
+            pval[j] = c
+            j -= 1
+        }
+    }
+    if pidx.len != callee.param_words {
+        return false, LFunc()
+    }
+    for k in 0..pidx.len {
+        if pidx[k] != k {
+            return false, LFunc()
+        }
+    }
+    nret := callee.blocks[easy].term.vals.len
+    s := callee
+    c := s.new_block()
+    int[] rets := []
+    for k in 0..nret {
+        rets.add(s.new_v())
+    }
+    s.blocks[c].insts.add(i_call(rets, CK_FN, int.long(id), pval))
+    s.blocks[c].term = t_ret(rets)
+    s.blocks[c].preds = [0]
+    if s.blocks[0].term.t == slow {
+        s.blocks[0].term.t = c
+    }
+    if s.blocks[0].term.f == slow {
+        s.blocks[0].term.f = c
+    }
+    // only the check and the easy return are left: no slots or messages
+    s.slots.clear()
+    s.stubs.clear()
+    return true, s
+}
+
+// The blocks a block end goes to, each through m.
+fn term_map_blocks(mut Term t, int[] m) {
+    if t.kind == TM_JMP {
+        t.t = m[t.t]
+    } else if t.kind == TM_BR {
+        t.t = m[t.t]
+        t.f = m[t.f]
+    } else if t.kind == TM_TABLE {
+        for k in 0..t.vals.len {
+            t.vals[k] = m[t.vals[k]]
+        }
+        t.other = m[t.other]
+    }
+}
+
+// Replaces the call at f.blocks[b].insts[i] with a copy of callee's body.
+fn inline_at(mut LFunc f, int b, int i, LFunc callee) {
+    int[] sb1 := []
+    // the code after the call moves to a new block (moved, not copied:
+    // popped off backwards here, put back in order at the end)
+    Inst[] tail_back := []
+    while f.blocks[b].insts.len > i + 1 {
+        tail_back.add(f.blocks[b].insts.pop())
+    }
+    call := f.blocks[b].insts.pop()
+    rets := call.rets
+    args := call.args
+    cont := f.new_block()
+    term := f.blocks[b].term
+    f.blocks[b].term = Term(kind = TM_UNREACHABLE)
+    int[] seen := []
+    term.succs_into(sb1)
+    for x in sb1 {
+        if x in seen {
+            continue
+        }
+        seen.add(x)
+        for k in 0..f.blocks[x].preds.len {
+            if f.blocks[x].preds[k] == b {
+                f.blocks[x].preds[k] = cont
+            }
+        }
+        for k in 0..f.blocks[x].phis.len {
+            for j in 0..f.blocks[x].phis[k].from.len {
+                if f.blocks[x].phis[k].from[j] == b {
+                    f.blocks[x].phis[k].from[j] = cont
+                }
+            }
+        }
+    }
+    f.blocks[cont].term = term
+
+    // new names for the callee's values, blocks, slots and messages
+    int[] vmap := []
+    for k in 0..callee.nv {
+        vmap.add(f.new_v())
+    }
+    for cb in callee.blocks {
+        for inst in cb.insts {
+            if inst.op == I_PARAM {
+                vmap[inst.d] = args[inst.msg]
+            }
+        }
+    }
+    live := lf_reachable(callee)
+    int[] bmap := [-1].repeat(callee.blocks.len)
+    for cb in 0..callee.blocks.len {
+        if live[cb] {
+            bmap[cb] = f.new_block()
+        }
+    }
+    int[] smap := []
+    for w in callee.slots {
+        smap.add(f.slot(w))
+    }
+    stub0 := f.stubs.len
+    f.stubs.extend(callee.stubs)
+
+    int[] rb_list := []
+    int[][] rv_list := []
+    for cb in 0..callee.blocks.len {
+        if !live[cb] {
+            continue
+        }
+        blk := callee.blocks[cb]
+        nb := bmap[cb]
+        Phi[] phis := []
+        for ph in blk.phis {
+            int[] from := []
+            int[] vals := []
+            for j in 0..ph.from.len {
+                from.add(bmap[ph.from[j]])
+                vals.add(vmap[ph.vals[j]])
+            }
+            phis.add(Phi(d = vmap[ph.d], from = from, vals = vals))
+        }
+        Inst[] insts := []
+        for inst in blk.insts {
+            if inst.op == I_PARAM {
+                continue
+            }
+            ni := inst
+            if ni.op == I_LOAD or ni.op == I_LOADN or ni.op == I_LEA or ni.op == I_STORE or ni.op == I_STOREN {
+                if ni.addr.base == A_SLOT {
+                    ni.addr.x = smap[ni.addr.x]
+                }
+            } else if ni.op == I_TRAP {
+                ni.msg += stub0
+            }
+            o := ni.op
+            if o == I_CONST or o == I_COPY or o == I_BIN or o == I_UN or o == I_CMP or o == I_FCMP or o == I_LOAD or o == I_LOADN or o == I_LEA {
+                ni.d = vmap[ni.d]
+            } else if o == I_CALL {
+                for k in 0..ni.rets.len {
+                    ni.rets[k] = vmap[ni.rets[k]]
+                }
+            }
+            ni.remap(vmap)
+            insts.add(ni)
+        }
+        nt := blk.term
+        if nt.kind == TM_RET {
+            rb_list.add(nb)
+            rv_list.add([vmap[v] for v in nt.vals])
+            nt = t_jmp(cont)
+        } else {
+            term_map_blocks(nt, bmap)
+            nt.remap(vmap)
+        }
+        int[] preds := [b]
+        if cb != 0 {
+            preds = [bmap[p] for p in blk.preds]
+        }
+        f.blocks[nb] = LBlock(phis = phis, insts = insts, term = nt, preds = preds)
+    }
+    f.blocks[b].term = t_jmp(bmap[0])
+    f.blocks[cont].preds = rb_list
+
+    // the call's results
+    Inst[] head := []
+    for k, r in rets {
+        int[] from := []
+        int[] vals := []
+        for q in 0..rb_list.len {
+            rb := rb_list[q]
+            v := 0
+            if k < rv_list[q].len {
+                v = rv_list[q][k]
+            } else {
+                v = f.new_v()
+                f.blocks[rb].insts.add(i_const(v, 0))
+            }
+            from.add(rb)
+            vals.add(v)
+        }
+        if from.len == 0 {
+            head.add(i_const(r, 0))
+        } else if from.len == 1 {
+            head.add(i_copy(r, vals[0]))
+        } else {
+            f.blocks[cont].phis.add(Phi(d = r, from = from, vals = vals))
+        }
+    }
+    while tail_back.len > 0 {
+        head.add(tail_back.pop())
+    }
+    f.blocks[cont].insts = head
+}
+
+// A small function that still calls itself once gets a copy of `base`
+// (itself, before any copies) at that call.
+fn inline_self(mut LFunc f, int me, LFunc base) -> bool {
+    int[] sb := []
+    int[] si := []
+    for b, blk in f.blocks {
+        for i, inst in blk.insts {
+            if inst.op == I_CALL and inst.ck == CK_FN and int(inst.cf) == me {
+                sb.add(b)
+                si.add(i)
+            }
+        }
+    }
+    if sb.len != 1 or lf_size(base) > 40 or lf_size(f) > 400 {
+        return false
+    }
+    inline_at(f, sb[0], si[0], base)
+    return true
+}
+
+// ---------- tail recursion ----------
+
+// How many calls of itself f has.
+fn self_calls(LFunc f, int me) -> int {
+    n := 0
+    for blk in f.blocks {
+        for i in blk.insts {
+            if i.op == I_CALL and i.ck == CK_FN and int(i.cf) == me {
+                n += 1
+            }
+        }
+    }
+    return n
+}
+
+// `return f(x)` and `return a + f(x)` (also `*`) in f become a loop back
+// to the start, with an accumulator for the `+`/`*`.
+fn tail_recursion(mut LFunc f, int me) -> bool {
+    int[] sb2 := []
+    if self_calls(f, me) == 0 {
+        return false
+    }
+    live := lf_reachable(f)
+    bool[int] def_lea_slot := {}
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_LEA and i.addr.base == A_SLOT {
+                def_lea_slot[i.d] = true
+            }
+        }
+    }
+    // sites: block, the call's place, the other value (-1: a plain return)
+    int[] site_b := []
+    int[] site_call := []
+    int[] site_other := []
+    has_acc := false
+    acc_op := 0
+    acc_wrap := -1
+    int[] others := []
+    for bi, blk in f.blocks {
+        if !live[bi] or blk.term.kind != TM_RET {
+            continue
+        }
+        vals := blk.term.vals
+        n := blk.insts.len
+        // return f(...)
+        if n >= 1 {
+            x := blk.insts[n - 1]
+            if x.op == I_CALL and x.ck == CK_FN and int(x.cf) == me and x.rets == vals and x.rets.len > 0 {
+                site_b.add(bi)
+                site_call.add(n - 1)
+                site_other.add(-1)
+                continue
+            }
+        }
+        // return wrap(x op f(...))
+        if vals.len == 1 {
+            r := vals[0]
+            wrap := -1
+            s := r
+            tail := 1
+            if n > 0 {
+                last := blk.insts[n - 1]
+                if last.op == I_UN and last.d == r and !(last.sub == U_NEG or last.sub == U_NOT or last.sub == U_FSQRT) {
+                    wrap = last.sub
+                    s = last.a
+                    tail = 2
+                }
+            }
+            found := false
+            if n >= tail + 1 {
+                bn := blk.insts[n - tail]
+                if bn.op == I_BIN and bn.b.is_v and bn.d == s and (bn.sub == OP_ADD or bn.sub == OP_MUL) and n - tail - 1 >= 0 {
+                    cl := blk.insts[n - tail - 1]
+                    if cl.op == I_CALL and cl.ck == CK_FN and int(cl.cf) == me and cl.rets.len == 1 {
+                        c := cl.rets[0]
+                        other := -1
+                        if bn.a == c and bn.b.v != c {
+                            other = bn.b.v
+                        } else if bn.b.v == c and bn.a != c {
+                            other = bn.a
+                        }
+                        if other >= 0 {
+                            if has_acc and !(acc_op == bn.sub and acc_wrap == wrap) {
+                                return false
+                            }
+                            has_acc = true
+                            acc_op = bn.sub
+                            acc_wrap = wrap
+                            site_b.add(bi)
+                            site_call.add(n - tail - 1)
+                            site_other.add(other)
+                            found = true
+                        }
+                    }
+                }
+            }
+            if found {
+                continue
+            }
+        }
+        others.add(bi)
+    }
+    if site_b.len == 0 {
+        return false
+    }
+    // an argument pointing into this call's own frame would be clobbered
+    for k in 0..site_b.len {
+        for a in f.blocks[site_b[k]].insts[site_call[k]].args {
+            if a in def_lea_slot {
+                return false
+            }
+        }
+    }
+    if has_acc {
+        for b in others {
+            if f.blocks[b].term.kind == TM_RET and f.blocks[b].term.vals.len != 1 {
+                return false
+            }
+        }
+    }
+
+    // the entry keeps only the parameters; everything else moves to a loop head
+    head := f.new_block()
+    entry := f.blocks[0].insts
+    Inst[] params := []
+    Inst[] rest := []
+    for i in entry {
+        if i.op == I_PARAM {
+            params.add(i)
+        } else {
+            rest.add(i)
+        }
+    }
+    f.blocks[0].insts = params
+    f.blocks[head].insts = rest
+    term := f.blocks[0].term
+    f.blocks[0].term = t_jmp(head)
+    int[] seen := []
+    term.succs_into(sb2)
+    for x in sb2 {
+        if x in seen {
+            continue
+        }
+        seen.add(x)
+        for k in 0..f.blocks[x].preds.len {
+            if f.blocks[x].preds[k] == 0 {
+                f.blocks[x].preds[k] = head
+            }
+        }
+        for k in 0..f.blocks[x].phis.len {
+            for j in 0..f.blocks[x].phis[k].from.len {
+                if f.blocks[x].phis[k].from[j] == 0 {
+                    f.blocks[x].phis[k].from[j] = head
+                }
+            }
+        }
+    }
+    f.blocks[head].term = term
+    f.blocks[head].preds = [0]
+    // each parameter becomes a phi in the loop head
+    int[] pmap := identity_alias(f.nv)
+    for p in params {
+        phi := f.new_v()
+        pmap[p.d] = phi
+        f.blocks[head].phis.add(Phi(d = phi, from = [0], vals = [p.d]))
+    }
+    for bi in 1..f.blocks.len {
+        if bi != head {
+            for k in 0..f.blocks[bi].phis.len {
+                for j in 0..f.blocks[bi].phis[k].vals.len {
+                    a := f.blocks[bi].phis[k].vals[j]
+                    if a < pmap.len {
+                        f.blocks[bi].phis[k].vals[j] = pmap[a]
+                    }
+                }
+            }
+        }
+        for k in 0..f.blocks[bi].insts.len {
+            ins := f.blocks[bi].insts[k]
+            ins.remap(pmap)
+            f.blocks[bi].insts[k] = ins
+        }
+        tm := f.blocks[bi].term
+        tm.remap(pmap)
+        f.blocks[bi].term = tm
+    }
+    acc_phi := -1
+    if has_acc {
+        id := f.new_v()
+        int.long start := 0
+        if acc_op == OP_MUL {
+            start = 1
+        }
+        f.blocks[0].insts.add(i_const(id, start))
+        acc_phi = f.new_v()
+        f.blocks[head].phis.add(Phi(d = acc_phi, from = [0], vals = [id]))
+    }
+    for k in 0..site_b.len {
+        b := site_b[k]
+        call := site_call[k]
+        args := f.blocks[b].insts[call].args
+        while f.blocks[b].insts.len > call {
+            f.blocks[b].insts.pop()
+        }
+        // `other` was found before the parameters became phis
+        other := site_other[k]
+        if other >= 0 and other < pmap.len {
+            other = pmap[other]
+        }
+        new_acc := -1
+        if has_acc and other >= 0 {
+            new_acc = tail_combine(f, b, acc_phi, acc_op, acc_wrap, other)
+        } else if has_acc {
+            new_acc = acc_phi
+        }
+        f.blocks[b].term = t_jmp(head)
+        f.blocks[head].preds.add(b)
+        for q in 0..f.blocks[head].phis.len {
+            if q < args.len {
+                f.blocks[head].phis[q].from.add(b)
+                f.blocks[head].phis[q].vals.add(args[q])
+            } else if new_acc >= 0 {
+                f.blocks[head].phis[q].from.add(b)
+                f.blocks[head].phis[q].vals.add(new_acc)
+            }
+        }
+    }
+    if has_acc {
+        for b in others {
+            if f.blocks[b].term.kind != TM_RET {
+                continue
+            }
+            t := tail_combine(f, b, acc_phi, acc_op, acc_wrap, f.blocks[b].term.vals[0])
+            f.blocks[b].term = t_ret([t])
+        }
+    }
+    return true
+}
+
+fn tail_combine(mut LFunc f, int b, int acc_phi, int op, int wrap, int x) -> int {
+    d := f.new_v()
+    f.blocks[b].insts.add(i_bin(d, op, acc_phi, opd_v(x)))
+    if wrap >= 0 {
+        e := f.new_v()
+        f.blocks[b].insts.add(i_un(e, wrap, d))
+        return e
+    }
+    return d
+}
+
+// ---------- the program's functions, in order ----------
+
+// What's known while a program's functions are optimized, by function:
+// which are small enough to copy, which have an easy stub, and where the
+// finished small ones and the stubs are kept in done and easy (-1: not
+// here). The program's own has a place for every function (at_done[f] ==
+// at_easy[f] == f); a part's on a thread only for what it may copy.
+// The program's also has what each finished function still calls (calls).
+// (Lists by function rather than maps: a function is put in and read where
+// it is, never copied on the way.)
+struct OptState {
+    bool[] small
+    bool[] has_easy
+    int[] at_done
+    int[] at_easy
+    LFunc[] done
+    LFunc[] easy
+    int[][] calls
+}
+
+fn opt_state(int n) -> OptState {
+    int[] at := []
+    for k in 0..n {
+        at.add(k)
+    }
+    return OptState(done = [LFunc()].repeat(n), small = [false].repeat(n), has_easy = [false].repeat(n), easy = [LFunc()].repeat(n), at_done = at, at_easy = at, calls = [[]].repeat(n))
+}
+
+// A part's: nothing kept yet.
+fn part_state(int n) -> OptState {
+    return OptState(small = [false].repeat(n), has_easy = [false].repeat(n), at_done = [-1].repeat(n), at_easy = [-1].repeat(n))
+}
+
+// Keeps a copy of f as function fid's finished code.
+fn OptState.keep_done(mut self, int fid, LFunc f) {
+    if self.at_done[fid] < 0 {
+        self.at_done[fid] = self.done.len
+        self.done.add(f)
+    } else {
+        self.done[self.at_done[fid]] = f
+    }
+}
+
+// Keeps a copy of stub as function fid's easy stub.
+fn OptState.keep_easy(mut self, int fid, LFunc stub) {
+    if self.at_easy[fid] < 0 {
+        self.at_easy[fid] = self.easy.len
+        self.easy.add(stub)
+    } else {
+        self.easy[self.at_easy[fid]] = stub
+    }
+}
+
+// Copies small callees into f (the finished ones in st, or this group's
+// earlier members). Returns true if anything was inlined.
+fn inline_calls(mut LFunc f, int me, OptState st) -> bool {
+    count := 0
+    any := false
+    // (the search goes on from the block of the last call taken: the blocks
+    // before it are as they were, and what was after the call is in a new
+    // block at the end)
+    from := 0
+    while count < 64 and lf_size(f) <= 4000 {
+        fb := -1
+        fi := -1
+        fid := -1
+        for b in from..f.blocks.len {
+            for i in 0..f.blocks[b].insts.len {
+                if f.blocks[b].insts[i].op != I_CALL {
+                    continue
+                }
+                x := f.blocks[b].insts[i]
+                if x.op == I_CALL and x.ck == CK_FN {
+                    id := int(x.cf)
+                    if id == me or !st.small[id] {
+                        continue
+                    }
+                    fb = b
+                    fi = i
+                    fid = id
+                    break
+                }
+            }
+            if fb >= 0 {
+                break
+            }
+        }
+        if fb < 0 {
+            break
+        }
+        inline_at(f, fb, fi, st.done[st.at_done[fid]])
+        from = fb
+        count += 1
+        any = true
+    }
+    return any
+}
+
+// Puts the easy-case check of each callee that has one in front of its
+// calls (from the back, so splitting a block keeps the earlier places).
+fn inline_easy(mut LFunc f, int me, bool has_own, LFunc own, OptState st) -> bool {
+    int[] sb := []
+    int[] si := []
+    int[] sid := []
+    for b, blk in f.blocks {
+        for i, inst in blk.insts {
+            if inst.op == I_CALL and inst.ck == CK_FN {
+                id := int(inst.cf)
+                if (id == me and has_own) or (id != me and st.has_easy[id]) {
+                    sb.add(b)
+                    si.add(i)
+                    sid.add(id)
+                }
+            }
+        }
+    }
+    if sb.len == 0 or lf_size(f) > 2000 {
+        return false
+    }
+    k := sb.len - 1
+    while k >= 0 {
+        if sid[k] == me {
+            inline_at(f, sb[k], si[k], own)
+        } else {
+            inline_at(f, sb[k], si[k], st.easy[st.at_easy[sid[k]]])
+        }
+        k -= 1
+    }
+    return true
+}
+
+// One function of a group, optimized with what's known (codegen.rs
+// optimize_group). What other functions can copy of it goes into st; the
+// caller puts f itself in st.done.
+fn optimize_one(mut LFunc f, int fid, mut OptState st, Types types) {
+    has_stub, stub := opt_first(f, fid, types)
+    opt_rest(f, fid, has_stub, stub, st, types)
+}
+
+// The first step of optimize_one, which doesn't depend on any other
+// function: the passes, and the easy stub they leave.
+fn opt_first(mut LFunc f, int fid, Types types) -> (bool, LFunc) {
+    optimize(f, types)
+    has_stub, stub := easy_stub(f, fid)
+    return has_stub, stub
+}
+
+// The rest of optimize_one, with what opt_first gave.
+fn opt_rest(mut LFunc f, int fid, bool has_stub, LFunc stub, mut OptState st, Types types) {
+    if tail_recursion(f, fid) {
+        optimize(f, types)
+    }
+    if inline_calls(f, fid, st) {
+        optimize(f, types)
+    }
+    // a small function that calls itself gets copies of itself, each inside
+    // the last: fewer calls
+    // (the copy is made only when the first round would take it)
+    if self_calls(f, fid) == 1 and lf_size(f) <= 40 {
+        base := f
+        for k in 0..SELF_DEPTH {
+            if !inline_self(f, fid, base) {
+                break
+            }
+            optimize(f, types)
+        }
+    }
+    if inline_easy(f, fid, has_stub, stub, st) {
+        optimize(f, types)
+    }
+    if has_stub {
+        st.keep_easy(fid, stub)
+        st.has_easy[fid] = true
+    }
+    st.small[fid] = inlinable(f)
+}
+
+// A part of a wave, for a thread: whole groups (and their functions, in
+// that order), and members of big groups shared out by members (see
+// optimize_wave), in the order of the wave: either only their opt_first
+// (first), or the rest, each with the easy stubs of the members before it
+// (those of every big member that has one, by place in the wave: sat,
+// sfid, stubs; its own in mown when mhas). On a thread, it takes its
+// state along (st: one, handed over).
+struct OptJob {
+    OptState[] st
+    int[][] groups
+    LFunc[] fs
+    bool first
+    int[] mfids
+    int[] mat
+    LFunc[] mfs
+    bool[] mhas
+    LFunc[] mown
+    int[] sat
+    int[] sfid
+    LFunc[] stubs
+}
+
+// What comes back: each function, finished, with what others can copy of
+// it and what it still calls; or (first) each big member after opt_first,
+// and its stub.
+struct OptDone {
+    int[] fids
+    LFunc[] fs
+    bool[] small
+    bool[] has_easy
+    LFunc[] easy
+    int[][] calls
+    LFunc[] firsts
+    bool[] fhas
+    LFunc[] fstubs
+}
+
+// The functions a finished function still calls, started or not (looked
+// at while it's at hand: optimize_program's walk of the live ones uses it).
+fn still_calls(LFunc f) -> int[] {
+    int[] out := []
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_CALL and (i.ck == CK_FN or i.ck == CK_SPAWN or i.ck == CK_THREAD) {
+                out.add(int(i.cf))
+            }
+        }
+    }
+    return out
+}
+
+// Function fid (f) is finished: what others can copy of it, and what it
+// still calls, go in.
+priv fn OptDone.finished(mut self, int fid, LFunc f, OptState st) {
+    self.calls.add(still_calls(f))
+    self.fids.add(fid)
+    self.small.add(st.small[fid])
+    self.has_easy.add(st.has_easy[fid])
+    if st.has_easy[fid] {
+        self.easy.add(st.easy[st.at_easy[fid]])
+    }
+}
+
+// A part of a wave, optimized on a thread of its own: its job (with what's
+// known of the functions it calls) and the types. Only ever started as a
+// thread: what it's given is its own, so the functions and the state are
+// moved out of it, not copied.
+fn optimize_part(OptJob job0, Types types) -> OptDone {
+    job := job0
+    st := job.st.pop()
+    return part_work(job, st, types)
+}
+
+// A part of a wave optimized, with st (what's known of the functions it
+// calls; anything else in it isn't looked at). The groups of a wave don't
+// call each other, so the result is the same as one after another (see
+// optimize_wave for the big groups' members).
+fn part_work(mut OptJob job, mut OptState st, Types types) -> OptDone {
+    out := OptDone()
+    job.fs.reverse()
+    for grp in job.groups {
+        for fid in grp {
+            f := job.fs.pop()
+            optimize_one(f, fid, st, types)
+            out.finished(fid, f, st)
+            // (only the group's other members can copy it here)
+            if grp.len > 1 {
+                st.keep_done(fid, f)
+            }
+            out.fs.add(f)
+        }
+    }
+    job.mfs.reverse()
+    if job.first {
+        for fid in job.mfids {
+            f := job.mfs.pop()
+            has_stub, stub := opt_first(f, fid, types)
+            out.fhas.add(has_stub)
+            if has_stub {
+                out.fstubs.add(stub)
+            }
+            out.firsts.add(f)
+        }
+        return out
+    }
+    job.mown.reverse()
+    e := 0
+    for x, fid in job.mfids {
+        // the stubs of the members before it (one after another, it would
+        // see those of its group's members before it)
+        while e < job.sat.len and job.sat[e] < job.mat[x] {
+            st.has_easy[job.sfid[e]] = true
+            st.keep_easy(job.sfid[e], job.stubs[e])
+            e += 1
+        }
+        f := job.mfs.pop()
+        own := LFunc()
+        if job.mhas[x] {
+            own = job.mown.pop()
+        }
+        opt_rest(f, fid, job.mhas[x], own, st, types)
+        out.finished(fid, f, st)
+        st.keep_done(fid, f)
+        out.fs.add(f)
+    }
+    return out
+}
+
+// The functions f calls directly.
+fn direct_calls(LFunc f, mut int[] out) {
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_CALL and i.ck == CK_FN {
+                out.add(int(i.cf))
+            }
+        }
+    }
+}
+
+// A wave with that many functions goes on several threads; one with fewer
+// only if the work besides its biggest piece is at least WAVE_MIN_COST
+// (opt_cost: about 1 ms).
+const WAVE_THREADS := 20
+const WAVE_MIN_COST := 1000
+
+// About how much work optimizing a function of this size (lf_size) is, to
+// share it out (in µs, roughly): a little more than in proportion (a big
+// function's passes go over more for each instruction).
+fn opt_cost(int size) -> int.long {
+    s := int.long(size)
+    return 30 + s + s * s / 512
+}
+
+// The functions a program reaches from main, callees first. What each of
+// them calls is left in `calls` (by function), for call_waves.
+fn call_postorder(Program prog, mut int[][] calls) -> int[] {
+    bool[] seen := [false].repeat(prog.funcs.len)
+    int[] out := []
+    // (by hand: a stack of (function, how far through its calls))
+    int[] fs := []
+    int[] at := []
+    seen[prog.main] = true
+    int[] c0 := []
+    prog_calls(prog, prog.main, c0)
+    calls[prog.main] = c0
+    fs.add(prog.main)
+    at.add(0)
+    while fs.len > 0 {
+        top := fs.len - 1
+        f := fs[top]
+        if at[top] < calls[f].len {
+            c := calls[f][at[top]]
+            at[top] += 1
+            if !seen[c] {
+                seen[c] = true
+                int[] cc := []
+                prog_calls(prog, c, cc)
+                calls[c] = cc
+                fs.add(c)
+                at.add(0)
+            }
+        } else {
+            out.add(fs.pop())
+            at.pop()
+        }
+    }
+    return out
+}
+
+// The program's functions in groups that call each other (in call
+// postorder within a group), in waves: a group's callees are all in
+// earlier waves (codegen.rs call_waves, Tarjan's components).
+// (calls: what each function reached calls, from call_postorder)
+fn call_waves(Program prog, int[] post, int[][] calls) -> int[][][] {
+    n := prog.funcs.len
+    int[] rank := [-1].repeat(n)
+    for k, f in post {
+        rank[f] = k
+    }
+    int[][] callees := []
+    for f in 0..n {
+        int[] c := []
+        if rank[f] >= 0 {
+            for g in calls[f] {
+                if rank[g] >= 0 {
+                    c.add(g)
+                }
+            }
+        }
+        callees.add(c)
+    }
+    int[] index := [-1].repeat(n)
+    int[] low := [0].repeat(n)
+    bool[] on := [false].repeat(n)
+    int[] stack := []
+    next := 0
+    int[] comp := [-1].repeat(n)
+    int[][] comps := []
+    // Tarjan by hand: (v, next callee to look at)
+    int[] vs := []
+    int[] ks := []
+    for root in post {
+        if index[root] >= 0 {
+            continue
+        }
+        index[root] = next
+        low[root] = next
+        next += 1
+        stack.add(root)
+        on[root] = true
+        vs.add(root)
+        ks.add(0)
+        while vs.len > 0 {
+            top := vs.len - 1
+            v := vs[top]
+            if ks[top] < callees[v].len {
+                w := callees[v][ks[top]]
+                ks[top] += 1
+                if index[w] < 0 {
+                    index[w] = next
+                    low[w] = next
+                    next += 1
+                    stack.add(w)
+                    on[w] = true
+                    vs.add(w)
+                    ks.add(0)
+                } else if on[w] {
+                    low[v] = min(low[v], index[w])
+                }
+                continue
+            }
+            if low[v] == index[v] {
+                int[] c := []
+                while true {
+                    w := stack.pop()
+                    on[w] = false
+                    comp[w] = comps.len
+                    c.add(w)
+                    if w == v {
+                        break
+                    }
+                }
+                comps.add(c)
+            }
+            vs.pop()
+            ks.pop()
+            if vs.len > 0 {
+                u := vs[vs.len - 1]
+                low[u] = min(low[u], low[v])
+            }
+        }
+    }
+    // components come out callees first: each one's wave is one past its
+    // callees' latest
+    int[] wave := [0].repeat(comps.len)
+    most := -1
+    for c, members in comps {
+        w := 0
+        for f in members {
+            for g in callees[f] {
+                d := comp[g]
+                if d != c and wave[d] + 1 > w {
+                    w = wave[d] + 1
+                }
+            }
+        }
+        wave[c] = w
+        if w > most {
+            most = w
+        }
+    }
+    int[][][] waves := []
+    for k in 0..most + 1 {
+        int[][] empty := []
+        waves.add(empty)
+    }
+    for c in 0..comps.len {
+        members := comps[c]
+        for x in 1..members.len {
+            j := x
+            while j > 0 and rank[members[j - 1]] > rank[members[j]] {
+                t := members[j - 1]
+                members[j - 1] = members[j]
+                members[j] = t
+                j -= 1
+            }
+        }
+        waves[wave[c]].add(members)
+    }
+    return waves
+}
+
+// A part's state: what the functions in fs may copy (the small callees
+// and the easy stubs of earlier waves), from st.
+fn part_state_for(LFunc[] fs, OptState st, int n) -> OptState {
+    ps := part_state(n)
+    int[] calls := []
+    for f in fs {
+        direct_calls(f, calls)
+    }
+    for c in calls {
+        if st.small[c] and !ps.small[c] {
+            ps.small[c] = true
+            ps.keep_done(c, st.done[st.at_done[c]])
+        }
+        if st.has_easy[c] and !ps.has_easy[c] {
+            ps.has_easy[c] = true
+            ps.keep_easy(c, st.easy[st.at_easy[c]])
+        }
+    }
+    return ps
+}
+
+// Where each part goes in the order they're handed to run_parts: the
+// heaviest first (done there, while the others run), then the others
+// lightest first (they're started from the back: the heaviest first).
+priv fn part_order(int.long[] load) -> int[] {
+    n := load.len
+    int.long[] keys := []
+    for q in 0..n {
+        keys.add(load[q] << 16 | int.long(q))
+    }
+    keys.sort()
+    int[] at := [0].repeat(n)
+    at[int(keys[n - 1] & 0xFFFF)] = 0
+    for x in 0..n - 1 {
+        at[int(keys[x] & 0xFFFF)] = x + 1
+    }
+    return at
+}
+
+// The lightest of the parts.
+priv fn lightest(int.long[] load) -> int {
+    best := 0
+    for q in 1..load.len {
+        if load[q] < load[best] {
+            best = q
+        }
+    }
+    return best
+}
+
+// The parts' jobs run: the first here, the others on a thread each (each
+// moved out of pj, from the last); the whole groups' and the finished
+// members' results go into st. Gives back what came back, done[r] being
+// part pj.len - 1 - r.
+fn run_parts(mut OptJob[] pj, mut OptState st, Types types) -> OptDone[] {
+    n := st.small.len
+    // (each one's state made just before it starts: what its functions
+    // may copy; for the big members' rest, what their first steps left)
+    thread OptDone[] jobs := []
+    while pj.len > 1 {
+        k := pj.len - 1
+        if pj[k].first {
+            pj[k].st.add(part_state_for(pj[k].fs, st, n))
+        } else {
+            pj[k].st.add(part_state_for(pj[k].mfs, st, n))
+        }
+        jobs.add(thread optimize_part(pj.pop(), types))
+    }
+    // (st knows all the earlier waves: enough for any part)
+    here := pj.pop()
+    mine := part_work(here, st, types)
+    results := await jobs
+    results.add(mine)
+    for r in 0..results.len {
+        k := results[r].fids.len - 1
+        while k >= 0 {
+            fid := results[r].fids[k]
+            st.small[fid] = results[r].small[k]
+            if results[r].has_easy[k] {
+                st.has_easy[fid] = true
+                st.easy[fid] = results[r].easy.pop()
+            }
+            st.done[fid] = results[r].fs.pop()
+            st.calls[fid] = results[r].calls.pop()
+            k -= 1
+        }
+    }
+    return results
+}
+
+// A wave's groups optimized one after another, here: each function moved
+// out of made into st when done.
+fn optimize_serial(mut Lower lw, int[][] groups, mut LFunc[] made, mut OptState st) {
+    made.reverse()
+    for g in groups {
+        for fid in g {
+            f := made.pop()
+            optimize_one(f, fid, st, lw.prog.types)
+            st.calls[fid] = still_calls(f)
+            st.done[fid] = f
+        }
+    }
+}
+
+// A wave's groups optimized (their functions in made, in the same order,
+// moved out of it into st.done), on up to `jobs` threads when that's worth
+// it. Each group goes to one thread, except a big one (more than a
+// thread's share of the wave) whose members are shared out, in two rounds:
+// first opt_first of each (it needs nothing of the others), then the rest
+// of each, with the easy stubs of the members before it, as it would have
+// them one after another. Only a member small enough to copy, copied into
+// a later one on another thread, would make a difference (a group's
+// members call each other, so they're hardly ever small): if one is, the
+// group is done again one after another.
+fn optimize_wave(mut Lower lw, int[][] groups, mut LFunc[] made, mut OptState st, int jobs) {
+    if jobs <= 1 {
+        optimize_serial(lw, groups, made, st)
+        return
+    }
+    // what each function, group and the wave costs
+    int.long[] fcost := []
+    int.long[] gcost := []
+    int[] fid_of := []
+    int[] group_of := []
+    total := int.long(0)
+    for gi, g in groups {
+        c := int.long(0)
+        for fid in g {
+            x := opt_cost(lf_size(made[fcost.len]))
+            fcost.add(x)
+            fid_of.add(fid)
+            group_of.add(gi)
+            c += x
+        }
+        gcost.add(c)
+        total += c
+    }
+    // the big groups; the pieces of work, and the biggest
+    bool[] big := []
+    any_big := false
+    pieces := 0
+    most := int.long(0)
+    at := 0
+    for gi, g in groups {
+        b := g.len > 1 and gcost[gi] * int.long(jobs) > total
+        big.add(b)
+        if b {
+            any_big = true
+            pieces += g.len
+            for k in at..at + g.len {
+                most = max(most, fcost[k])
+            }
+        } else {
+            pieces += 1
+            most = max(most, gcost[gi])
+        }
+        at += g.len
+    }
+    parts := min(jobs, pieces)
+    if parts < 2 or (made.len < WAVE_THREADS and total - most < int.long(WAVE_MIN_COST)) {
+        optimize_serial(lw, groups, made, st)
+        return
+    }
+    // the big groups' members first, the costliest first, each to the
+    // lightest part (so the second round is shared out evenly too); then
+    // the whole groups the same way
+    int.long[] load := [int.long(0)].repeat(parts)
+    int[] fpart := [-1].repeat(made.len)
+    int[] gpart := [-1].repeat(groups.len)
+    int.long[] keys := []
+    for k in 0..made.len {
+        if big[group_of[k]] {
+            keys.add(fcost[k] << 32 | int.long(k))
+        }
+    }
+    keys.sort()
+    keys.reverse()
+    for key in keys {
+        q := lightest(load)
+        fpart[int(key & 0xFFFFFFFF)] = q
+        load[q] += key >> 32
+    }
+    int.long[] gkeys := []
+    for gi in 0..groups.len {
+        if !big[gi] {
+            gkeys.add(gcost[gi] << 32 | int.long(gi))
+        }
+    }
+    gkeys.sort()
+    gkeys.reverse()
+    for key in gkeys {
+        q := lightest(load)
+        gpart[int(key & 0xFFFFFFFF)] = q
+        load[q] += (key >> 32) + 1
+    }
+    // (numbered as handed out, see part_order)
+    pos := part_order(load)
+    int.long[] mload := [int.long(0)].repeat(parts)
+    for k in 0..made.len {
+        if fpart[k] >= 0 {
+            fpart[k] = pos[fpart[k]]
+            mload[fpart[k]] += fcost[k]
+        }
+    }
+    for gi in 0..groups.len {
+        if gpart[gi] >= 0 {
+            gpart[gi] = pos[gpart[gi]]
+        }
+    }
+    // each part's groups, functions and members, moved out of made (from
+    // the back, so each part's lists come out backwards)
+    OptJob[] pj := []
+    for q in 0..parts {
+        pj.add(OptJob(first = true))
+    }
+    k := made.len - 1
+    while k >= 0 {
+        gi := group_of[k]
+        if big[gi] {
+            q := fpart[k]
+            pj[q].mfs.add(made.pop())
+            pj[q].mfids.add(fid_of[k])
+            pj[q].mat.add(k)
+        } else {
+            pj[gpart[gi]].fs.add(made.pop())
+        }
+        k -= 1
+    }
+    gi := groups.len - 1
+    while gi >= 0 {
+        if !big[gi] {
+            pj[gpart[gi]].groups.add(groups[gi])
+        }
+        gi -= 1
+    }
+    int[][] mfids := []
+    int[][] mat := []
+    for q in 0..parts {
+        pj[q].fs.reverse()
+        pj[q].groups.reverse()
+        pj[q].mfs.reverse()
+        pj[q].mfids.reverse()
+        pj[q].mat.reverse()
+        mfids.add(pj[q].mfids)
+        mat.add(pj[q].mat)
+    }
+    firsts := run_parts(pj, st, lw.prog.types)
+    if !any_big {
+        return
+    }
+    // the second round: each part's members again, after their first
+    // steps; every member's stub, in the order of the wave
+    int.long[] skeys := []
+    LFunc[] stubs_got := []
+    for q in 0..parts {
+        r := parts - 1 - q
+        e := 0
+        for x in 0..mat[q].len {
+            if firsts[r].fhas[x] {
+                skeys.add(int.long(mat[q][x]) << 32 | int.long(stubs_got.len))
+                stubs_got.add(firsts[r].fstubs[e])
+                e += 1
+            }
+        }
+    }
+    skeys.sort()
+    int[] sat := []
+    int[] sfid := []
+    LFunc[] stubs := []
+    for key in skeys {
+        sat.add(int(key >> 32))
+        sfid.add(fid_of[int(key >> 32)])
+        stubs.add(stubs_got[int(key & 0xFFFFFFFF)])
+    }
+    // (handed out in the order of the members' cost)
+    pos2 := part_order(mload)
+    int[] which := [0].repeat(parts)
+    for q in 0..parts {
+        which[pos2[q]] = q
+    }
+    OptJob[] pb := []
+    for i in 0..parts {
+        q := which[i]
+        r := parts - 1 - q
+        job := OptJob(first = false, mfids = mfids[q], mat = mat[q], sat = sat, sfid = sfid, stubs = stubs)
+        job.mhas = firsts[r].fhas
+        // (moved out of what came back: popped, then turned around)
+        while firsts[r].firsts.len > 0 {
+            job.mfs.add(firsts[r].firsts.pop())
+        }
+        job.mfs.reverse()
+        while firsts[r].fstubs.len > 0 {
+            job.mown.add(firsts[r].fstubs.pop())
+        }
+        job.mown.reverse()
+        pb.add(job)
+    }
+    run_parts(pb, st, lw.prog.types)
+    // a big group with a member small enough to copy (but the last): done
+    // again one after another (the same code again: what lowering asks
+    // for is placed already)
+    for g2, g in groups {
+        if !big[g2] {
+            continue
+        }
+        again := false
+        for x in 0..g.len - 1 {
+            if st.small[g[x]] {
+                again = true
+            }
+        }
+        if !again {
+            continue
+        }
+        for fid in g {
+            st.small[fid] = false
+            st.has_easy[fid] = false
+        }
+        for fid in g {
+            f := lw.lower_func(fid)
+            optimize_one(f, fid, st, lw.prog.types)
+            st.calls[fid] = still_calls(f)
+            st.done[fid] = f
+        }
+    }
+}
+
+// Every function lowered and optimized, with the ones still called after
+// inlining (codegen.rs optimized, up to the passes after inlining).
+fn optimize_program(mut Lower lw, int[] order, mut Stages stages) -> (LFunc[], bool[]) {
+    n := lw.prog.funcs.len
+    bool[] wanted := [false].repeat(n)
+    for fid in order {
+        wanted[fid] = true
+    }
+    int[][] called := [[]].repeat(n)
+    post := call_postorder(lw.prog, called)
+    waves := call_waves(lw.prog, post, called)
+    // every function lowered first (on every core), in the order of the
+    // waves
+    int[] seq := []
+    for wave in waves {
+        for grp in wave {
+            for fid in grp {
+                if wanted[fid] {
+                    seq.add(fid)
+                }
+            }
+        }
+    }
+    lowered := lw.lower_all(seq, stages.jobs)
+    st := opt_state(n)
+    for wave in waves {
+        // the wave's functions (in the order of the wave)
+        LFunc[] made := []
+        int[][] groups := []
+        for grp in wave {
+            int[] g := []
+            for fid in grp {
+                if wanted[fid] {
+                    g.add(fid)
+                    made.add(lowered.pop())
+                }
+            }
+            if g.len > 0 {
+                groups.add(g)
+            }
+        }
+        optimize_wave(lw, groups, made, st, stages.jobs)
+    }
+    stages.mark("lower, optimize")
+    // functions that are still called after inlining
+    bool[] live := [false].repeat(n)
+    int[] stack := [lw.prog.main]
+    while stack.len > 0 {
+        f := stack.pop()
+        if live[f] {
+            continue
+        }
+        live[f] = true
+        for c in st.calls[f] {
+            stack.add(c)
+        }
+    }
+    return st.done, live
+}

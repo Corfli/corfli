@@ -1,0 +1,126 @@
+// Maze: find the way to the green door. The arrow keys (or W A S D)
+// walk. Every maze is new and a little bigger; space makes another.
+include modules/corgame
+
+const CELL := 8
+const MAX_W := 41
+const MAX_H := 27
+
+g := game_open(MAX_W * CELL, MAX_H * CELL + 12, "Maze", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+// true: a wall. The maze is w x h squares, rooms on the odd ones.
+bool[] wall := []
+bool[] seen := []
+w := 17
+h := 11
+px := 1
+py := 1
+level := 1
+time := 0.0
+pause := 0.0
+step := 0.0
+
+// Carves a maze: walk to a room not yet visited, knocking the wall
+// between down; at a dead end, go back to the last room with a way on.
+fn carve() {
+    wall := [true].repeat(w * h)
+    seen := [false].repeat(w * h)
+    path := [w + 1]
+    wall[w + 1] = false
+    while path.len > 0 {
+        at := path[path.len - 1]
+        int[] ways := []
+        for d in [-2, 2, -2 * w, 2 * w] {
+            there := at + d
+            inside := there > 0 and there < w * h and there % w > 0 and there % w < w - 1
+            if inside and abs(there % w - at % w) <= 2 and wall[there] {
+                ways.add(d)
+            }
+        }
+        if ways.len == 0 {
+            path.pop()
+        } else {
+            d := ways[random(0, ways.len - 1)]
+            wall[at + d / 2] = false
+            wall[at + d] = false
+            path.add(at + d)
+        }
+    }
+    px = 1
+    py = 1
+    time = 0.0
+}
+carve()
+
+while g.running() {
+    if g.pressed("space") {
+        carve()
+    }
+    dx := 0
+    dy := 0
+    if g.key("left") or g.key("a") {
+        dx = -1
+    } else if g.key("right") or g.key("d") {
+        dx = 1
+    } else if g.key("up") or g.key("w") {
+        dy = -1
+    } else if g.key("down") or g.key("s") {
+        dy = 1
+    }
+    step -= g.dt
+    if pause > 0 {
+        pause -= g.dt
+        if pause <= 0 {
+            level++
+            w = min(MAX_W, w + 4)
+            h = min(MAX_H, h + 2)
+            carve()
+        }
+    } else {
+        time += g.dt
+        if dx == 0 and dy == 0 {
+            step = 0.0
+        } else if step <= 0 and !wall[(py + dy) * w + px + dx] {
+            px += dx
+            py += dy
+            step = 0.07
+        }
+        if px == w - 2 and py == h - 2 {
+            pause = 0.9
+        }
+    }
+    // what's near has been seen, and stays on the map
+    for sy in py - 2..py + 3 {
+        for sx in px - 2..px + 3 {
+            if sx >= 0 and sy >= 0 and sx < w and sy < h {
+                seen[sy * w + sx] = true
+            }
+        }
+    }
+
+    g.fill(rgb(12, 13, 20))
+    left := (MAX_W - w) * CELL / 2
+    top := 12 + (MAX_H - h) * CELL / 2
+    for at in 0..w * h {
+        if seen[at] {
+            c := rgb(34, 36, 52)
+            if wall[at] {
+                c = rgb(96, 104, 150)
+            }
+            g.rect(left + at % w * CELL, top + at / w * CELL, CELL, CELL, c)
+        }
+    }
+    g.rect(left + (w - 2) * CELL + 1, top + (h - 2) * CELL + 1, CELL - 2, CELL - 2, rgb(110, 235, 140))
+    g.circle(left + px * CELL + 3, top + py * CELL + 3, 3, rgb(255, 215, 90))
+    g.text("maze {level}", 4, 1, rgb(230, 230, 240))
+    g.text("{time:.1} s", MAX_W * CELL - 60, 1, rgb(150, 155, 185))
+    if pause > 0 {
+        g.text("out!", 150, 1, rgb(110, 235, 140))
+    }
+    g.show()
+    g.tick(60)
+}

@@ -1,0 +1,52 @@
+// csv: lines of comma-separated values, with "quoted" fields.
+//
+//     csv_split(line)        "a,\"b, c\",d" -> ["a", "b, c", "d"]
+//     csv_join(fields)       back to one line, quoting where needed
+//
+// A field in quotes can hold commas, and "" inside it is one quote. This
+// copy is yours: change it however you like (say, ; instead of ,).
+
+fn csv_split(string line) -> string[] {
+    string[] fields := []
+    field := ""
+    quoted := false
+    letters := line.chars()
+    i := 0
+    while i < letters.len {
+        c := letters[i]
+        if quoted {
+            if c == '"' {
+                if i + 1 < letters.len and letters[i + 1] == '"' {
+                    field += "\""
+                    i += 1
+                } else {
+                    quoted = false
+                }
+            } else {
+                field += "{c}"
+            }
+        } else if c == '"' {
+            quoted = true
+        } else if c == ',' {
+            fields.add(field)
+            field = ""
+        } else {
+            field += "{c}"
+        }
+        i += 1
+    }
+    fields.add(field)
+    return fields
+}
+
+fn csv_join(string[] fields) -> string {
+    string[] parts := []
+    for f in fields {
+        if f.contains(",") or f.contains("\"") or f.contains("\n") {
+            parts.add("\"" + f.replace("\"", "\"\"") + "\"")
+        } else {
+            parts.add(f)
+        }
+    }
+    return parts.join(",")
+}

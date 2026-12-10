@@ -1,0 +1,1071 @@
+// corinst's packs: your files put together in one stream, made small (LZ77
+// with an adaptive range coder, the way LZMA does it) and written as 7-bit
+// text, which embed_file can build into a program.
+//
+//   a .pak file  "corinst pak 1\n", then as 7-bit text: the raw stream's
+//                size (varint), its CRC-32 (4 bytes), the coded stream
+//   raw stream   "CPK1", the notes (varint count; each a key and a value),
+//                the files (varint count; each varint flags, its name,
+//                varint size), then every file's bytes one after another
+//
+// Names in a pack use / and are relative ("bin/app.exe"); flags: 1 a
+// folder, 2 runnable (Linux x bit), 4 for the installer only (its icon).
+
+include sys.cfl
+
+const CI_PAK_HEAD := "corinst pak 1\n"
+
+// ---------- what a pack holds ----------
+
+struct PakFile {
+    string name
+    int.long size
+    bool folder
+    bool runnable
+    // for the installer only (not installed)
+    bool setup_only
+    // where its bytes start in the raw stream
+    int.long at
+}
+
+// ---------- the range coder's probabilities: one list, these parts ----------
+
+// is it a match (12 states), is it a repeat of the last distance (12)
+const CI_P_MATCH := 0
+const CI_P_REP := 12
+// literals: 8 contexts (the top 3 bits of the byte before) of 0x300
+const CI_P_LIT := 24
+// match lengths and repeat lengths: choice, choice2, low[8], mid[8], high[256]
+const CI_P_LEN := 6168
+const CI_P_REPLEN := 6442
+// distances: slots (4 length states of 64), the middle bits, the low 4 bits
+const CI_P_SLOT := 6716
+const CI_P_SPEC := 6972
+const CI_P_ALIGN := 7086
+const CI_P_ALL := 7102
+
+const CI_MAX_LEN := 273
+
+fn ci_after_lit(int s) -> int {
+    if s < 4 {
+        return 0
+    }
+    if s < 10 {
+        return s - 3
+    }
+    return s - 6
+}
+
+fn ci_after_match(int s) -> int {
+    if s < 7 {
+        return 7
+    }
+    return 10
+}
+
+fn ci_after_rep(int s) -> int {
+    if s < 7 {
+        return 8
+    }
+    return 11
+}
+
+// A distance's slot: 0-3 as they are, then two per power of two.
+fn ci_slot(int d) -> int {
+    if d < 4 {
+        return d
+    }
+    n := 30
+    while d >> n == 0 {
+        n -= 1
+    }
+    return (n << 1) | ((d >> (n - 1)) & 1)
+}
+
+// ---------- coding ----------
+
+struct CiEnc {
+    int[] p
+    byte[] out
+    int.long low
+    int.long range
+    int cache
+    int.long pending
+}
+
+fn ci_enc() -> CiEnc {
+    return CiEnc(p = [1024].repeat(CI_P_ALL), low = 0, range = 0xFFFFFFFF, cache = 0, pending = 1)
+}
+
+fn CiEnc.shift(mut self) {
+    if self.low < 0xFF000000 or self.low > 0xFFFFFFFF {
+        carry := int(self.low >> 32)
+        t := self.cache
+        while true {
+            self.out.add(byte((t + carry) & 255))
+            t = 255
+            self.pending -= 1
+            if self.pending == 0 {
+                break
+            }
+        }
+        self.cache = int(self.low >> 24 & 255)
+    }
+    self.pending += 1
+    self.low = (self.low & 0xFFFFFF) << 8
+}
+
+fn CiEnc.bit(mut self, int i, int b) {
+    pr := self.p[i]
+    bound := (self.range >> 11) * pr
+    if b == 0 {
+        self.range = bound
+        self.p[i] = pr + ((2048 - pr) >> 5)
+    } else {
+        self.low += bound
+        self.range -= bound
+        self.p[i] = pr - (pr >> 5)
+    }
+    while self.range < 0x1000000 {
+        self.range = self.range << 8
+        self.shift()
+    }
+}
+
+// Bits with no model: each as likely as not.
+fn CiEnc.direct(mut self, int v, int n) {
+    k := n - 1
+    while k >= 0 {
+        self.range = self.range >> 1
+        if (v >> k) & 1 != 0 {
+            self.low += self.range
+        }
+        while self.range < 0x1000000 {
+            self.range = self.range << 8
+            self.shift()
+        }
+        k -= 1
+    }
+}
+
+fn CiEnc.flush(mut self) {
+    for k in 0..5 {
+        self.shift()
+    }
+}
+
+// `bits` bits of v, highest first, each modelled by the ones before it.
+fn CiEnc.tree(mut self, int base, int bits, int v) {
+    m := 1
+    k := bits - 1
+    while k >= 0 {
+        b := (v >> k) & 1
+        self.bit(base + m, b)
+        m = (m << 1) | b
+        k -= 1
+    }
+}
+
+// The same, lowest bit first.
+fn CiEnc.rtree(mut self, int base, int bits, int v) {
+    m := 1
+    x := v
+    for k in 0..bits {
+        b := x & 1
+        self.bit(base + m, b)
+        m = (m << 1) | b
+        x = x >> 1
+    }
+}
+
+fn CiEnc.length(mut self, int base, int len) {
+    l := len - 2
+    if l < 8 {
+        self.bit(base, 0)
+        self.tree(base + 2, 3, l)
+    } else if l < 16 {
+        self.bit(base, 1)
+        self.bit(base + 1, 0)
+        self.tree(base + 10, 3, l - 8)
+    } else {
+        self.bit(base, 1)
+        self.bit(base + 1, 1)
+        self.tree(base + 18, 8, l - 16)
+    }
+}
+
+fn CiEnc.distance(mut self, int d, int len) {
+    s := ci_slot(d)
+    self.tree(CI_P_SLOT + min(len - 2, 3) * 64, 6, s)
+    if s >= 4 {
+        fb := (s >> 1) - 1
+        base := (2 | (s & 1)) << fb
+        r := d - base
+        if s < 14 {
+            self.rtree(CI_P_SPEC + base - s - 1, fb, r)
+        } else {
+            self.direct(r >> 4, fb - 4)
+            self.rtree(CI_P_ALIGN, 4, r & 15)
+        }
+    }
+}
+
+fn CiEnc.literal(mut self, int ctx, int b) {
+    base := CI_P_LIT + ctx * 0x300
+    sym := b | 0x100
+    while sym < 0x10000 {
+        self.bit(base + (sym >> 8), (sym >> 7) & 1)
+        sym = sym << 1
+    }
+}
+
+// A literal right after a match: the byte at the last distance guides it.
+fn CiEnc.matched(mut self, int ctx, int b, int mb) {
+    base := CI_P_LIT + ctx * 0x300
+    offs := 0x100
+    sym := b | 0x100
+    m := mb
+    while sym < 0x10000 {
+        m = m << 1
+        self.bit(base + offs + (m & offs) + (sym >> 8), (sym >> 7) & 1)
+        sym = sym << 1
+        offs = offs & ~(m ^ sym)
+    }
+}
+
+// ---------- finding matches ----------
+
+struct CiMatch {
+    byte[] d
+    int n
+    int[] head
+    int[] prev
+    int mask
+}
+
+fn ci_hash(byte[] d, int i) -> int {
+    k := unsigned int(d[i]) | unsigned int(d[i + 1]) << 8 | unsigned int(d[i + 2]) << 16
+    return int(wrap_mul(k, unsigned int(2654435761)) >> 16)
+}
+
+fn ci_same_run(byte[] d, int a, int b, int limit) -> int {
+    k := 0
+    while k < limit and d[a + k] == d[b + k] {
+        k += 1
+    }
+    return k
+}
+
+fn CiMatch.insert(mut self, int i) {
+    if i + 2 >= self.n {
+        return
+    }
+    h := ci_hash(self.d, i)
+    self.prev[i & self.mask] = self.head[h]
+    self.head[h] = i
+}
+
+// The longest earlier copy of what starts at i: its length and distance.
+fn CiMatch.find(self, int i) -> (int, int) {
+    if i + 2 >= self.n {
+        return 0, 0
+    }
+    limit := min(CI_MAX_LEN, self.n - i)
+    best := 0
+    bd := 0
+    cur := self.head[ci_hash(self.d, i)]
+    depth := 64
+    while cur >= 0 and depth > 0 {
+        if i - cur > self.mask {
+            break
+        }
+        if self.d[cur + best] == self.d[i + best] {
+            l := ci_same_run(self.d, cur, i, limit)
+            if l > best {
+                best = l
+                bd = i - cur - 1
+                if l >= limit or l >= 160 {
+                    break
+                }
+            }
+        }
+        nx := self.prev[cur & self.mask]
+        if nx >= cur {
+            break
+        }
+        cur = nx
+        depth -= 1
+    }
+    return best, bd
+}
+
+// Bytes made smaller.
+fn ci_compress(byte[] d) -> byte[] {
+    n := d.len
+    w := 1 << 10
+    while w < n and w < (1 << 24) {
+        w = w << 1
+    }
+    mf := CiMatch(d = d, n = n, head = [-1].repeat(65536), prev = [-1].repeat(w), mask = w - 1)
+    e := ci_enc()
+    state := 0
+    rep0 := 0
+    i := 0
+    while i < n {
+        st := state
+        ctx := 0
+        if i > 0 {
+            ctx = int(d[i - 1]) >> 5
+        }
+        mlen, mdist := mf.find(i)
+        mf.insert(i)
+        rlen := 0
+        if i > rep0 {
+            rlen = ci_same_run(d, i - rep0 - 1, i, min(CI_MAX_LEN, n - i))
+        }
+        take := 0
+        if rlen >= 2 and rlen + 1 >= mlen {
+            // the last distance again: cheap
+            e.bit(CI_P_MATCH + st, 1)
+            e.bit(CI_P_REP + st, 1)
+            e.length(CI_P_REPLEN, rlen)
+            state = ci_after_rep(st)
+            take = rlen
+        } else if mlen >= 3 and (mlen > 3 or mdist < 0x4000) {
+            // one step ahead may find a longer one: then a literal first
+            later := false
+            if mlen < 64 and i + 1 < n {
+                nlen, ndist := mf.find(i + 1)
+                later = nlen > mlen + 1 or (nlen > mlen and ndist < mdist)
+            }
+            if !later {
+                e.bit(CI_P_MATCH + st, 1)
+                e.bit(CI_P_REP + st, 0)
+                e.length(CI_P_LEN, mlen)
+                e.distance(mdist, mlen)
+                rep0 = mdist
+                state = ci_after_match(st)
+                take = mlen
+            }
+        }
+        if take == 0 {
+            e.bit(CI_P_MATCH + st, 0)
+            if st < 7 {
+                e.literal(ctx, int(d[i]))
+            } else {
+                e.matched(ctx, int(d[i]), int(d[i - rep0 - 1]))
+            }
+            state = ci_after_lit(st)
+            take = 1
+        }
+        for k in 1..take {
+            mf.insert(i + k)
+        }
+        i += take
+    }
+    e.flush()
+    return e.out
+}
+
+// ---------- checks and numbers ----------
+
+fn ci_crc_table() -> int.long[] {
+    int.long[] t := []
+    for n in 0..256 {
+        c := int.long(n)
+        for k in 0..8 {
+            if c & 1 != 0 {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        t.add(c)
+    }
+    return t
+}
+
+fn ci_crc32(byte[] b) -> int.long {
+    t := ci_crc_table()
+    c := int.long(0xFFFFFFFF)
+    for x in b {
+        c = t[int((c ^ int.long(x)) & 255)] ^ (c >> 8)
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+fn ci_put_var(mut byte[] b, int.long v) {
+    x := v
+    while x >= 128 {
+        b.add(byte((x & 127) | 128))
+        x = x >> 7
+    }
+    b.add(byte(x))
+}
+
+fn ci_put_text(mut byte[] b, string s) {
+    t := to_bytes(s)
+    ci_put_var(b, t.len)
+    b.extend(t)
+}
+
+// A varint at `at` (moving past it); -1 when the bytes run out.
+fn ci_get_var(byte[] b, mut int at) -> int.long {
+    v := int.long(0)
+    shift := 0
+    while at < b.len and shift < 63 {
+        x := int.long(b[at])
+        at += 1
+        v = v | (x & 127) << shift
+        if x < 128 {
+            return v
+        }
+        shift += 7
+    }
+    return -1
+}
+
+fn ci_get_text(byte[] b, mut int at) -> (string, bool) {
+    n := ci_get_var(b, at)
+    if n < 0 or at + n > b.len {
+        return "", false
+    }
+    s := from_bytes(b, at, at + int(n))
+    at += int(n)
+    return s, true
+}
+
+// ---------- 7-bit text ----------
+
+// Bytes as 7-bit letters: 8 for every 7 bytes.
+fn ci_text7(byte[] b) -> byte[] {
+    byte[] out := []
+    acc := 0
+    nb := 0
+    for x in b {
+        acc = (acc << 8) | int(x)
+        nb += 8
+        while nb >= 7 {
+            nb -= 7
+            out.add(byte((acc >> nb) & 127))
+        }
+        acc = acc & ((1 << nb) - 1)
+    }
+    if nb > 0 {
+        out.add(byte((acc << (7 - nb)) & 127))
+    }
+    return out
+}
+
+// The bytes back from 7-bit text, from letter `from` on.
+fn ci_untext7(string s, int from) -> (byte[], bool) {
+    byte[] out := []
+    acc := 0
+    nb := 0
+    k := 0
+    for c in s {
+        if k < from {
+            k += 1
+            continue
+        }
+        v := int(c)
+        if v > 127 {
+            return out, false
+        }
+        acc = (acc << 7) | v
+        nb += 7
+        if nb >= 8 {
+            nb -= 8
+            out.add(byte((acc >> nb) & 255))
+            acc = acc & ((1 << nb) - 1)
+        }
+    }
+    return out, true
+}
+
+// ---------- names ----------
+
+// A name inside a pack: / between the parts, none of them . or .., not
+// starting at the top ("" when it can't be one).
+fn ci_clean_name(string name) -> string {
+    string[] parts := []
+    for p in name.replace("\\", "/").split("/") {
+        if p == "" or p == "." {
+            continue
+        }
+        if p == ".." or p.contains(":") {
+            return ""
+        }
+        parts.add(p)
+    }
+    return parts.join("/")
+}
+
+// ---------- making a pack ----------
+
+// Your files, put together to go in an installer:
+//
+//   p := Pack()
+//   p.add("hello.exe", "out/hello.exe")
+//   p.add_folder("docs", "docs")
+//   p.save("hello.pak")
+struct Pack {
+    string[] keys
+    string[] values
+    PakFile[] files
+    byte[] data
+    // what went wrong last ("" when nothing did)
+    string error
+}
+
+// A note the installer can read: Pack.set("version", "1.2").
+fn Pack.set(mut self, string key, string value) {
+    k := self.keys.find(key)
+    if k >= 0 {
+        self.values[k] = value
+        return
+    }
+    self.keys.add(key)
+    self.values.add(value)
+}
+
+// Bytes, to be installed as `name` ("bin/app.exe": in a folder).
+fn Pack.add_bytes(mut self, string name, byte[] data, bool runnable := false) -> bool {
+    n := ci_clean_name(name)
+    if n == "" {
+        self.error = "\"{name}\" can't be a name inside a pack"
+        return false
+    }
+    self.files.add(PakFile(name = n, size = data.len, runnable = runnable, at = self.data.len))
+    self.data.extend(data)
+    return true
+}
+
+fn Pack.add_text(mut self, string name, string text) -> bool {
+    return self.add_bytes(name, to_bytes(text))
+}
+
+// The file at `from`, installed as `name`. On Linux a file that may be run
+// stays that way; `runnable = true` makes it so.
+fn Pack.add(mut self, string name, string from, bool runnable := false) -> bool {
+    if ci_kind(from) == 2 {
+        return self.add_folder(name, from)
+    }
+    got := try read_bytes(from)
+    if got == none {
+        self.error = "can't read {from}"
+        return false
+    }
+    return self.add_bytes(name, got.value, runnable = runnable or ci_runnable(from))
+}
+
+// A folder and everything in it, installed as `name` ("": straight into
+// the install folder).
+fn Pack.add_folder(mut self, string name, string from) -> bool {
+    if ci_kind(from) != 2 {
+        self.error = "{from} isn't a folder"
+        return false
+    }
+    n := ci_clean_name(name)
+    if n != "" {
+        self.files.add(PakFile(name = n, folder = true, at = self.data.len))
+    }
+    for item in ci_list(from) {
+        sub := item
+        if n != "" {
+            sub = n + "/" + item
+        }
+        if !self.add(sub, ci_join(from, item)) {
+            return false
+        }
+    }
+    return true
+}
+
+// The installer's own icon (an .ico file): its window and banner show it.
+fn Pack.icon(mut self, string path) -> bool {
+    got := try read_bytes(path)
+    if got == none {
+        self.error = "can't read {path}"
+        return false
+    }
+    self.files.add(PakFile(name = ".corinst/icon.ico", size = got.value.len, setup_only = true, at = self.data.len))
+    self.data.extend(got.value)
+    return true
+}
+
+// How many bytes the files come to.
+fn Pack.size(self) -> int.long {
+    return self.data.len
+}
+
+// The pack, as the bytes of a .pak file. (Files for the installer only
+// go first, so an installer can show its icon before the rest is read.)
+fn Pack.bytes(self) -> byte[] {
+    PakFile[] order := []
+    for f in self.files {
+        if f.setup_only {
+            order.add(f)
+        }
+    }
+    for f in self.files {
+        if !f.setup_only {
+            order.add(f)
+        }
+    }
+    byte[] raw := to_bytes("CPK1")
+    ci_put_var(raw, self.keys.len)
+    for k, key in self.keys {
+        ci_put_text(raw, key)
+        ci_put_text(raw, self.values[k])
+    }
+    ci_put_var(raw, order.len)
+    for f in order {
+        flags := 0
+        if f.folder {
+            flags = flags | 1
+        }
+        if f.runnable {
+            flags = flags | 2
+        }
+        if f.setup_only {
+            flags = flags | 4
+        }
+        ci_put_var(raw, flags)
+        ci_put_text(raw, f.name)
+        ci_put_var(raw, f.size)
+    }
+    for f in order {
+        if f.size > 0 {
+            raw.extend(self.data.slice(int(f.at), int(f.at + f.size)))
+        }
+    }
+    byte[] body := []
+    ci_put_var(body, raw.len)
+    ci_put32(body, ci_crc32(raw))
+    body.extend(ci_compress(raw))
+    out := to_bytes(CI_PAK_HEAD)
+    out.extend(ci_text7(body))
+    return out
+}
+
+// Writes the .pak file; false (and .error) if it couldn't.
+fn Pack.save(mut self, string path) -> bool {
+    err := ci_write(path, self.bytes())
+    if err != "" {
+        self.error = err
+        return false
+    }
+    return true
+}
+
+// ---------- reading a pack ----------
+
+// A pack being read: pak_open, then .step() until it's done (an
+// installer shows the progress in between), or pak_read for all at once.
+struct Pak {
+    // what went wrong ("" when nothing did)
+    string error
+    // done: everything's read and checked
+    bool done
+    // the notes and the list of files are read
+    bool head
+    string[] keys
+    string[] values
+    PakFile[] files
+    byte[] raw
+    // how big the raw stream is
+    int total
+    // the decoder
+    byte[] src
+    int at
+    int.long range
+    int.long code
+    int[] p
+    int state
+    int rep0
+    int.long crc
+}
+
+fn pak_open(string text) -> Pak {
+    k := Pak()
+    if !text.starts_with(CI_PAK_HEAD) {
+        k.error = "that isn't a corinst pack"
+        k.done = true
+        return k
+    }
+    src, ok := ci_untext7(text, CI_PAK_HEAD.len)
+    at := 0
+    total := ci_get_var(src, at)
+    if !ok or total < 0 or total > 0x7FFFFFFF or at + 9 > src.len {
+        k.error = "the pack is damaged"
+        k.done = true
+        return k
+    }
+    k.total = int(total)
+    k.crc = ci_get32(src, at)
+    at += 4
+    // (the coder's first byte is always 0)
+    k.at = at + 1
+    k.src = src
+    k.p = [1024].repeat(CI_P_ALL)
+    k.range = 0xFFFFFFFF
+    for i in 0..4 {
+        nb := int.long(k.next())
+        k.code = (k.code << 8) | nb
+    }
+    return k
+}
+
+// Reads a whole pack ("" error and done, or what went wrong in .error).
+fn pak_read(string text) -> Pak {
+    k := pak_open(text)
+    while !k.done {
+        k.step(1 << 20)
+    }
+    return k
+}
+
+fn Pak.next(mut self) -> int {
+    if self.at >= self.src.len {
+        self.at += 1
+        return 0
+    }
+    b := int(self.src[self.at])
+    self.at += 1
+    return b
+}
+
+fn Pak.bit(mut self, int i) -> int {
+    pr := self.p[i]
+    bound := (self.range >> 11) * pr
+    b := 0
+    if self.code < bound {
+        self.range = bound
+        self.p[i] = pr + ((2048 - pr) >> 5)
+    } else {
+        self.code -= bound
+        self.range -= bound
+        self.p[i] = pr - (pr >> 5)
+        b = 1
+    }
+    if self.range < 0x1000000 {
+        self.range = self.range << 8
+        nb := int.long(self.next())
+        self.code = ((self.code << 8) | nb) & 0xFFFFFFFF
+    }
+    return b
+}
+
+fn Pak.direct(mut self, int n) -> int.long {
+    v := int.long(0)
+    for k in 0..n {
+        self.range = self.range >> 1
+        b := 0
+        if self.code >= self.range {
+            self.code -= self.range
+            b = 1
+        }
+        v = (v << 1) | b
+        if self.range < 0x1000000 {
+            self.range = self.range << 8
+            nb := int.long(self.next())
+        self.code = ((self.code << 8) | nb) & 0xFFFFFFFF
+        }
+    }
+    return v
+}
+
+fn Pak.tree(mut self, int base, int bits) -> int {
+    m := 1
+    for k in 0..bits {
+        b := self.bit(base + m)
+        m = (m << 1) | b
+    }
+    return m - (1 << bits)
+}
+
+fn Pak.rtree(mut self, int base, int bits) -> int {
+    m := 1
+    v := 0
+    for k in 0..bits {
+        b := self.bit(base + m)
+        m = (m << 1) | b
+        v = v | (b << k)
+    }
+    return v
+}
+
+fn Pak.length(mut self, int base) -> int {
+    if self.bit(base) == 0 {
+        return 2 + self.tree(base + 2, 3)
+    }
+    if self.bit(base + 1) == 0 {
+        return 10 + self.tree(base + 10, 3)
+    }
+    return 18 + self.tree(base + 18, 8)
+}
+
+fn Pak.distance(mut self, int len) -> int.long {
+    s := self.tree(CI_P_SLOT + min(len - 2, 3) * 64, 6)
+    if s < 4 {
+        return s
+    }
+    fb := (s >> 1) - 1
+    base := int.long(2 | (s & 1)) << fb
+    if s < 14 {
+        return base + self.rtree(CI_P_SPEC + int(base) - s - 1, fb)
+    }
+    return base + (self.direct(fb - 4) << 4) + self.rtree(CI_P_ALIGN, 4)
+}
+
+fn Pak.literal(mut self, int ctx) -> int {
+    base := CI_P_LIT + ctx * 0x300
+    s := 1
+    while s < 0x100 {
+        b := self.bit(base + s)
+        s = (s << 1) | b
+    }
+    return s - 0x100
+}
+
+fn Pak.matched(mut self, int ctx, int mb) -> int {
+    base := CI_P_LIT + ctx * 0x300
+    offs := 0x100
+    s := 1
+    m := mb
+    while s < 0x100 {
+        m = m << 1
+        bit := m & offs
+        b := self.bit(base + offs + bit + s)
+        s = (s << 1) | b
+        if b == 0 {
+            offs = offs & ~bit
+        } else {
+            offs = offs & bit
+        }
+    }
+    return s - 0x100
+}
+
+// How far it's got, 0 to 1000.
+fn Pak.permille(self) -> int {
+    if self.done or self.total == 0 {
+        return 1000
+    }
+    return int(int.long(self.raw.len) * 1000 / self.total)
+}
+
+// Reads on, about `budget` bytes of files. Gives back .done.
+fn Pak.step(mut self, int budget) -> bool {
+    if self.done {
+        return true
+    }
+    stop := self.total
+    if self.raw.len + budget < stop {
+        stop = self.raw.len + budget
+    }
+    while self.raw.len < stop {
+        st := self.state
+        pos := self.raw.len
+        ctx := 0
+        if pos > 0 {
+            ctx = int(self.raw[pos - 1]) >> 5
+        }
+        if self.bit(CI_P_MATCH + st) == 0 {
+            b := 0
+            if st < 7 {
+                b = self.literal(ctx)
+            } else {
+                b = self.matched(ctx, int(self.raw[pos - self.rep0 - 1]))
+            }
+            self.raw.add(byte(b))
+            self.state = ci_after_lit(st)
+            continue
+        }
+        len := 0
+        if self.bit(CI_P_REP + st) == 0 {
+            len = self.length(CI_P_LEN)
+            d := self.distance(len)
+            if d >= pos {
+                return self.fail()
+            }
+            self.rep0 = int(d)
+            self.state = ci_after_match(st)
+        } else {
+            if self.rep0 >= pos {
+                return self.fail()
+            }
+            len = self.length(CI_P_REPLEN)
+            self.state = ci_after_rep(st)
+        }
+        from := pos - self.rep0 - 1
+        n := min(len, self.total - pos)
+        for k in 0..n {
+            v := self.raw[from + k]
+            self.raw.add(v)
+        }
+        if self.at > self.src.len + 4 {
+            return self.fail()
+        }
+    }
+    if !self.head and self.error == "" {
+        self.read_head()
+    }
+    if self.raw.len >= self.total {
+        self.finish()
+    }
+    return self.done
+}
+
+fn Pak.fail(mut self) -> bool {
+    self.error = "the pack is damaged"
+    self.done = true
+    self.raw.clear()
+    return true
+}
+
+// Reads the notes and the list of files from what's unpacked so far
+// (they come first): false while there isn't enough of it yet, or when
+// they're damaged (then .error says so).
+fn Pak.read_head(mut self) -> bool {
+    if self.head {
+        return true
+    }
+    n := self.raw.len
+    if n < 4 {
+        return false
+    }
+    if from_bytes(self.raw, 0, 4) != "CPK1" {
+        self.error = "the pack is damaged"
+        return false
+    }
+    at := 4
+    string[] keys := []
+    string[] values := []
+    nk := ci_get_var(self.raw, at)
+    if nk < 0 {
+        return false
+    }
+    for k in 0..int(nk) {
+        key, ok1 := ci_get_text(self.raw, at)
+        value, ok2 := ci_get_text(self.raw, at)
+        if !ok1 or !ok2 {
+            return false
+        }
+        keys.add(key)
+        values.add(value)
+    }
+    nf := ci_get_var(self.raw, at)
+    if nf < 0 {
+        return false
+    }
+    PakFile[] files := []
+    for k in 0..int(nf) {
+        flags := ci_get_var(self.raw, at)
+        name, ok := ci_get_text(self.raw, at)
+        size := ci_get_var(self.raw, at)
+        if flags < 0 or !ok or size < 0 {
+            return false
+        }
+        if ci_clean_name(name) != name {
+            self.error = "the pack is damaged"
+            return false
+        }
+        files.add(PakFile(name = name, size = size, folder = flags & 1 != 0, runnable = flags & 2 != 0, setup_only = flags & 4 != 0))
+    }
+    pos := int.long(at)
+    for k, f in files {
+        files[k].at = pos
+        pos += f.size
+    }
+    if pos != self.total {
+        self.error = "the pack is damaged"
+        return false
+    }
+    self.keys = keys
+    self.values = values
+    self.files = files
+    self.head = true
+    return true
+}
+
+// Whether a file's bytes are unpacked yet.
+fn Pak.has(self, PakFile f) -> bool {
+    return self.raw.len >= f.at + f.size
+}
+
+// Checks what came out, and reads the notes and the list of files.
+fn Pak.finish(mut self) {
+    self.done = true
+    self.src.clear()
+    if ci_crc32(self.raw) != self.crc {
+        self.error = "the pack is damaged (its check doesn't match)"
+        self.raw.clear()
+        return
+    }
+    if !self.read_head() and self.error == "" {
+        self.error = "the pack is damaged"
+    }
+}
+
+// A note the pack was made with ("" when there's none).
+fn Pak.note(self, string key) -> string {
+    k := self.keys.find(key)
+    if k < 0 {
+        return ""
+    }
+    return self.values[k]
+}
+
+// A file's bytes.
+fn Pak.data(self, PakFile f) -> byte[] {
+    return self.raw.slice(int(f.at), int(f.at + f.size))
+}
+
+// The file of that name (none: not in it).
+fn Pak.file(self, string name) -> PakFile? {
+    for f in self.files {
+        if f.name == name {
+            return f
+        }
+    }
+    return none
+}
+
+// How many bytes the files that get installed come to.
+fn Pak.size(self) -> int.long {
+    total := int.long(0)
+    for f in self.files {
+        if !f.setup_only {
+            total += f.size
+        }
+    }
+    return total
+}
+
+// Writes every file of a pack into a folder, without asking anything:
+// "" when it worked, else what went wrong.
+fn unpack(string text, string dir) -> string {
+    k := pak_read(text)
+    if k.error != "" {
+        return k.error
+    }
+    for f in k.files {
+        if f.setup_only {
+            continue
+        }
+        path := ci_join(dir, ci_native(f.name))
+        if f.folder {
+            if !ci_make_dirs(path) {
+                return "couldn't make the folder {path}"
+            }
+            continue
+        }
+        err := ci_write(path, k.data(f), runnable = f.runnable)
+        if err != "" {
+            return err
+        }
+    }
+    return ""
+}

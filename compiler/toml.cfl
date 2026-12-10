@@ -1,0 +1,576 @@
+// corfli.toml (toml.rs): what's in [project], and `corfli fix`, which
+// repairs the file (or writes one) and reads the includes to find where the
+// program starts. Nothing but corfli.toml is ever changed.
+include files.cfl
+include lexer.cfl
+
+priv fn ws(char c) -> bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0b' or c == '\x0c'
+}
+
+// The text without the white space at its end / start.
+fn rtrim(string s) -> string {
+    cs := s.chars()
+    n := cs.len
+    while n > 0 and ws(cs[n - 1]) {
+        n -= 1
+    }
+    return s.slice(0, n)
+}
+
+fn ltrim(string s) -> string {
+    cs := s.chars()
+    k := 0
+    while k < cs.len and ws(cs[k]) {
+        k += 1
+    }
+    return s.slice(k, s.len)
+}
+
+// The text's lines, without their ends (\n or \r\n), as Rust's lines().
+fn text_lines(string text) -> string[] {
+    string[] out := []
+    if text == "" {
+        return out
+    }
+    parts := text.split("\n")
+    for k, p in parts {
+        if k == parts.len - 1 and p == "" {
+            break
+        }
+        if p.ends_with("\r") {
+            out.add(p.slice(0, p.len - 1))
+        } else {
+            out.add(p)
+        }
+    }
+    return out
+}
+
+const TL_BLANK := 0
+const TL_HEADER := 1
+const TL_KEY := 2
+const TL_BAD := 3
+
+struct TomlLine {
+    int kind
+    // a header: its name, and whether its ] was there
+    string name
+    bool closed
+    // a key
+    string key
+    string value
+    bool equals
+    bool quoted
+    string comment
+}
+
+priv fn key_char(char c) -> bool {
+    return is_letter(c) or is_digit(c) or c == '_' or c == '-' or c == '.'
+}
+
+fn parse_toml_line(string raw) -> TomlLine {
+    t := raw.trim()
+    if t == "" or t.starts_with("#") {
+        return TomlLine(kind = TL_BLANK)
+    }
+    if t.starts_with("[") {
+        rest := t.slice(1, t.len).split("#")[0]
+        i := rest.find("]")
+        if i >= 0 {
+            return TomlLine(kind = TL_HEADER, name = rest.slice(0, i).trim(), closed = true)
+        }
+        return TomlLine(kind = TL_HEADER, name = rest.trim(), closed = false)
+    }
+    sep := -1
+    for k, c in t.chars() {
+        if c == '=' or c == ':' {
+            sep = k
+            break
+        }
+    }
+    if sep < 0 {
+        return TomlLine(kind = TL_BAD)
+    }
+    key := t.slice(0, sep).trim()
+    while key.starts_with("\"") {
+        key = key.slice(1, key.len)
+    }
+    while key.ends_with("\"") {
+        key = key.slice(0, key.len - 1)
+    }
+    if key == "" {
+        return TomlLine(kind = TL_BAD)
+    }
+    for c in key.chars() {
+        if !key_char(c) {
+            return TomlLine(kind = TL_BAD)
+        }
+    }
+    rest := t.slice(sep + 1, t.len).trim()
+    value := ""
+    quoted := false
+    after := ""
+    if rest.starts_with("\"") or rest.starts_with("'") {
+        q := rest[0]
+        body := rest.slice(1, rest.len)
+        cs := body.chars()
+        v := ""
+        end := -1
+        i := 0
+        while i < cs.len {
+            c := cs[i]
+            if c == q {
+                end = i + 1
+                break
+            }
+            if c == '\\' and q == '"' {
+                i += 1
+                if i < cs.len {
+                    e := cs[i]
+                    if e == 'n' {
+                        v += "\n"
+                    } else if e == 't' {
+                        v += "\t"
+                    } else {
+                        v += "{e}"
+                    }
+                }
+                i += 1
+                continue
+            }
+            v += "{c}"
+            i += 1
+        }
+        if end >= 0 {
+            value = v
+            quoted = q == '"'
+            after = body.slice(end, body.len).trim()
+        } else {
+            // never closed: everything up to a comment is the value
+            value = v.split("#")[0].trim()
+        }
+    } else {
+        i := rest.find("#")
+        if i >= 0 {
+            value = rest.slice(0, i).trim()
+            after = rest.slice(i, rest.len)
+        } else {
+            value = rest.trim()
+        }
+    }
+    comment := ""
+    if after.starts_with("#") {
+        comment = after
+    }
+    return TomlLine(kind = TL_KEY, key = key, value = value, equals = t[sep] == '=', quoted = quoted, comment = comment)
+}
+
+// [project]'s keys and their values, without quotes. Keys written before
+// any [table] count as [project]'s too.
+fn toml_project(string text) -> string[string] {
+    string[string] m := {}
+    table := "project"
+    for line in text_lines(text) {
+        l := parse_toml_line(line)
+        if l.kind == TL_HEADER {
+            table = l.name
+        } else if l.kind == TL_KEY and table == "project" and !(l.key in m) {
+            m[l.key] = l.value
+        }
+    }
+    return m
+}
+
+fn toml_quote(string s) -> string {
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+}
+
+// A name like `corfli new` makes: letters, digits, - and _.
+fn clean_name(string s) -> string {
+    out := ""
+    for c in s.trim().chars() {
+        if is_letter(c) or is_digit(c) or int(c) >= 0x80 or c == '-' or c == '_' {
+            out += "{c}"
+        } else if (c == ' ' or c == '.') and !out.ends_with("-") {
+            out += "-"
+        }
+    }
+    while out.starts_with("-") {
+        out = out.slice(1, out.len)
+    }
+    while out.ends_with("-") {
+        out = out.slice(0, out.len - 1)
+    }
+    return out
+}
+
+// `1.2.3` (and `1.2.3-beta`); `1` and `1.2` get their zeros, a `v` in front
+// goes ("" when it isn't a version).
+fn clean_version(string raw) -> string {
+    s := raw.trim()
+    while s.starts_with("v") or s.starts_with("V") {
+        s = s.slice(1, s.len)
+    }
+    cut := s.len
+    for k, c in s.chars() {
+        if c == '-' or c == '+' {
+            cut = k
+            break
+        }
+    }
+    suffix := s.slice(cut, s.len)
+    s = s.slice(0, cut)
+    parts := s.split(".")
+    if parts.len == 0 or parts.len > 3 {
+        return ""
+    }
+    string[] v := []
+    for p in parts {
+        if p == "" {
+            return ""
+        }
+        for c in p.chars() {
+            if !is_digit(c) {
+                return ""
+            }
+        }
+        q := p
+        while q.starts_with("0") {
+            q = q.slice(1, q.len)
+        }
+        if q == "" {
+            q = "0"
+        }
+        v.add(q)
+    }
+    while v.len < 3 {
+        v.add("0")
+    }
+    return v.join(".") + suffix
+}
+
+priv fn rel_path(string p, string root) -> string {
+    r := p
+    if root != "" and p.starts_with(root + "/") {
+        r = p.slice(root.len + 1, p.len)
+    } else if root != "" and p.starts_with(root + "\\") {
+        r = p.slice(root.len + 1, p.len)
+    }
+    return r.replace("\\", "/")
+}
+
+priv fn canon_or(string p) -> string {
+    c := canonical(p)
+    if c == "" {
+        return p
+    }
+    return c
+}
+
+// What the includes say: the files no other file includes (where a program
+// can start), and the includes that point at nothing.
+fn start_files(string root, string[] files) -> (string[], string[]) {
+    bool[string] included := {}
+    string[] missing := []
+    for f in files {
+        if !is_file(f) {
+            continue
+        }
+        lx := lexer_new(read_bytes(f), 0, 0)
+        lx.run()
+        toks := lx.out
+        for k in 0..toks.kinds.len - 1 {
+            if toks.kinds[k] == T.Include and toks.kinds[k + 1] == T.Path {
+                p := toks.text(k + 1)
+                dir := path_parent(f)
+                if dir == "" {
+                    dir = "."
+                }
+                full, ok := resolve_include(dir, p)
+                if ok {
+                    included[canon_or(full)] = true
+                } else {
+                    missing.add("{rel_path(f, root)} includes {p}, which isn't there")
+                }
+            }
+        }
+    }
+    string[] starts := []
+    for f in files {
+        if !(canon_or(f) in included) {
+            starts.add(rel_path(f, root))
+        }
+    }
+    return starts, missing
+}
+
+// One line of the file being fixed: as it is, or a known key of [project]
+// (written from `values` at the end).
+struct FixLine {
+    bool is_key
+    string text
+}
+
+struct FixTable {
+    string name
+    string header
+    FixLine[] lines
+}
+
+// The keys corfli reads, in the order `fix` writes them.
+fn toml_known() -> string[] {
+    return ["name", "version", "main"]
+}
+
+struct FixState {
+    string[string] values
+    string[string] comments
+    string[] notes
+}
+
+fn FixState.add(mut self, string key, string value, string why) {
+    self.notes.add("{key} = {toml_quote(value)}  ({why})")
+    if !(key in self.comments) {
+        self.comments[key] = ""
+    }
+    self.values[key] = value
+}
+
+fn FixState.render(self, string k) -> string {
+    v := self.values[k]
+    c := self.comments.get(k, "")
+    if c == "" {
+        return "{k} = {toml_quote(v)}"
+    }
+    return "{k} = {toml_quote(v)} {c}"
+}
+
+// The fixed corfli.toml for the project in `root`, and what was done (or
+// would be) to get there. `has_old`: there is a file, `old` as it is.
+fn toml_fix(bool has_old, string old, string root, string[] files) -> (string, string[]) {
+    st := FixState()
+    FixLine[] pre := []
+    FixTable[] tables := []
+    has_project := false
+    for raw in text_lines(old) {
+        l := parse_toml_line(raw)
+        if l.kind == TL_HEADER and l.name == "project" {
+            has_project = true
+        }
+    }
+    cur := -1
+    known := toml_known()
+    for raw in text_lines(old) {
+        in_project := cur < 0 or tables[cur].name == "project"
+        l := parse_toml_line(raw)
+        line := FixLine()
+        if l.kind == TL_BLANK {
+            line = FixLine(text = rtrim(raw))
+        } else if l.kind == TL_HEADER {
+            header := raw.trim()
+            if !l.closed {
+                header = "[{l.name}]"
+                st.notes.add("closed [{l.name}] with its ]")
+            }
+            at := -1
+            for k, t in tables {
+                if t.name == "project" {
+                    at = k
+                }
+            }
+            if l.name == "project" and at >= 0 {
+                st.notes.add("joined the two [project] tables into one")
+                cur = at
+            } else {
+                if l.name == "dependencies" {
+                    st.notes.add("corfli doesn't use [dependencies] yet (there are no packages to import); left as it is")
+                }
+                tables.add(FixTable(name = l.name, header = header))
+                cur = tables.len - 1
+            }
+            continue
+        } else if l.kind == TL_KEY and in_project and l.key in known {
+            if l.key in st.values {
+                st.notes.add("took out a second `{l.key}` (the first one counts)")
+                continue
+            }
+            if !l.equals {
+                st.notes.add("wrote `{l.key} =` for `{l.key}:`")
+            } else if !l.quoted {
+                st.notes.add("put {l.key}'s value in double quotes")
+            }
+            if cur < 0 and has_project {
+                st.notes.add("moved `{l.key}` into [project]")
+            }
+            st.values[l.key] = l.value
+            st.comments[l.key] = l.comment
+            line = FixLine(is_key = true, text = l.key)
+        } else if l.kind == TL_KEY {
+            if in_project {
+                st.notes.add("corfli doesn't use `{l.key}`; left as it is")
+            }
+            line = FixLine(text = rtrim(raw))
+        } else {
+            st.notes.add("this line isn't TOML, so it's a comment now: {raw.trim()}")
+            line = FixLine(text = "# " + raw.trim())
+        }
+        if cur >= 0 {
+            tables[cur].lines.add(line)
+        } else {
+            pre.add(line)
+        }
+    }
+    // keys written before any table go into [project]
+    FixLine[] moved := []
+    FixLine[] kept := []
+    for l in pre {
+        if l.is_key {
+            moved.add(l)
+        } else {
+            kept.add(l)
+        }
+    }
+    pre = kept
+    pi := -1
+    for k, t in tables {
+        if t.name == "project" {
+            pi = k
+        }
+    }
+    if pi < 0 {
+        if has_old {
+            st.notes.add("added the [project] table")
+        }
+        FixTable[] nt := [FixTable(name = "project", header = "[project]")]
+        nt.extend(tables)
+        tables = nt
+        pi = 0
+    }
+    if moved.len > 0 {
+        FixLine[] nl := moved
+        nl.extend(tables[pi].lines)
+        tables[pi].lines = nl
+    }
+
+    // the values themselves
+    folder := path_name(canon_or(root))
+    name := st.values.get("name", "")
+    clean := clean_name(name)
+    if name == "" {
+        n := clean_name(folder)
+        if n == "" {
+            n = "main"
+        }
+        st.add("name", n, "the folder's name")
+    } else if clean != name {
+        c := clean
+        if c == "" {
+            c = "main"
+        }
+        st.add("name", c, "a name has letters, digits, - and _; it was {toml_quote(name)}")
+    }
+    if !("version" in st.values) {
+        st.add("version", "0.1.0", "every project starts there")
+    } else {
+        v := st.values["version"]
+        c := clean_version(v)
+        if c == "" {
+            st.add("version", "0.1.0", "{toml_quote(v)} isn't like 1.2.3")
+        } else if c != v {
+            st.add("version", c, "it was {toml_quote(v)}")
+        }
+    }
+    starts, missing := start_files(root, files)
+    has_main := "main" in st.values
+    main := st.values.get("main", "").replace("\\", "/")
+    main_ok := is_file(path_join(path_join(root, "src"), "main.cfl"))
+    if has_main {
+        main_ok = is_file(path_join(root, main))
+    }
+    if !main_ok {
+        what := "there's no src/main.cfl"
+        if has_main {
+            what = "{main} isn't there"
+        }
+        pick := ""
+        if starts.len == 1 {
+            pick = starts[0]
+        } else {
+            for s in starts {
+                if s.ends_with("main.cfl") {
+                    pick = s
+                    break
+                }
+            }
+        }
+        if pick != "" {
+            st.add("main", pick, "{what}; this is the file the program starts in: no other file includes it")
+        } else if starts.len == 0 and files.len == 0 {
+            st.notes.add("{what}, and there are no .cfl files here yet")
+        } else if starts.len == 0 {
+            st.notes.add("{what}, and every file is included by another one, so there's no start to pick")
+        } else {
+            st.notes.add("{what}; the program could start in {starts.join(", ")}: set main = \"...\" to the right one")
+        }
+    }
+    for m in missing {
+        st.notes.add(m)
+    }
+
+    // write it out: the keys where they were, missing ones after the last
+    // key of [project]
+    string[] placed := []
+    for l in tables[pi].lines {
+        if l.is_key {
+            placed.add(l.text)
+        }
+    }
+    at := 0
+    for k, l in tables[pi].lines {
+        tt := l.text.trim()
+        if l.is_key or (tt != "" and !ltrim(l.text).starts_with("#")) {
+            at = k + 1
+        }
+    }
+    FixLine[] lines := []
+    for k in 0..at {
+        lines.add(tables[pi].lines[k])
+    }
+    for k in known {
+        if k in st.values and !(k in placed) {
+            lines.add(FixLine(is_key = true, text = k))
+        }
+    }
+    for k in at..tables[pi].lines.len {
+        lines.add(tables[pi].lines[k])
+    }
+    tables[pi].lines = lines
+    out := ""
+    for l in pre {
+        out += fix_line_text(st, l) + "\n"
+    }
+    for t in tables {
+        if out != "" and !out.ends_with("\n\n") {
+            out += "\n"
+        }
+        out += t.header + "\n"
+        for l in t.lines {
+            out += fix_line_text(st, l) + "\n"
+        }
+    }
+    while out.ends_with("\n\n") {
+        out = out.slice(0, out.len - 1)
+    }
+    while out.starts_with("\n") {
+        out = out.slice(1, out.len)
+    }
+    return out, st.notes
+}
+
+priv fn fix_line_text(FixState st, FixLine l) -> string {
+    if l.is_key {
+        return st.render(l.text)
+    }
+    return l.text
+}

@@ -1,0 +1,144 @@
+include gen.cfl
+// Random numbers: random(), random(a, b), seed(n) and xs.shuffle(),
+// linked in only when used.
+//
+// splitmix64: one 64-bit state, a fixed step added each time and the sum
+// mixed. Without seed(n) the state starts from the CPU's time stamp
+// counter and the stack's address, so each run differs.
+
+
+fn Gen.emit_random_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_RANDNEXT {
+        self.rt_rand_next()
+    } else if rt_kind(r) == RT_RANDRANGE {
+        self.rt_rand_range()
+    } else if rt_kind(r) == RT_RANDDOUBLE {
+        self.rt_rand_double()
+    } else if rt_kind(r) == RT_RANDSEED {
+            // rdi = the seed: the same seed gives the same numbers
+            state := self.rand_state()
+            self.a.store(state, R_RDI)
+            self.a.store_imm(mem_plus(state, 8), 1)
+            self.a.ret()
+    } else if rt_kind(r) == RT_LISTSHUFFLE {
+        size := rt_a(r)
+        self.rt_list_shuffle(size)
+    } else {
+        
+    }
+}
+
+// Where random()'s state is: the program's, or with threads, the
+// running thread's (each thread its own numbers; uses r11).
+fn Gen.rand_state(mut self) -> Mem {
+    if self.threads {
+        self.thread_block(R_R11)
+        return mm(R_R11, TH_RAND)
+    }
+    return self.bss("rand_state", 16)
+}
+
+fn Gen.rt_rand_next(mut self) {
+    // -> rax = 64 random bits
+    state := self.rand_state()
+    seeded := mem_plus(state, 8)
+    go := self.a.label()
+    self.a.alui_m(ALU_CMP, seeded, 0)
+    self.a.jcc(CC_NE, go)
+    self.a.rdtsc()
+    self.a.shl_i(R_RDX, 32)
+    self.a.alu(ALU_OR, R_RAX, R_RDX)
+    self.a.alu(ALU_XOR, R_RAX, R_RSP)
+    self.a.store(state, R_RAX)
+    self.a.store_imm(seeded, 1)
+    self.a.bind(go)
+    // (the new state from a register: reading it back from memory
+    // would wait for the store, once more each number)
+    self.a.load(R_RAX, state)
+    self.a.movi(R_RCX, -7046029254386353131)
+    self.a.alu(ALU_ADD, R_RAX, R_RCX)
+    self.a.store(state, R_RAX)
+    int[] shifts := [30, 27]
+    int.long[] ks := [-4658895280553007687, -7723592293110705685]
+    for x in 0..2 {
+        self.a.mov(R_RCX, R_RAX)
+        self.a.shr_i(R_RCX, shifts[x])
+        self.a.alu(ALU_XOR, R_RAX, R_RCX)
+        self.a.movi(R_RCX, ks[x])
+        self.a.imul(R_RAX, R_RCX)
+    }
+    self.a.mov(R_RCX, R_RAX)
+    self.a.shr_i(R_RCX, 31)
+    self.a.alu(ALU_XOR, R_RAX, R_RCX)
+    self.a.ret()
+}
+
+fn Gen.rt_rand_range(mut self) {
+    // rdi = a, rsi = b (a <= b) -> rax = a whole number from a to b,
+    // each as likely (the high half of random * count)
+    // (RandNext changes only rax, rcx and rdx)
+    all := self.a.label()
+    self.call_rt(rt(RT_RANDNEXT))
+    self.a.mov(R_RCX, R_RSI)
+    self.a.alu(ALU_SUB, R_RCX, R_RDI)
+    self.a.inc(R_RCX)
+    // count 0: every 64-bit number is in range
+    self.a.jcc(CC_E, all)
+    self.a.mul(R_RCX)
+    self.a.mov(R_RAX, R_RDX)
+    self.a.bind(all)
+    self.a.alu(ALU_ADD, R_RAX, R_RDI)
+    self.a.ret()
+}
+
+fn Gen.rt_rand_double(mut self) {
+    // -> rax = a double from 0 up to (not with) 1: 53 random bits / 2^53
+    self.call_rt(rt(RT_RANDNEXT))
+    self.a.shr_i(R_RAX, 11)
+    self.a.cvtsi2sd(0, R_RAX)
+    self.a.movi(R_RAX, 4368491638549381120)
+    self.a.movq_xr(1, R_RAX)
+    self.a.mulsd(0, 1)
+    self.a.movq_rx(R_RAX, 0)
+    self.a.ret()
+}
+
+fn Gen.rt_list_shuffle(mut self, int size) {
+    // rdi = list: its items in a random order, each order as likely
+    // (from the last item down, each swaps with one at or before it)
+    shift := tz32(size)
+    top := self.a.label()
+    done := self.a.label()
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.load(R_R12, mm(R_RBX, LS_LEN))
+    self.a.bind(top)
+    self.a.alui(ALU_CMP, R_R12, 1)
+    self.a.jcc(CC_LE, done)
+    self.a.dec(R_R12)
+    self.a.movi(R_RDI, 0)
+    self.a.mov(R_RSI, R_R12)
+    self.call_rt(rt(RT_RANDRANGE))
+    // swap items r12 and rax
+    self.a.shl_i(R_RAX, shift)
+    self.a.lea(R_RSI, mmi(R_RBX, R_RAX, 1, LS_ITEMS))
+    self.a.mov(R_RDX, R_R12)
+    self.a.shl_i(R_RDX, shift)
+    self.a.lea(R_RDX, mmi(R_RBX, R_RDX, 1, LS_ITEMS))
+    o := 0
+    while o < size {
+        w := min(size, 8)
+        self.load_sized(R_R8, mm(R_RSI, o), w, false)
+        self.load_sized(R_R9, mm(R_RDX, o), w, false)
+        self.store_sized(mm(R_RSI, o), R_R9, w)
+        self.store_sized(mm(R_RDX, o), R_R8, w)
+        o += 8
+    }
+    self.a.jmp(top)
+    self.a.bind(done)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+

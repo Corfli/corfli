@@ -1,0 +1,41 @@
+// 64-bit multiplication, wrapping, and wrap_mul over many values
+int.long mn := -9223372036854775807 - 1
+int.long mx := 9223372036854775807
+vals := [mn, mn + 1, -4294967297, -4294967296, -4294967295, -3037000500, -3037000499, -2147483648, -65537, -7, -1, 0, 1, 2, 3, 7, 65537, 2147483647, 2147483648, 3037000499, 3037000500, 4294967295, 4294967296, 4294967297, mx]
+for a in vals {
+    line := ""
+    for b in vals {
+        line += " {wrap_mul(a, b)}"
+    }
+    print(line)
+}
+unsigned int.long umax := 18446744073709551615
+us := [umax, 9223372036854775808, 4294967296, 4294967295, 4294967297, 3, 0, 12345678901234567]
+for a in us {
+    for b in us {
+        print("{a} u* {b} = {wrap_mul(a, b)}")
+    }
+}
+// int (32-bit) and unsigned int wrapping
+ints := [-2147483648, -2147483647, -65536, -1, 0, 1, 46341, 65536, 2147483647]
+for a in ints {
+    line := ""
+    for b in ints {
+        int x := a
+        int y := b
+        line += " {wrap_mul(x, y)}"
+    }
+    print(line)
+}
+// a product loop that stays in range
+int.long p := 1
+for k in 1..21 {
+    p *= k
+    print(p, p / 7, p % 1000000007, -p / 3, -p % 1000000007)
+}
+// hash with wrapping
+unsigned int.long fnv := 14695981039346656037
+for c in "the quick brown fox jumps over the lazy dog" {
+    fnv = wrap_mul(fnv ^ unsigned int.long(int(c)), 1099511628211)
+}
+print(fnv, fnv % 1000003, fnv >> 33, fnv / 4294967311)

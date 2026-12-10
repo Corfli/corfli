@@ -1,0 +1,833 @@
+// The code generator's state and its small helpers (codegen.rs Gen): the
+// assembler, where each function and runtime routine starts, the program's
+// writable memory, and the routines' dispatch (runtime.rs emit_rt).
+include x86.cfl
+include arm64_os.cfl
+include arm32_os.cfl
+include gen_runtime.cfl
+include gen_strings.cfl
+include gen_lists.cfl
+include gen_structs.cfl
+include gen_doubles.cfl
+include gen_random.cfl
+include gen_keys.cfl
+include gen_term.cfl
+include gen_system.cfl
+include gen_files.cfl
+include gen_threads.cfl
+include gen_tasks.cfl
+
+const OS_LINUX := 0
+const OS_WINDOWS := 1
+// added to OS_LINUX or OS_WINDOWS: the 32-bit x86 target (x86_32.cfl)
+const OS_M32 := 256
+// added to OS_LINUX: the ARM64 target (arm64.cfl, arm64_os.cfl)
+const OS_ARM64 := 512
+// added to OS_LINUX: the 32-bit ARM target (arm32.cfl, arm32_os.cfl)
+const OS_ARM32 := 1024
+
+// a string's length in bytes (Rust's len)
+fn blen(string s) -> int {
+    return to_bytes(s).len
+}
+
+// a number's 8 bytes, lowest first
+fn le8(int.long x) -> byte[] {
+    byte[] out := []
+    for k in 0..8 {
+        out.add(byte(int((x >> (8 * k)) & 255)))
+    }
+    return out
+}
+
+// how many low 0 bits (x isn't 0)
+fn tz32(int x) -> int {
+    n := 0
+    while (x >> n) & 1 == 0 {
+        n += 1
+    }
+    return n
+}
+
+fn rev_ints(int[] xs) -> int[] {
+    int[] out := []
+    k := xs.len - 1
+    while k >= 0 {
+        out.add(xs[k])
+        k -= 1
+    }
+    return out
+}
+
+struct Gen {
+    Program prog
+    SourceFile[] srcs
+    Writes[] writes
+    int os
+    bool debug
+    // CORFLI_CHECK_MEMORY=1 when building: freed blocks are poisoned and
+    // never handed out again, freeing one twice stops the program (see
+    // rt_free)
+    bool check_mem
+    bool unicode
+    // the message for a stack overflow ("" when nothing calls itself)
+    string overflow
+    // a loop reads pair_off (vector.cfl pair_rounds): start checks the CPU
+    bool pair_gate
+    Asm a
+    int[] fn_labels
+    int[int.long] rt_labels
+    bool[int.long] rt_done
+    int bss_size
+    int[string] bss_named
+    MemSt[] gstore
+    // the program starts threads
+    bool threads
+    // the program can print again and again (its output is collected)
+    bool prints_much
+    string[] rnames
+    string[] rshapes
+    // where each string literal placed so far is in the data
+    int[string] lit_at
+    // the function being emitted (emit.cfl)
+    EmSt em
+    // the function being made by the debug backend (gen_debug.cfl)
+    DFn df
+    // (emitting on a thread, a.par: image.cfl emit_part) the requests
+    // (Gen.req: kind, text, number), the routines asked for that weren't
+    // yet, and per function what a task or thread of it needs (spawn_call)
+    int[] rq_k
+    string[] rq_s
+    int.long[] rq_c
+    // (the bytes of a literal or constant, and their bytes_hash)
+    byte[][] rq_b
+    int.long[] rq_h
+    int.long[] rt_new
+    bool[] sp_owns
+    int[] sp_words
+}
+
+// What a request (Gen.req) is: a literal, the 8 bytes of a constant, named
+// writable memory
+const RQ_LIT := 0
+const RQ_CONST := 1
+const RQ_BSS := 2
+
+// A Gen that goes on from where lowering left off: the same writable
+// memory, literals and routines asked for.
+// `slim` (the optimizing backend, which has the functions' code already):
+// the program is kept without its functions' bodies and locals, and without
+// the source text. `later`: the literals and what's known about the
+// program as a whole come with gen_rest (emit_all does that while the
+// functions are being emitted).
+fn gen_from(Lower lw, int os_in, bool slim := false, bool later := false) -> Gen {
+    os := os_in & 255
+    g := Gen(writes = lw.writes, os = os, rnames = lw.rnames, rshapes = lw.rshapes)
+    if slim {
+        g.prog = Program(main = lw.prog.main, globals = lw.prog.globals, unicode_output = lw.prog.unicode_output, screen = lw.prog.screen, types = lw.prog.types)
+        for f in lw.prog.funcs {
+            g.prog.funcs.add(Func(name = f.name, self_mut = f.self_mut, params = f.params, ret = f.ret, span = f.span, owns_params = f.owns_params))
+        }
+    } else {
+        g.prog = lw.prog
+        g.srcs = lw.srcs
+    }
+    g.a.m32 = (os_in & OS_M32) != 0
+    g.a.arm64 = (os_in & OS_ARM64) != 0
+    g.a.arm32 = (os_in & OS_ARM32) != 0
+    // the x87 in software where there's none (CORFLI_SOFT87=1 tests it on
+    // x86-64); ARM32 keeps its state in the register block
+    g.a.soft87 = g.a.arm64 or g.a.arm32 or (env_set("CORFLI_SOFT87") and !g.a.m32)
+    g.unicode = lw.prog.unicode_output
+    g.check_mem = env_set("CORFLI_CHECK_MEMORY")
+    g.threads = lw.threads
+    for k in 0..lw.prog.funcs.len {
+        g.fn_labels.add(g.a.label())
+    }
+    g.bss_size = lw.bss_size
+    g.bss_named = lw.bss_named
+    g.gstore = lw.gstore
+    if !later {
+        g.gen_rest(lw)
+    }
+    for r in lw.rts_wanted {
+        g.rt_label(r)
+    }
+    if g.a.soft87 and !g.a.arm32 {
+        g.a.s87_mem = g.bss("soft87", S87_BYTES)
+    }
+    return g
+}
+
+// The rest of gen_from (see there): the literals, in the order lowering
+// placed them, and whether the program calls itself or prints a lot.
+fn Gen.gen_rest(mut self, Lower lw) {
+    self.overflow = overflow_message(lw.prog)
+    self.prints_much = lw.prog.funcs.len > 1
+    if !self.prints_much {
+        for f in lw.prog.funcs {
+            if has_loop(f.body) {
+                self.prints_much = true
+            }
+        }
+    }
+    string[] lits := [""].repeat(0)
+    int[] offs := []
+    for s, o in lw.data_map {
+        lits.add(s)
+        offs.add(o)
+    }
+    for x in 1..offs.len {
+        j := x
+        while j > 0 and offs[j - 1] > offs[j] {
+            t := offs[j - 1]
+            offs[j - 1] = offs[j]
+            offs[j] = t
+            ts := lits[j - 1]
+            lits[j - 1] = lits[j]
+            lits[j] = ts
+            j -= 1
+        }
+    }
+    for s in lits {
+        self.lit(s)
+    }
+}
+
+// The stack-overflow message: it names the functions that call themselves.
+fn overflow_message(Program prog) -> string {
+    n := prog.funcs.len
+    int[][] callees := []
+    for f in 0..n {
+        int[] out := []
+        prog_calls(prog, f, out)
+        callees.add(out)
+    }
+    // the functions on a cycle of calls: those that call themselves, and
+    // every group of more than one that all reach each other (Tarjan's
+    // way, with a list for the stack of calls)
+    bool[] loops := [false].repeat(n)
+    int[] index := [-1].repeat(n)
+    int[] low := [0].repeat(n)
+    bool[] on := [false].repeat(n)
+    int[] at := [0].repeat(n)
+    int[] group := []
+    int[] work := []
+    count := 0
+    for root in 0..n {
+        if index[root] >= 0 {
+            continue
+        }
+        index[root] = count
+        low[root] = count
+        count += 1
+        group.add(root)
+        on[root] = true
+        work.add(root)
+        while work.len > 0 {
+            v := work[work.len - 1]
+            if at[v] < callees[v].len {
+                w := callees[v][at[v]]
+                at[v] += 1
+                if w >= n {
+                    continue
+                }
+                if w == v {
+                    loops[v] = true
+                }
+                if index[w] < 0 {
+                    index[w] = count
+                    low[w] = count
+                    count += 1
+                    group.add(w)
+                    on[w] = true
+                    work.add(w)
+                } else if on[w] {
+                    low[v] = min(low[v], index[w])
+                }
+                continue
+            }
+            work.pop()
+            if work.len > 0 {
+                p := work[work.len - 1]
+                low[p] = min(low[p], low[v])
+            }
+            if low[v] == index[v] {
+                many := group[group.len - 1] != v
+                while true {
+                    w := group.pop()
+                    on[w] = false
+                    if many {
+                        loops[w] = true
+                    }
+                    if w == v {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    int[] looping := []
+    for f in 0..n {
+        if loops[f] {
+            looping.add(f)
+        }
+    }
+    if looping.len == 0 {
+        return ""
+    }
+    string[] names := []
+    for k in 0..min(3, looping.len) {
+        names.add("`" + prog.funcs[looping[k]].name + "`")
+    }
+    who := names[0] + " calls itself"
+    if looping.len > 1 {
+        who = names.join(", ") + " call themselves"
+    }
+    return "error: stack overflow: the program went too deep ({who}; does it stop?)\n"
+}
+
+fn has_loop(TStmt[] ss) -> bool {
+    for s in ss {
+        switch s {
+            case WhileStmt(c, b):
+                return true
+            case ForStmt(fl):
+                return true
+            case IfStmt(arms, els):
+                for a in arms {
+                    if has_loop(a.body) {
+                        return true
+                    }
+                }
+                if els.present and has_loop(els.stmts) {
+                    return true
+                }
+            case SwitchStmt(subj, cases, def):
+                for c in cases {
+                    if has_loop(c.body) {
+                        return true
+                    }
+                }
+                if def.present and has_loop(def.stmts) {
+                    return true
+                }
+            default:
+        }
+    }
+    return false
+}
+
+// ---------- small helpers ----------
+
+fn Gen.bss_alloc(mut self, int size) -> int {
+    o := (self.bss_size + 7) & ~7
+    self.bss_size = o + max(size, 8)
+    return o
+}
+
+// A named piece of zeroed writable memory, shared by the runtime.
+fn Gen.bss(mut self, string name, int size) -> Mem {
+    if self.a.par {
+        return self.req(RQ_BSS, name, int.long(size), 0)
+    }
+    o := 0
+    if name in self.bss_named {
+        o = self.bss_named[name]
+    } else {
+        o = self.bss_alloc(size)
+        self.bss_named[name] = o
+    }
+    return ripd(TG_BSS, int.long(o), 0)
+}
+
+// A string literal: 8 zero bytes (= "not on the heap") then the text.
+fn Gen.lit(mut self, string s) -> Mem {
+    if self.a.par {
+        return self.req(RQ_LIT, s, 0, 8)
+    }
+    // (the same text again is where it was put the first time)
+    if s in self.lit_at {
+        return ripd(TG_DATA, int.long(self.lit_at[s]), 8)
+    }
+    byte[] b := [byte(0)].repeat(8)
+    b.extend(to_bytes(s))
+    o := self.a.bytes(b)
+    self.lit_at[s] = o
+    return ripd(TG_DATA, int.long(o), 8)
+}
+
+fn Gen.lea_lit(mut self, int r, string s) {
+    m := self.lit(s)
+    self.a.lea(r, m)
+}
+
+// On an emitting thread (a.par): a literal (RQ_LIT, its text), a
+// constant's 8 bytes (RQ_CONST) or named writable memory (RQ_BSS, its name
+// and size), placed when the code is joined (image.cfl join_part, in the
+// order they'd have been placed in); the Mem refers to the request.
+fn Gen.req(mut self, int k, string s, int.long c, int disp) -> Mem {
+    self.rq_k.add(k)
+    self.rq_s.add(s)
+    self.rq_c.add(c)
+    // (the bytes to place, worked out here: what lit and em_flit place)
+    byte[] b := []
+    if k == RQ_LIT {
+        b = [byte(0)].repeat(8)
+        b.extend(to_bytes(s))
+    } else if k == RQ_CONST {
+        for j in 0..8 {
+            b.add(byte(int((c >> (8 * j)) & 255)))
+        }
+    }
+    self.rq_h.add(bytes_hash(b))
+    self.rq_b.add(b)
+    return ripd(TG_REQ, int.long(self.rq_k.len - 1), disp)
+}
+
+fn Gen.rt_label(mut self, int.long r) -> int {
+    if r in self.rt_labels {
+        return self.rt_labels[r]
+    }
+    l := self.a.label()
+    self.rt_labels[r] = l
+    if self.a.par {
+        self.rt_new.add(r)
+    }
+    return l
+}
+
+fn Gen.call_rt(mut self, int.long r) {
+    l := self.rt_label(r)
+    self.a.call(l)
+}
+
+// Does the program use some routine of this kind (any payload)?
+fn Gen.uses_kind(self, int k) -> bool {
+    for r, l in self.rt_labels {
+        if rt_kind(r) == k {
+            return true
+        }
+    }
+    return false
+}
+
+fn Gen.uses_rt(self, int.long r) -> bool {
+    return r in self.rt_labels
+}
+
+fn Gen.runtime_all(mut self) {
+    while true {
+        int.long[] todo := []
+        for r, l in self.rt_labels {
+            if !(r in self.rt_done) {
+                todo.add(r)
+            }
+        }
+        if todo.len == 0 {
+            break
+        }
+        todo.sort()
+        for r in todo {
+            self.rt_done[r] = true
+            l := self.rt_labels[r]
+            self.a.bind(l)
+            self.emit_rt(r)
+        }
+    }
+}
+
+// Calls a Windows API function with the stack aligned and shadow space.
+// Arguments 1-4 go in rcx, rdx, r8, r9; `extra` registers hold the rest.
+fn Gen.win_call(mut self, string name, int[] extra) {
+    self.a.push(R_RBX)
+    self.a.mov(R_RBX, R_RSP)
+    self.a.alui(ALU_AND, R_RSP, -16)
+    n := extra.len
+    self.a.alui(ALU_SUB, R_RSP, 32 + (n + 1) / 2 * 16)
+    for i, r in extra {
+        self.a.store(mm(R_RSP, 32 + 8 * i), r)
+    }
+    self.a.call_import(name)
+    self.a.mov(R_RSP, R_RBX)
+    self.a.pop(R_RBX)
+}
+
+// Is print's output collected before it's written? (Not with threads.)
+fn Gen.out_buffered(self) -> bool {
+    return !self.threads and self.prints_much
+}
+
+// At the start: output that doesn't go to a terminal is collected and
+// written in big pieces.
+fn Gen.out_buffer_on(mut self) {
+    if !self.out_buffered() {
+        return
+    }
+    on := self.bss("out_on", 8)
+    skip := self.a.label()
+    if self.os == OS_LINUX {
+        // ioctl(1, TCGETS) works only on a terminal
+        self.a.alui(ALU_SUB, R_RSP, 64)
+        self.a.movi(R_RDI, 1)
+        self.a.movi(R_RSI, 0x5401)
+        self.a.mov(R_RDX, R_RSP)
+        self.sys(16)
+        self.a.alui(ALU_ADD, R_RSP, 64)
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_E, skip)
+    } else {
+        // FILE_TYPE_CHAR: a console
+        handles := self.bss("handles", 24)
+        self.a.load(R_RCX, mem_plus(handles, 8))
+        self.win_call("GetFileType", [])
+        self.a.alui32(ALU_CMP, R_RAX, 2)
+        self.a.jcc(CC_E, skip)
+    }
+    self.a.store_imm(on, 1)
+    self.a.bind(skip)
+}
+
+// Before the program waits, reads, starts another program or ends: what
+// print collected goes out. Keeps every register.
+fn Gen.flush_out(mut self) {
+    if self.out_buffered() {
+        self.call_rt(rt(RT_FLUSH))
+    }
+}
+
+fn Gen.sys(mut self, int.long n) {
+    if self.a.arm32 {
+        self.a.r32_sys(int(n))
+        return
+    }
+    if self.a.m32 {
+        self.a.e_sys(int(n))
+        return
+    }
+    if self.a.arm64 {
+        self.a.a64_sys(int(n), self.bss("a64_sigtab", 520))
+        return
+    }
+    self.a.movi(R_RAX, n)
+    self.a.syscall()
+}
+
+// Ends the program with the exit code in rax.
+fn Gen.exit_rax(mut self) {
+    l := self.rt_label(rt(RT_EXIT))
+    self.a.jmp(l)
+}
+
+// ---------- the program's start ----------
+
+fn Gen.start(mut self) -> int {
+    entry := self.a.here()
+    if self.a.arm32 {
+        self.a.r32_entry(self.bss("regs32", RF_BYTES_A32))
+    } else if self.a.m32 {
+        self.a.e_entry(self.bss("regs32", RF_BYTES), self.os == OS_LINUX)
+    }
+    if self.a.arm64 and self.os == OS_WINDOWS {
+        self.a.a64_win_entry()
+        m := self.a.s87_mem
+        self.a.a_lea(27, m)
+    } else if self.a.arm64 {
+        self.a.a64_entry(self.bss("a64_sigtab", 520))
+        // x27: this thread's x87 state (soft87.cfl)
+        m := self.a.s87_mem
+        self.a.a_lea(27, m)
+    }
+    if self.pair_gate {
+        self.do_pair_gate()
+    }
+    if self.overflow != "" {
+        self.catch_overflow()
+    }
+    if self.os == OS_LINUX and self.uses_rt(rt(RT_CLOCKNS)) and !self.a.m32 and !self.a.arm64 and !self.a.arm32 {
+        // the clock without a system call: the kernel's vDSO
+        self.a.mov(R_RDI, R_RSP)
+        self.call_rt(rt(RT_VDSOFIND))
+    }
+    if self.threads and self.os == OS_LINUX {
+        self.thread_main()
+    }
+    if self.os == OS_LINUX and self.uses_rt(rt(RT_TERMEXEC)) {
+        // a command gets the program's environment, which is after argv
+        sp := self.bss("start_sp", 8)
+        self.a.store(sp, R_RSP)
+    }
+    if self.os == OS_LINUX and self.uses_rt(rt(RT_ARGSINIT)) {
+        // the stack holds argc and argv right now
+        self.a.mov(R_RDI, R_RSP)
+        self.call_rt(rt(RT_ARGSINIT))
+    }
+    if self.os == OS_WINDOWS {
+        handles := self.bss("handles", 24)
+        // a GUI program started from a terminal prints there
+        gui := false
+        for r, l in self.rt_labels {
+            if rt_kind(r) == RT_WIN and self.prog.types.win_names[rt_a(r)] == "user32.CreateWindowExW" {
+                gui = true
+            }
+        }
+        if gui {
+            has := self.a.label()
+            self.a.movi(R_RCX, -11)
+            self.win_call("GetStdHandle", [])
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, has)
+            self.a.movi(R_RCX, -1)
+            self.win_call("AttachConsole", [])
+            self.a.bind(has)
+        }
+        int[] std_n := [-10, -11, -12]
+        for fd in 0..3 {
+            self.a.movi(R_RCX, std_n[fd])
+            self.win_call("GetStdHandle", [])
+            self.a.store(mem_plus(handles, 8 * fd), R_RAX)
+        }
+        if self.unicode {
+            console := self.bss("console", 24)
+            tmp := self.bss("tmp32", 8)
+            for fd in 0..3 {
+                self.a.load(R_RCX, mem_plus(handles, 8 * fd))
+                self.a.lea(R_RDX, tmp)
+                self.win_call("GetConsoleMode", [])
+                self.a.mov32(R_RAX, R_RAX)
+                self.a.store(mem_plus(console, 8 * fd), R_RAX)
+            }
+        }
+    }
+    if self.threads and self.os == OS_WINDOWS {
+        // (after the handles: an error here can be shown)
+        self.thread_main()
+    }
+    if self.prog.screen {
+        if self.os == OS_WINDOWS {
+            // escape sequences: on (ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+            handles := self.bss("handles", 24)
+            tmp := self.bss("tmp32", 8)
+            skip := self.a.label()
+            self.a.load(R_RCX, mem_plus(handles, 8))
+            self.a.lea(R_RDX, tmp)
+            self.win_call("GetConsoleMode", [])
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_E, skip)
+            self.a.load(R_RCX, mem_plus(handles, 8))
+            self.a.load32(R_RDX, tmp)
+            self.a.alui32(ALU_OR, R_RDX, 4)
+            self.win_call("SetConsoleMode", [])
+            self.a.bind(skip)
+        }
+        // Ctrl+C puts colors and the cursor back too
+        self.on_ctrl_c()
+    }
+    for st in self.gstore {
+        if st.dynamic {
+            self.a.lea(R_RAX, ripd(TG_BSS, st.a.t, 0))
+            self.a.store(ripd(TG_BSS, st.p.t, 0), R_RAX)
+        }
+    }
+    if self.os == OS_WINDOWS and self.uses_rt(rt(RT_ARGSINIT)) {
+        self.call_rt(rt(RT_ARGSINIT))
+    }
+    self.out_buffer_on()
+    if self.uses_rt(rt(RT_RANDNEXT)) and !self.threads {
+        // random numbers worked out in the code itself have their state
+        // seeded here, once
+        self.call_rt(rt(RT_RANDNEXT))
+    }
+    self.task_start()
+    main := self.fn_labels[self.prog.main]
+    self.a.call(main)
+    if self.uses_rt(rt(RT_TASKSPAWN)) {
+        // the program ends when every task it started has finished
+        self.call_rt(rt(RT_TASKDRAIN))
+    }
+    self.a.movi(R_RAX, 0)
+    self.exit_rax()
+    return entry
+}
+
+// Paired rounds (vector.cfl pair_rounds) only pay where the divider sets
+// the pace: on Intel's Skylake to Rocket Lake cores pair_off = 1.
+fn Gen.do_pair_gate(mut self) {
+    int[] slow_models := [0x4E, 0x5E, 0x55, 0x8E, 0x9E, 0xA5, 0xA6, 0x66, 0x7D, 0x7E, 0x6A, 0x6C, 0x8C, 0x8D, 0xA7]
+    off := self.bss("pair_off", 8)
+    done := self.a.label()
+    slow := self.a.label()
+    for r in [R_RAX, R_RBX, R_RCX, R_RDX] {
+        self.a.push(r)
+    }
+    // "GenuineIntel"
+    self.a.movi(R_RAX, 0)
+    self.a.cpuid()
+    self.a.alui32(ALU_CMP, R_RBX, 0x756e6547)
+    self.a.jcc(CC_NE, done)
+    self.a.alui32(ALU_CMP, R_RCX, 0x6c65746e)
+    self.a.jcc(CC_NE, done)
+    self.a.movi(R_RAX, 1)
+    self.a.cpuid()
+    self.a.mov(R_RCX, R_RAX)
+    self.a.shr_i(R_RCX, 8)
+    self.a.alui(ALU_AND, R_RCX, 0xF)
+    self.a.alui(ALU_CMP, R_RCX, 6)
+    self.a.jcc(CC_NE, done)
+    // the model: extended model bits above the plain ones
+    self.a.mov(R_RCX, R_RAX)
+    self.a.shr_i(R_RCX, 4)
+    self.a.alui(ALU_AND, R_RCX, 0xF)
+    self.a.shr_i(R_RAX, 12)
+    self.a.alui(ALU_AND, R_RAX, 0xF0)
+    self.a.alu(ALU_OR, R_RCX, R_RAX)
+    for m in slow_models {
+        self.a.alui(ALU_CMP, R_RCX, m)
+        self.a.jcc(CC_E, slow)
+    }
+    self.a.jmp(done)
+    self.a.bind(slow)
+    self.a.store_imm(off, 1)
+    self.a.bind(done)
+    for r in [R_RDX, R_RCX, R_RBX, R_RAX] {
+        self.a.pop(r)
+    }
+}
+
+// ---------- values that own heap memory (codegen.rs) ----------
+
+// What a list holds, for printing it (see SbList).
+fn Gen.list_kind(self, int t) -> int {
+    e := self.prog.types.elem(t)
+    if e == T_F64 {
+        return 5
+    }
+    if e == T_STR {
+        return 4
+    }
+    if e == T_CHAR {
+        return 3
+    }
+    if e == T_BOOL {
+        return 2
+    }
+    if ty_is_signed(e) {
+        return 0
+    }
+    return 1
+}
+
+fn Gen.drop_rdi(mut self, int ty) {
+    if ty_is_task(ty) {
+        self.call_rt(drop_rt(ty))
+    } else if ty_is_struct(ty) {
+        self.call_rt(rt_of(RT_STRUCTFREE, ty_num(ty), 0))
+    } else if ty_is_list(ty) {
+        self.free_list_rdi(ty)
+    } else {
+        self.call_rt(rt(RT_FREE))
+    }
+}
+
+// rdi = a list of type t: frees it and what's in it.
+fn Gen.free_list_rdi(mut self, int t) {
+    s := self.prog.types.struct_items(t)
+    if s >= 0 {
+        self.call_rt(rt_of(RT_STRUCTLISTFREE, s, 0))
+    } else if self.prog.types.list_items(t) >= 0 {
+        self.call_rt(rt_of(RT_NESTEDFREE, ty_num(t), 0))
+    } else {
+        str := 0
+        if self.prog.types.elem(t) == T_STR {
+            str = 1
+        }
+        self.a.movi(R_RSI, str)
+        self.a.movi(R_RDX, 0)
+        self.call_rt(rt(RT_LISTFREE))
+    }
+}
+
+// rdi = a list of type t -> rax = a copy with its own items.
+fn Gen.copy_list_rdi(mut self, int t) {
+    s := self.prog.types.struct_items(t)
+    if s >= 0 {
+        self.call_rt(rt_of(RT_STRUCTLISTCOPY, s, 0))
+    } else if self.prog.types.list_items(t) >= 0 {
+        self.call_rt(rt_of(RT_NESTEDCOPY, ty_num(t), 0))
+    } else {
+        self.a.movi(R_RSI, self.prog.types.elem_size(t))
+        str := 0
+        if self.prog.types.elem(t) == T_STR {
+            str = 1
+        }
+        self.a.movi(R_RDX, str)
+        self.call_rt(rt(RT_LISTCOPY))
+    }
+}
+
+// rdi = a string builder, rsi = a list of type t: adds its text.
+fn Gen.sb_list_rsi(mut self, int t) {
+    if self.prog.types.is_opt(t) {
+        self.call_rt(rt_of(RT_SBOPT, ty_num(t), 0))
+    } else if self.prog.types.struct_items(t) >= 0 {
+        self.call_rt(rt_of(RT_SBSTRUCTLIST, self.prog.types.struct_items(t), 0))
+    } else if self.prog.types.enum_items(t) >= 0 {
+        self.call_rt(rt_of(RT_SBENUMLIST, self.prog.types.enum_items(t), 0))
+    } else if self.prog.types.list_items(t) >= 0 {
+        self.call_rt(rt_of(RT_SBNESTED, ty_num(t), 0))
+    } else {
+        self.a.movi(R_RDX, self.list_kind(t))
+        self.a.movi(R_RCX, self.prog.types.elem_size(t))
+        self.call_rt(rt(RT_SBLIST))
+    }
+}
+
+// A call that starts function fid as a task or a thread.
+fn Gen.spawn_call(mut self, int fid, int stack_words, bool thread) {
+    l := self.fn_labels[fid]
+    self.a.lea(R_RAX, rip_label(l))
+    self.a.movi(R_R11, stack_words)
+    owns := false
+    words := 0
+    if self.a.par {
+        owns = self.sp_owns[fid]
+        words = self.sp_words[fid]
+    } else {
+        o, w := spawn_info(self.prog.funcs[fid])
+        owns = o
+        words = w
+    }
+    if owns {
+        // a task or thread frees what it was given (and what it gave back,
+        // if nobody awaits it) with a routine of its function's
+        same := 0
+        if stack_words == words {
+            same = 1
+        }
+        free := self.rt_label(rt_of(RT_THREADFREE, fid, same))
+        self.a.lea(R_R10, rip_label(free))
+    } else {
+        self.a.movi(R_R10, 0)
+    }
+    if thread {
+        self.call_rt(rt(RT_THREADSTART))
+    } else {
+        self.call_rt(rt(RT_TASKSPAWN))
+    }
+}
+
+// For a task or thread of f: whether it frees what it's given or gives
+// back, and how many words its arguments take.
+fn spawn_info(Func f) -> (bool, int) {
+    owns := owns_heap(f.ret)
+    words := 0
+    // (a function that owns its parameters frees them itself)
+    gives := !f.owns_params
+    for p in f.params {
+        if owns_heap(p.ty) and gives {
+            owns = true
+        }
+        words += ty_slots(p.ty)
+    }
+    return owns, words
+}

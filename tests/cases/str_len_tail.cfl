@@ -1,0 +1,36 @@
+// .len over strings of every length 0..80, made of 1- to 4-byte letters,
+// whole and as slices (pieces start anywhere in a block), checked against
+// a count kept while they're built
+letters := ["a", "é", "ש", "😀", "z", "\u{7FF}", "\u{800}", "\u{FFFF}", "\u{10000}", "~"]
+int.long seed := 12345
+bad := 0
+int.long total := 0
+for n in 0..4000 {
+    s := ""
+    k := n % 81
+    for j in 0..k {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        if n % 3 == 0 {
+            s += "q"
+        } else {
+            s += letters[int(seed % 10)]
+        }
+    }
+    if s.len != k {
+        bad += 1
+    }
+    total += s.len
+    a := int(seed % 9)
+    if a <= k {
+        p := s.slice(a, k)
+        if p.len != k - a {
+            bad += 1
+        }
+        total += p.len
+    }
+}
+words := ["", "x", "ab", "abc", "\u{5D0}", "שלום", "123456789012345", "1234567890123456", "12345678901234567", "ééééééééééééééé", "éééééééééééééééé", "😀😀😀😀😀😀😀😀😀"]
+for w in words {
+    print(w.len, w.chars().len, "{w}!".len)
+}
+print(bad, total)

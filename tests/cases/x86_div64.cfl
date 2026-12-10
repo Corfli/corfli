@@ -1,0 +1,31 @@
+// 64-bit division and remainder over extreme operands
+fn show(int.long a, int.long b) {
+    print("{a} / {b} = {a / b}  % {a % b}")
+}
+int.long mn := -9223372036854775807 - 1
+int.long mx := 9223372036854775807
+vals := [mn, mn + 1, -4294967297, -4294967296, -4294967295, -2147483649, -2147483648, -65537, -7, -1, 1, 2, 3, 7, 65537, 2147483647, 2147483648, 4294967295, 4294967296, 4294967297, 6442450944, 1099511627776, 4611686018427387904, mx - 1, mx]
+for a in vals {
+    for b in vals {
+        if a == mn and b == -1 {
+            continue
+        }
+        show(a, b)
+    }
+}
+// unsigned
+unsigned int.long umax := 18446744073709551615
+us := [umax, umax - 1, 9223372036854775808, 9223372036854775807, 4294967296, 4294967295, 18446744069414584320, 3, 1, 10000000000000000000]
+for a in us {
+    for b in us {
+        print("{a} u/ {b} = {a / b} % {a % b}")
+    }
+}
+// accumulate
+int.long acc := 0
+for k in 1..2000 {
+    int.long x := mx / k + mn % (k * 4294967311)
+    acc = acc ^ x
+    acc = wrap_add(acc, x / (k + 3))
+}
+print(acc)

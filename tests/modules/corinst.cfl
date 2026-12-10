@@ -1,0 +1,39 @@
+include modules/corinst
+
+// packing and unpacking, without installing anything (the example is an
+// installer: it's only built)
+p := Pack()
+p.set("version", "2.5")
+p.add_text("readme.txt", "hello\nשלום\n")
+byte[] bin := []
+for i in 0..3000 {
+    bin.add(byte((i * 7 + i / 13) & 255))
+}
+p.add_bytes("bin/data.bin", bin, runnable = true)
+p.add_text("bin/empty.txt", "")
+print(p.add_text("../escape.txt", "no"), p.error)
+print(p.save("t.pak"), p.files.len, p.size())
+
+k := pak_read(read_file("t.pak"))
+print("[{k.error}]", k.done, k.note("version"), "[{k.note("none")}]", k.files.len, k.size())
+for f in k.files {
+    print(f.name, f.size, f.runnable, f.folder)
+}
+print(k.data(k.files[1]) == bin, from_bytes(k.data(k.files[0])))
+
+print("[{unpack(read_file("t.pak"), "t_out")}]")
+print(read_bytes("t_out/bin/data.bin") == bin, read_file("t_out/readme.txt").lines())
+
+// damaged: a letter changed
+text := read_file("t.pak")
+bad := text.slice(0, 40) + "x" + text.slice(41, text.len)
+print(pak_read(bad).error)
+print(pak_read("not a pack").error)
+
+// the installer's helpers
+print(ci_plain("Add to the &PATH && more"), ci_date(1764288000), ci_size_text(3500000), ci_id_of("My App 2!"))
+s := Installer(name = "Demo")
+s.offer("path")
+s.offer("desktop", on = false)
+s.offer("path", on = false)
+print(s.picked("path"), s.picked("desktop"), s.offered("desktop"), s.picked("nothing"))

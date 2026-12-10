@@ -1,0 +1,98 @@
+include gen.cfl
+// What `unsafe` allows (system.rs): talking to the operating system
+// directly, for modules like gui that need more than the language gives.
+//
+//   sys(n, a, b, c, d, e)      Linux system call n (Windows: -38, ENOSYS)
+//   win("dll.Name", a, ...)    a Windows function, up to 12 arguments
+//                              (Linux: 0); "Name" alone is kernel32's
+//   win_function("dll.Name")   its address (to give to Windows)
+//   memory(xs)                 where a list's items are, to hand to either
+//
+// Every value is an int.long; addresses too.
+
+fn Gen.emit_system_rt(mut self, int.long r) {
+    k := rt_kind(r)
+    if k == RT_SYS {
+        if self.os == OS_LINUX {
+            self.a.mov(R_RAX, R_RDI)
+            self.a.mov(R_RDI, R_RSI)
+            self.a.mov(R_RSI, R_RDX)
+            self.a.mov(R_RDX, R_RCX)
+            self.a.mov(R_R10, R_R8)
+            self.a.mov(R_R8, R_R9)
+            if self.a.arm32 {
+                self.a.r32_sys_dyn(arm32_known())
+            } else if self.a.m32 {
+                self.a.e_sys_dyn(sys32_known())
+            } else if self.a.arm64 {
+                self.a.a64_sys_dyn(sys64_known(), self.bss("a64_sigtab", 520))
+            } else {
+                self.a.syscall()
+            }
+            self.a.ret()
+        } else {
+            self.a.movi(R_RAX, -38)
+            self.a.ret()
+        }
+    } else if k == RT_WIN {
+        if self.os == OS_LINUX {
+            self.a.movi(R_RAX, 0)
+            self.a.ret()
+        } else {
+            name := self.prog.types.win_names[rt_a(r)]
+            self.rt_win(name, rt_b(r))
+        }
+    } else if k == RT_WINFN {
+        if self.os == OS_LINUX {
+            self.a.movi(R_RAX, 0)
+        } else {
+            name := self.prog.types.win_names[rt_a(r)]
+            t := self.a.import_fn(name)
+            self.a.load(R_RAX, ripd(TG_IMPORT, int.long(t), 0))
+            if self.a.m32 {
+                // 4-byte import slots
+                self.a.mov32(R_RAX, R_RAX)
+            }
+        }
+        self.a.ret()
+    } else if k == RT_SAME {
+        self.a.mov(R_RAX, R_RDI)
+        self.a.ret()
+    } else if k == RT_MEMORY {
+        // rdi = list -> rax = its first item
+        self.a.lea(R_RAX, mm(R_RDI, LS_ITEMS))
+        self.a.ret()
+    }
+}
+
+// Calls a Windows function with `n` arguments given like to a Corfli
+// function (rdi rsi rdx rcx r8 r9, then the stack), the Windows way (rcx
+// rdx r8 r9, then the stack above 32 bytes of shadow space).
+fn Gen.rt_win(mut self, string name, int n) {
+    self.a.push(R_RBX)
+    self.a.mov(R_RBX, R_RSP)
+    stack := (32 + 8 * max(n - 4, 0) + 15) & ~15
+    self.a.alui(ALU_AND, R_RSP, -16)
+    self.a.alui(ALU_SUB, R_RSP, stack)
+    // arguments 5 and up: r8, r9, then from the caller's stack
+    if n > 4 {
+        self.a.store(mm(R_RSP, 32), R_R8)
+    }
+    if n > 5 {
+        self.a.store(mm(R_RSP, 40), R_R9)
+    }
+    for i in 6..n {
+        self.a.load(R_RAX, mm(R_RBX, 16 + 8 * (i - 6)))
+        self.a.store(mm(R_RSP, 32 + 8 * (i - 4)), R_RAX)
+    }
+    self.a.mov(R_RAX, R_RCX)
+    self.a.mov(R_RCX, R_RDI)
+    self.a.mov(R_R8, R_RDX)
+    self.a.mov(R_R9, R_RAX)
+    self.a.mov(R_RDX, R_RSI)
+    self.a.win_n = n + 1
+    self.a.call_import(name)
+    self.a.mov(R_RSP, R_RBX)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}

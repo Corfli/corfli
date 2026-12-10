@@ -1,0 +1,1192 @@
+include gen.cfl
+// Tasks (`async fn`), `wait` and `clock`: a small scheduler in machine code,
+// linked in only when a program uses it.
+//
+// Every task runs on its own stack (Linux: mmap'd, with a guard page at the
+// bottom; Windows: a fiber). The program itself is the first task and keeps
+// the normal stack. A task only stops at `wait`, `await` or when it ends, and
+// one runs at a time, so nothing here needs locks, and values in registers
+// that survive calls (rbx rbp r12-r15) are all a switch has to keep.
+//
+// A task (TCB) is a heap block:
+//   0 the stack it runs on       8 next in the ready queue
+//   16 deadline (ns)             24 order it started waiting (breaks ties)
+//   32 flags                     40 the task awaiting this one
+//   48, 56 what it gave back     64 the function
+//   72 stack argument words      80 strings to free at the end (1 bit per word)
+//   88 the six register arguments, then the stack arguments
+// A stack (SO) is a 24-byte heap block: 0 saved rsp (Windows: the fiber),
+// 8 next in the pool of parked stacks, 16 where it was mapped.
+//
+// Tasks that can run wait in a FIFO queue; tasks waiting for a time sit in a
+// binary min-heap by deadline. When nothing can run, the scheduler sleeps
+// until the first deadline. A stack whose task ended is parked and reused by
+// the next task, so starting tasks rarely costs a system call.
+
+
+const TK_T_SO := 0
+const TK_T_NEXT := 8
+const TK_T_DL := 16
+const TK_T_SEQ := 24
+const TK_T_FLAGS := 32
+const TK_T_WAITER := 40
+const TK_T_R0 := 48
+const TK_T_R1 := 56
+const TK_T_FN := 64
+const TK_T_N := 72
+// the routine that frees what the task was given and gave back (or 0)
+const TK_T_FREE := 80
+const TK_T_ARGS := 88
+const TK_T_STK := 136
+
+const TK_F_DONE := 1
+const TK_F_DETACHED := 2
+
+const TK_S_SP := 0
+const TK_S_NEXT := 8
+const TK_S_BASE := 16
+const TK_S_SIZE := 24
+
+// Address space for each task's stack; memory is only used as it's touched.
+const TK_STACK := 1 << 20
+// 32-bit x86: 4 GB to fit everything in, so smaller stacks
+const TK_STACK32 := 256 << 10
+const TK_GUARD := 4096
+// Linux: where task stacks go (64 TB), and the unmapped gap under each
+const TK_STACKS_FROM := 0x400000000000
+const TK_HOLE := 64 << 10
+// Parked stacks kept for reuse.
+const TK_POOL_MAX := 64
+// How late the OS wakes a sleeper is learned as the program runs; it starts
+// at these guesses and never goes above LATE_MAX.
+const TK_LATE_LINUX := 50_000
+const TK_LATE_WINDOWS := 1_000_000
+const TK_LATE_MAX := 2_000_000
+
+fn Gen.emit_task_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_TASKSPAWN {
+        self.rt_task_spawn()
+    } else if rt_kind(r) == RT_TASKWORKER {
+        self.rt_task_worker()
+    } else if rt_kind(r) == RT_TASKFINISH {
+        self.rt_task_finish()
+    } else if rt_kind(r) == RT_TASKAWAIT {
+        self.rt_task_await()
+    } else if rt_kind(r) == RT_TASKDETACH {
+        self.rt_task_detach()
+    } else if rt_kind(r) == RT_TASKISDONE {
+            // rdi = task or 0 (already awaited) -> rax = finished?
+            done := self.a.label()
+            self.a.movi(R_RAX, 1)
+            self.a.test(R_RDI, R_RDI)
+            self.a.jcc(CC_E, done)
+            self.a.load(R_RAX, mm(R_RDI, TK_T_FLAGS))
+            self.a.alui32(ALU_AND, R_RAX, TK_F_DONE)
+            self.a.bind(done)
+            self.a.ret()
+    } else if rt_kind(r) == RT_TASKDRAIN {
+            // the end of the program: wait until every task has finished
+            live := self.bss("t_live", 8)
+            drain := self.bss("t_drain", 8)
+            done := self.a.label()
+            top := self.a.here()
+            self.a.alui_m(ALU_CMP, live, 0)
+            self.a.jcc(CC_E, done)
+            self.a.store_imm(drain, 1)
+            self.call_rt(rt(RT_SCHEDULE))
+            self.a.jmp(top)
+            self.a.bind(done)
+            self.a.ret()
+    } else if rt_kind(r) == RT_SCHEDULE {
+        self.rt_schedule()
+    } else if rt_kind(r) == RT_SWITCH {
+        self.rt_switch()
+    } else if rt_kind(r) == RT_READYPUSH {
+        self.rt_ready_push()
+    } else if rt_kind(r) == RT_READYPUSHFRONT {
+        self.rt_ready_push_front()
+    } else if rt_kind(r) == RT_HEAPPUSH {
+        self.rt_heap_push()
+    } else if rt_kind(r) == RT_HEAPPOP {
+        self.rt_heap_pop()
+    } else if rt_kind(r) == RT_STACKNEW {
+        self.rt_stack_new()
+    } else if rt_kind(r) == RT_STACKFREE {
+        self.rt_stack_free()
+    } else if rt_kind(r) == RT_CLOCKNS {
+        self.rt_clock_ns()
+    } else if rt_kind(r) == RT_VDSOFIND {
+        self.rt_vdso_find()
+    } else if rt_kind(r) == RT_CLOCK {
+            // -> rax = nanoseconds since the program started
+            c0 := self.bss("clock0", 8)
+            self.call_rt(rt(RT_CLOCKNS))
+            self.a.alu_m(ALU_SUB, R_RAX, c0)
+            self.a.ret()
+    } else if rt_kind(r) == RT_WAITMS {
+        self.rt_wait_ms()
+    } else if rt_kind(r) == RT_WAITNS {
+        self.rt_wait_ns()
+    } else if rt_kind(r) == RT_SLEEPUNTIL {
+        self.rt_sleep_until()
+    } else {
+        
+    }
+}
+
+// Program start, before main runs: the program becomes the first task,
+// and the clock and timers get ready.
+fn Gen.task_start(mut self) {
+    if self.uses_rt(rt(RT_SCHEDULE)) or self.uses_rt(rt(RT_TASKSPAWN)) {
+        mt := self.bss("main_tcb", TK_T_STK)
+        cur := self.bss("t_cur", 8)
+        self.a.lea(R_RAX, mt)
+        self.a.store(cur, R_RAX)
+        ms := self.bss("main_so", TK_S_SIZE)
+        scur := self.bss("so_cur", 8)
+        self.a.lea(R_RAX, ms)
+        self.a.store(scur, R_RAX)
+        mt := self.bss("main_tcb", TK_T_STK)
+        self.a.store(mem_plus(mt, TK_T_SO), R_RAX)
+        if self.os == OS_WINDOWS and self.uses_rt(rt(RT_TASKSPAWN)) {
+            self.a.movi(R_RCX, 0)
+            self.win_call("ConvertThreadToFiber", [])
+            ms := self.bss("main_so", TK_S_SIZE)
+            self.a.store(ms, R_RAX)
+        }
+    }
+    if self.uses_rt(rt(RT_SLEEPUNTIL)) {
+        late := self.bss("sleep_late", 8)
+        lv := TK_LATE_WINDOWS
+        if self.os == OS_LINUX {
+            lv = TK_LATE_LINUX
+        }
+        self.a.store_imm(late, lv)
+        if self.os == OS_LINUX {
+                // wake up on time instead of up to 50 µs late
+                self.a.movi(R_RDI, 29)
+                self.a.movi(R_RSI, 1)
+                self.sys(157)
+            // (with threads, each thread has its own, in its block)
+        } else if self.os == OS_WINDOWS {
+                self.new_timer()
+                tmr := Mem()
+                if self.threads {
+                    tmr = mem_plus(self.bss("main_block", TH_SIZE), TH_TIMER)
+                } else {
+                    tmr = self.bss("w_timer", 8)
+                }
+                self.a.store(tmr, R_RAX)
+        }
+    }
+    if self.os == OS_WINDOWS and self.uses_rt(rt(RT_CLOCKNS)) {
+        qpf := self.bss("qpf", 8)
+        self.a.lea(R_RCX, qpf)
+        self.win_call("QueryPerformanceFrequency", [])
+    }
+    if self.uses_rt(rt(RT_CLOCK)) {
+        c0 := self.bss("clock0", 8)
+        self.call_rt(rt(RT_CLOCKNS))
+        self.a.store(c0, R_RAX)
+    }
+}
+
+// ---------- starting and ending tasks ----------
+
+fn Gen.rt_task_spawn(mut self) {
+    // rax = function, r11 = stack argument words | flags << 32, r10 =
+    // strings to free, arguments where a call to the function has them
+    // -> rax = the new task. It starts right away; the caller goes on
+    // as soon as the task waits or ends.
+    cur := self.bss("t_cur", 8)
+    live := self.bss("t_live", 8)
+    pool := self.bss("so_pool", 8)
+    pool_n := self.bss("so_pool_n", 8)
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    regs := [R_RDI, R_RSI, R_RDX, R_RCX, R_R8, R_R9]
+    for r in regs {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RAX)
+    self.a.mov(R_R12, R_R11)
+    self.a.mov(R_R13, R_R10)
+    self.a.mov32(R_RDI, R_R12)
+    self.a.shl_i(R_RDI, 3)
+    self.a.alui(ALU_ADD, R_RDI, TK_T_STK)
+    self.call_rt(rt(RT_ALLOC))
+    self.a.store(mm(R_RAX, TK_T_FN), R_RBX)
+    self.a.mov32(R_RCX, R_R12)
+    self.a.store(mm(R_RAX, TK_T_N), R_RCX)
+    self.a.store(mm(R_RAX, TK_T_FREE), R_R13)
+    self.a.mov(R_RDX, R_R12)
+    self.a.shr_i(R_RDX, 32)
+    self.a.store(mm(R_RAX, TK_T_FLAGS), R_RDX)
+    self.a.store_imm(mm(R_RAX, TK_T_WAITER), 0)
+    k := regs.len - 1
+    while k >= 0 {
+        r := regs[k]
+        self.a.pop(r)
+        self.a.store(mm(R_RAX, TK_T_ARGS + 8 * k), r)
+        k -= 1
+    }
+    // stack arguments: past the 3 saved registers and the return address
+    self.a.mov32(R_RCX, R_R12)
+    self.a.shl_i(R_RCX, 3)
+    self.a.lea(R_RSI, mm(R_RSP, 32))
+    self.a.lea(R_RDI, mm(R_RAX, TK_T_STK))
+    self.a.rep_movsb()
+    self.a.mov(R_RBX, R_RAX)
+    self.a.inc_m(live)
+    // a parked stack, or a new one
+    fresh := self.a.label()
+    have := self.a.label()
+    self.a.load(R_RAX, pool)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, fresh)
+    self.a.load(R_RCX, mm(R_RAX, TK_S_NEXT))
+    self.a.store(pool, R_RCX)
+    self.a.dec_m(pool_n)
+    self.a.jmp(have)
+    self.a.bind(fresh)
+    self.call_rt(rt(RT_STACKNEW))
+    self.a.bind(have)
+    self.a.store(mm(R_RBX, TK_T_SO), R_RAX)
+    // the caller runs again first when the new task pauses
+    self.a.load(R_RDI, cur)
+    self.call_rt(rt(RT_READYPUSHFRONT))
+    self.a.store(cur, R_RBX)
+    self.a.load(R_RDI, mm(R_RBX, TK_T_SO))
+    self.call_rt(rt(RT_SWITCH))
+    self.a.mov(R_RAX, R_RBX)
+    for r in [R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.rt_task_worker(mut self) {
+    // Where every task stack starts (on Windows, the fiber's start; it
+    // never returns): runs the current task, then parks, then runs
+    // whatever task the stack is given next.
+    cur := self.bss("t_cur", 8)
+    top := self.a.here()
+    if self.has_try() {
+        // a task starts outside every try
+        st := self.try_state(R_RAX)
+        self.a.store_imm(st, 0)
+    }
+    self.a.load(R_RBX, cur)
+    self.a.load(R_R12, mm(R_RBX, TK_T_N))
+    self.a.mov(R_RCX, R_R12)
+    pushed := self.a.label()
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, pushed)
+    more := self.a.here()
+    self.a.load(R_RAX, mmi(R_RBX, R_RCX, 8, TK_T_STK - 8))
+    self.a.push(R_RAX)
+    self.a.dec(R_RCX)
+    self.a.jcc(CC_NE, more)
+    self.a.bind(pushed)
+    for k, r in [R_RDI, R_RSI, R_RDX, R_RCX, R_R8, R_R9] {
+        self.a.load(r, mm(R_RBX, TK_T_ARGS + 8 * k))
+    }
+    self.a.load(R_RAX, mm(R_RBX, TK_T_FN))
+    self.a.call_r(R_RAX)
+    self.a.lea(R_RSP, mmi(R_RSP, R_R12, 8, 0))
+    self.a.mov(R_RDI, R_RAX)
+    self.a.mov(R_RSI, R_RDX)
+    self.call_rt(rt(RT_TASKFINISH))
+    self.a.jmp(top)
+}
+
+fn Gen.rt_task_finish(mut self) {
+    // rdi, rsi = what the task gave back. Runs on the task's own stack
+    // and returns when that stack is given a new task.
+    cur := self.bss("t_cur", 8)
+    live := self.bss("t_live", 8)
+    drain := self.bss("t_drain", 8)
+    pool := self.bss("so_pool", 8)
+    pool_n := self.bss("so_pool_n", 8)
+    scur := self.bss("so_cur", 8)
+    main_tcb := self.bss("main_tcb", TK_T_STK)
+    self.a.load(R_RBX, cur)
+    self.a.store(mm(R_RBX, TK_T_R0), R_RDI)
+    self.a.store(mm(R_RBX, TK_T_R1), R_RSI)
+    // free what it was given (its function's routine: see ThreadFree)
+    freed := self.a.label()
+    self.a.load(R_RAX, mm(R_RBX, TK_T_FREE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, freed)
+    self.a.lea(R_RDI, mm(R_RBX, TK_T_ARGS))
+    self.a.movi(R_RSI, 0)
+    self.a.call_r(R_RAX)
+    self.a.bind(freed)
+    self.a.alui_m(ALU_OR, mm(R_RBX, TK_T_FLAGS), TK_F_DONE)
+    self.a.dec_m(live)
+    // wake the task awaiting this one
+    nobody := self.a.label()
+    self.a.load(R_RDI, mm(R_RBX, TK_T_WAITER))
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, nobody)
+    self.call_rt(rt(RT_READYPUSH))
+    self.a.bind(nobody)
+    // nobody will read the result: free it now
+    kept := self.a.label()
+    tcb := self.a.label()
+    self.a.load(R_RAX, mm(R_RBX, TK_T_FLAGS))
+    self.a.alui32(ALU_AND, R_RAX, TK_F_DETACHED)
+    self.a.jcc(CC_E, kept)
+    self.a.load(R_RAX, mm(R_RBX, TK_T_FREE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, tcb)
+    self.a.load(R_RDI, mm(R_RBX, TK_T_R0))
+    self.a.movi(R_RSI, 1)
+    self.a.call_r(R_RAX)
+    self.a.bind(tcb)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_FREE))
+    self.a.bind(kept)
+    // the end of the program was waiting for the last task
+    on := self.a.label()
+    self.a.alui_m(ALU_CMP, live, 0)
+    self.a.jcc(CC_NE, on)
+    self.a.alui_m(ALU_CMP, drain, 0)
+    self.a.jcc(CC_E, on)
+    self.a.store_imm(drain, 0)
+    self.a.lea(R_RDI, main_tcb)
+    self.call_rt(rt(RT_READYPUSH))
+    self.a.bind(on)
+    // park this stack; with too many parked, free one (never this one,
+    // it's still running)
+    self.a.load(R_RAX, scur)
+    self.a.load(R_RCX, pool)
+    self.a.store(mm(R_RAX, TK_S_NEXT), R_RCX)
+    self.a.store(pool, R_RAX)
+    self.a.inc_m(pool_n)
+    run := self.a.label()
+    self.a.alui_m(ALU_CMP, pool_n, TK_POOL_MAX)
+    self.a.jcc(CC_LE, run)
+    self.a.load(R_RDI, mm(R_RAX, TK_S_NEXT))
+    self.a.load(R_RCX, mm(R_RDI, TK_S_NEXT))
+    self.a.store(mm(R_RAX, TK_S_NEXT), R_RCX)
+    self.a.dec_m(pool_n)
+    self.call_rt(rt(RT_STACKFREE))
+    self.a.bind(run)
+    s := self.rt_label(rt(RT_SCHEDULE))
+    self.a.jmp(s)
+}
+
+fn Gen.rt_task_await(mut self) {
+    // rdi = task -> rax, rdx = what it gave back; the task is freed
+    cur := self.bss("t_cur", 8)
+    ready := self.a.label()
+    self.a.push(R_RBX)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.load(R_RAX, mm(R_RBX, TK_T_FLAGS))
+    self.a.alui32(ALU_AND, R_RAX, TK_F_DONE)
+    self.a.jcc(CC_NE, ready)
+    self.a.load(R_RAX, cur)
+    self.a.store(mm(R_RBX, TK_T_WAITER), R_RAX)
+    self.call_rt(rt(RT_SCHEDULE))
+    self.a.bind(ready)
+    self.a.load(R_RAX, mm(R_RBX, TK_T_R0))
+    self.a.push(R_RAX)
+    self.a.load(R_RAX, mm(R_RBX, TK_T_R1))
+    self.a.push(R_RAX)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_FREE))
+    self.a.pop(R_RDX)
+    self.a.pop(R_RAX)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_task_detach(mut self) {
+    // rdi = task or 0: nobody will await it. A finished task is freed
+    // now, a running one frees itself when it ends.
+    none := self.a.label()
+    running := self.a.label()
+    tcb := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, none)
+    self.a.load(R_RAX, mm(R_RDI, TK_T_FLAGS))
+    self.a.alui32(ALU_AND, R_RAX, TK_F_DONE)
+    self.a.jcc(CC_E, running)
+    // what it gave back goes too (its function's routine knows how)
+    self.a.load(R_RAX, mm(R_RDI, TK_T_FREE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, tcb)
+    self.a.push(R_RDI)
+    self.a.load(R_RDI, mm(R_RDI, TK_T_R0))
+    self.a.movi(R_RSI, 1)
+    self.a.call_r(R_RAX)
+    self.a.pop(R_RDI)
+    self.a.bind(tcb)
+    free := self.rt_label(rt(RT_FREE))
+    self.a.jmp(free)
+    self.a.bind(running)
+    self.a.alui_m(ALU_OR, mm(R_RDI, TK_T_FLAGS), TK_F_DETACHED)
+    self.a.bind(none)
+    self.a.ret()
+}
+
+// ---------- switching ----------
+
+fn Gen.rt_schedule(mut self) {
+    // Runs the next task that can run. The caller has put its own task
+    // in a queue (or it's blocked, or done); this returns when the
+    // caller's stack is switched back to. Tasks whose time has come join
+    // the queue first, so tasks that keep yielding can't starve them.
+    head := self.bss("rq_head", 8)
+    tail := self.bss("rq_tail", 8)
+    cur := self.bss("t_cur", 8)
+    scur := self.bss("so_cur", 8)
+    heap := self.bss("t_heap", 8)
+    heap_n := self.bss("t_heap_n", 8)
+    pick := self.a.label()
+    none := self.a.label()
+    rest := self.a.label()
+    same := self.a.label()
+    stuck := self.a.label()
+    top := self.a.here()
+    self.a.alui_m(ALU_CMP, heap_n, 0)
+    self.a.jcc(CC_E, pick)
+    self.call_rt(rt(RT_CLOCKNS))
+    wake := self.a.here()
+    self.a.load(R_RDX, heap)
+    self.a.load(R_RDI, mm(R_RDX, 0))
+    self.a.alu_m(ALU_CMP, R_RAX, mm(R_RDI, TK_T_DL))
+    self.a.jcc(CC_L, pick)
+    self.a.push(R_RAX)
+    self.call_rt(rt(RT_HEAPPOP))
+    self.a.mov(R_RDI, R_RAX)
+    self.call_rt(rt(RT_READYPUSH))
+    self.a.pop(R_RAX)
+    self.a.alui_m(ALU_CMP, heap_n, 0)
+    self.a.jcc(CC_NE, wake)
+    self.a.bind(pick)
+    self.a.load(R_RDI, head)
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_E, none)
+    self.a.load(R_RAX, mm(R_RDI, TK_T_NEXT))
+    self.a.store(head, R_RAX)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, rest)
+    self.a.store_imm(tail, 0)
+    self.a.bind(rest)
+    self.a.store(cur, R_RDI)
+    self.a.load(R_RDI, mm(R_RDI, TK_T_SO))
+    self.a.alu_m(ALU_CMP, R_RDI, scur)
+    self.a.jcc(CC_E, same)
+    sw := self.rt_label(rt(RT_SWITCH))
+    self.a.jmp(sw)
+    self.a.bind(same)
+    self.a.ret()
+    // nothing can run: sleep until the first deadline
+    self.a.bind(none)
+    self.a.alui_m(ALU_CMP, heap_n, 0)
+    self.a.jcc(CC_E, stuck)
+    self.a.load(R_RDX, heap)
+    self.a.load(R_RDI, mm(R_RDX, 0))
+    self.a.load(R_RDI, mm(R_RDI, TK_T_DL))
+    self.call_rt(rt(RT_SLEEPUNTIL))
+    self.a.jmp(top)
+    self.a.bind(stuck)
+    self.panic_here("every task is waiting for another task, so none can go on")
+}
+
+fn Gen.rt_switch(mut self) {
+    // rdi = the stack to run; returns when this stack runs again
+    scur := self.bss("so_cur", 8)
+    if self.has_try() {
+        // each task has its own tries: this one's innermost waits on
+        // its stack while the others run (rax and rcx pass through
+        // untouched both ways)
+        self.a.push(R_RAX)
+        self.a.push(R_RCX)
+        st := self.try_state(R_RAX)
+        self.a.load(R_RCX, st)
+        self.a.push(R_RCX)
+        self.a.push(R_RCX)
+        self.a.load(R_RAX, mm(R_RSP, 24))
+        self.a.load(R_RCX, mm(R_RSP, 16))
+        inner := self.a.label()
+        self.a.call(inner)
+        self.a.store(mm(R_RSP, 24), R_RAX)
+        self.a.store(mm(R_RSP, 16), R_RCX)
+        st := self.try_state(R_RAX)
+        self.a.pop(R_RCX)
+        self.a.pop(R_RCX)
+        self.a.store(st, R_RCX)
+        self.a.pop(R_RCX)
+        self.a.pop(R_RAX)
+        self.a.ret()
+        self.a.bind(inner)
+    }
+    if self.os == OS_LINUX {
+            for r in [R_RBP, R_RBX, R_R12, R_R13, R_R14, R_R15] {
+                self.a.push(r)
+            }
+            self.a.load(R_RAX, scur)
+            self.a.store(mm(R_RAX, TK_S_SP), R_RSP)
+            self.a.store(scur, R_RDI)
+            self.a.load(R_RSP, mm(R_RDI, TK_S_SP))
+            for r in [R_R15, R_R14, R_R13, R_R12, R_RBX, R_RBP] {
+                self.a.pop(r)
+            }
+            self.a.ret()
+    } else if self.os == OS_WINDOWS {
+            self.a.store(scur, R_RDI)
+            self.a.load(R_RCX, mm(R_RDI, TK_S_SP))
+            self.win_call("SwitchToFiber", [])
+            self.a.ret()
+    }
+}
+
+fn Gen.rt_ready_push(mut self) {
+    // rdi = task: to the back of the ready queue
+    head := self.bss("rq_head", 8)
+    tail := self.bss("rq_tail", 8)
+    empty := self.a.label()
+    self.a.store_imm(mm(R_RDI, TK_T_NEXT), 0)
+    self.a.load(R_RAX, tail)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, empty)
+    self.a.store(mm(R_RAX, TK_T_NEXT), R_RDI)
+    self.a.store(tail, R_RDI)
+    self.a.ret()
+    self.a.bind(empty)
+    self.a.store(head, R_RDI)
+    self.a.store(tail, R_RDI)
+    self.a.ret()
+}
+
+fn Gen.rt_ready_push_front(mut self) {
+    // rdi = task: to the front of the ready queue
+    head := self.bss("rq_head", 8)
+    tail := self.bss("rq_tail", 8)
+    more := self.a.label()
+    self.a.load(R_RAX, head)
+    self.a.store(mm(R_RDI, TK_T_NEXT), R_RAX)
+    self.a.store(head, R_RDI)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, more)
+    self.a.store(tail, R_RDI)
+    self.a.bind(more)
+    self.a.ret()
+}
+
+// ---------- the timer heap ----------
+
+// Jumps to `yes` if task `a` is due before task `b` (r10 is scratch).
+fn Gen.earlier(mut self, int a, int b, int yes) {
+    no := self.a.label()
+    self.a.load(R_R10, mm(a, TK_T_DL))
+    self.a.alu_m(ALU_CMP, R_R10, mm(b, TK_T_DL))
+    self.a.jcc(CC_L, yes)
+    self.a.jcc(CC_G, no)
+    self.a.load(R_R10, mm(a, TK_T_SEQ))
+    self.a.alu_m(ALU_CMP, R_R10, mm(b, TK_T_SEQ))
+    self.a.jcc(CC_B, yes)
+    self.a.bind(no)
+}
+
+fn Gen.rt_heap_push(mut self) {
+    // rdi = task with its deadline set
+    heap := self.bss("t_heap", 8)
+    n := self.bss("t_heap_n", 8)
+    cap := self.bss("t_heap_cap", 8)
+    seq := self.bss("t_seq", 8)
+    self.a.load(R_RAX, seq)
+    self.a.inc(R_RAX)
+    self.a.store(seq, R_RAX)
+    self.a.store(mm(R_RDI, TK_T_SEQ), R_RAX)
+    room := self.a.label()
+    self.a.load(R_RAX, n)
+    self.a.alu_m(ALU_CMP, R_RAX, cap)
+    self.a.jcc(CC_B, room)
+    // full: twice the room (16 at first)
+    self.a.push(R_RDI)
+    sized := self.a.label()
+    self.a.load(R_RDI, cap)
+    self.a.alu(ALU_ADD, R_RDI, R_RDI)
+    self.a.jcc(CC_NE, sized)
+    self.a.movi(R_RDI, 16)
+    self.a.bind(sized)
+    self.a.store(cap, R_RDI)
+    self.a.shl_i(R_RDI, 3)
+    self.call_rt(rt(RT_ALLOC))
+    self.a.load(R_RSI, heap)
+    self.a.push(R_RSI)
+    self.a.load(R_RCX, n)
+    self.a.shl_i(R_RCX, 3)
+    self.a.mov(R_RDI, R_RAX)
+    self.a.rep_movsb()
+    self.a.store(heap, R_RAX)
+    self.a.pop(R_RDI)
+    self.call_rt(rt(RT_FREE))
+    self.a.pop(R_RDI)
+    self.a.bind(room)
+    // sift up from the end
+    self.a.load(R_RCX, n)
+    self.a.lea(R_RAX, mm(R_RCX, 1))
+    self.a.store(n, R_RAX)
+    self.a.load(R_RDX, heap)
+    place := self.a.label()
+    down := self.a.label()
+    up := self.a.here()
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, place)
+    self.a.lea(R_R8, mm(R_RCX, -1))
+    self.a.shr_i(R_R8, 1)
+    self.a.load(R_R9, mmi(R_RDX, R_R8, 8, 0))
+    self.earlier(R_RDI, R_R9, down)
+    self.a.jmp(place)
+    self.a.bind(down)
+    self.a.store(mmi(R_RDX, R_RCX, 8, 0), R_R9)
+    self.a.mov(R_RCX, R_R8)
+    self.a.jmp(up)
+    self.a.bind(place)
+    self.a.store(mmi(R_RDX, R_RCX, 8, 0), R_RDI)
+    self.a.ret()
+}
+
+fn Gen.rt_heap_pop(mut self) {
+    // -> rax = the task due first, taken out of the heap
+    heap := self.bss("t_heap", 8)
+    n := self.bss("t_heap_n", 8)
+    self.a.push(R_RBX)
+    self.a.load(R_RDX, heap)
+    self.a.load(R_R11, mm(R_RDX, 0))
+    self.a.load(R_RSI, n)
+    self.a.dec(R_RSI)
+    self.a.store(n, R_RSI)
+    done := self.a.label()
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_E, done)
+    // the last one sifts down from the top
+    self.a.load(R_RDI, mmi(R_RDX, R_RSI, 8, 0))
+    self.a.movi(R_RCX, 0)
+    place := self.a.label()
+    right := self.a.label()
+    pick := self.a.label()
+    mv := self.a.label()
+    down := self.a.here()
+    self.a.lea(R_R8, mmi(R_RCX, R_RCX, 1, 1))
+    self.a.alu(ALU_CMP, R_R8, R_RSI)
+    self.a.jcc(CC_AE, place)
+    self.a.load(R_R9, mmi(R_RDX, R_R8, 8, 0))
+    self.a.lea(R_RAX, mm(R_R8, 1))
+    self.a.alu(ALU_CMP, R_RAX, R_RSI)
+    self.a.jcc(CC_AE, pick)
+    self.a.load(R_RBX, mmi(R_RDX, R_RAX, 8, 0))
+    self.earlier(R_RBX, R_R9, right)
+    self.a.jmp(pick)
+    self.a.bind(right)
+    self.a.mov(R_R8, R_RAX)
+    self.a.mov(R_R9, R_RBX)
+    self.a.bind(pick)
+    self.earlier(R_R9, R_RDI, mv)
+    self.a.jmp(place)
+    self.a.bind(mv)
+    self.a.store(mmi(R_RDX, R_RCX, 8, 0), R_R9)
+    self.a.mov(R_RCX, R_R8)
+    self.a.jmp(down)
+    self.a.bind(place)
+    self.a.store(mmi(R_RDX, R_RCX, 8, 0), R_RDI)
+    self.a.bind(done)
+    self.a.mov(R_RAX, R_R11)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+// ---------- stacks ----------
+
+fn Gen.tk_stack(self) -> int {
+    if self.a.m32 or self.a.arm32 {
+        return TK_STACK32
+    }
+    return TK_STACK
+}
+
+fn Gen.rt_stack_new(mut self) {
+    // -> rax = a new stack, set up to start in the task worker
+    worker := self.rt_label(rt(RT_TASKWORKER))
+    oom := self.a.label()
+    self.a.movi(R_RDI, TK_S_SIZE)
+    self.call_rt(rt(RT_ALLOC))
+    self.a.push(R_RAX)
+    if self.os == OS_LINUX {
+            // Running off the end of a stack must stop the program, not
+            // overwrite memory: below each stack there's nothing. A stack
+            // goes in the next free place of a region of their own (64 TB
+            // up, far below where the system puts mappings), with an
+            // unmapped gap under it: one mapping a stack, where a page
+            // that can't be touched would be a second (Linux allows a
+            // process about 65,000), so twice the tasks fit. mmap with
+            // MAP_FIXED_NOREPLACE: a place that's taken is skipped; a
+            // system that doesn't know the flag puts it elsewhere, and
+            // then the stack gets a page that can't be touched instead.
+            at := self.bss("stack_at", 8)
+            next := self.a.label()
+            placed := self.a.label()
+            guard := self.a.label()
+            self.a.load(R_RAX, at)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, next)
+            if self.a.m32 or self.a.arm32 {
+                // (32 bits: from 256 MB up)
+                self.a.movi(R_RAX, 0x10000000)
+            } else {
+                self.a.movi(R_RAX, TK_STACKS_FROM)
+            }
+            self.a.store(at, R_RAX)
+            self.a.bind(next)
+            self.a.load(R_RDI, at)
+            self.a.lea(R_RCX, mm(R_RDI, (self.tk_stack() + TK_HOLE)))
+            self.a.store(at, R_RCX)
+            self.a.alui(ALU_ADD, R_RDI, TK_HOLE)
+            self.a.push(R_RDI)
+            // read/write, private, anonymous, no swap reserved, a stack,
+            // there and only there
+            self.a.movi(R_RSI, self.tk_stack())
+            self.a.movi(R_RDX, 3)
+            self.a.movi(R_R10, 0x124022)
+            self.a.movi(R_R8, -1)
+            self.a.movi(R_R9, 0)
+            self.sys(9)
+            self.a.pop(R_RDI)
+            self.a.alu(ALU_CMP, R_RAX, R_RDI)
+            self.a.jcc(CC_E, placed)
+            // EEXIST: something's there, the next place
+            self.a.alui(ALU_CMP, R_RAX, -17)
+            self.a.jcc(CC_E, next)
+            self.a.alui(ALU_CMP, R_RAX, -4096)
+            self.a.jcc(CC_A, oom)
+            // somewhere else: a page that can't be touched at its bottom
+            self.a.jmp(guard)
+            self.a.bind(guard)
+            self.a.mov(R_R8, R_RAX)
+            self.a.mov(R_RDI, R_R8)
+            self.a.movi(R_RSI, TK_GUARD)
+            self.a.movi(R_RDX, 0)
+            self.sys(10)
+            self.a.mov(R_RAX, R_R8)
+            self.a.bind(placed)
+            self.a.mov(R_R8, R_RAX)
+            self.a.pop(R_RAX)
+            self.a.store(mm(R_RAX, TK_S_BASE), R_R8)
+            // the first switch pops six (zero) registers and returns
+            // into the worker
+            self.a.lea(R_RCX, rip_label(worker))
+            self.a.store(mm(R_R8, self.tk_stack() - 16), R_RCX)
+            self.a.lea(R_RCX, mm(R_R8, self.tk_stack() - 64))
+            self.a.store(mm(R_RAX, TK_S_SP), R_RCX)
+            self.a.ret()
+    } else if self.os == OS_WINDOWS {
+            // a fiber; Windows commits its stack as it grows
+            self.a.movi(R_RCX, 0)
+            self.a.movi(R_RDX, self.tk_stack())
+            self.a.movi(R_R8, 0)
+            self.a.lea(R_R9, rip_label(self.a.win_callback(worker)))
+            self.a.movi(R_R10, 0)
+            self.win_call("CreateFiberEx", [R_R10])
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, oom)
+            self.a.pop(R_RCX)
+            self.a.store(mm(R_RCX, TK_S_SP), R_RAX)
+            self.a.mov(R_RAX, R_RCX)
+            self.a.ret()
+    }
+    self.a.bind(oom)
+    self.panic_here("out of memory (too many tasks at once)")
+}
+
+fn Gen.rt_stack_free(mut self) {
+    // rdi = a parked stack (never the running one)
+    self.a.push(R_RDI)
+    if self.os == OS_LINUX {
+            self.a.load(R_RDI, mm(R_RDI, TK_S_BASE))
+            self.a.movi(R_RSI, self.tk_stack())
+            self.sys(11)
+    } else if self.os == OS_WINDOWS {
+            self.a.load(R_RCX, mm(R_RDI, TK_S_SP))
+            self.win_call("DeleteFiber", [])
+    }
+    self.a.pop(R_RDI)
+    free := self.rt_label(rt(RT_FREE))
+    self.a.jmp(free)
+}
+
+// ---------- time ----------
+
+fn Gen.rt_vdso_find(mut self) {
+    // rdi = the stack the program started with -> vdso_clock = the
+    // vDSO's __vdso_clock_gettime (0 if there's none: the system call
+    // is used). The vDSO is an ELF image: its dynamic symbols' section
+    // names it, at the first loaded segment's address plus its value.
+    out := self.bss("vdso_clock", 8)
+    env := self.a.label()
+    aux := self.a.label()
+    none := self.a.label()
+    ph := self.a.label()
+    sh := self.a.label()
+    sym := self.a.label()
+    next := self.a.label()
+    cmp := self.a.label()
+    found := self.a.label()
+    // past argc, argv and its 0, then the environment and its 0
+    self.a.load(R_RCX, mm(R_RDI, 0))
+    self.a.lea(R_RDI, mmi(R_RDI, R_RCX, 8, 16))
+    self.a.bind(env)
+    self.a.load(R_RAX, mm(R_RDI, 0))
+    self.a.alui(ALU_ADD, R_RDI, 8)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, env)
+    // the auxiliary vector: AT_SYSINFO_EHDR (33) is the vDSO
+    self.a.bind(aux)
+    self.a.load(R_RAX, mm(R_RDI, 0))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, none)
+    self.a.alui(ALU_CMP, R_RAX, 33)
+    self.a.lea(R_RDI, mm(R_RDI, 16))
+    self.a.jcc(CC_NE, aux)
+    self.a.load(R_R8, mm(R_RDI, -8))
+    // r11 = where it's loaded minus the first PT_LOAD's address
+    self.a.load(R_R10, mm(R_R8, 0x20))
+    self.a.alu(ALU_ADD, R_R10, R_R8)
+    self.a.load_u16(R_R9, mm(R_R8, 0x38))
+    self.a.bind(ph)
+    self.a.test(R_R9, R_R9)
+    self.a.jcc(CC_E, none)
+    self.a.load32(R_RAX, mm(R_R10, 0))
+    self.a.alui(ALU_ADD, R_R10, 56)
+    self.a.dec(R_R9)
+    self.a.alui32(ALU_CMP, R_RAX, 1)
+    self.a.jcc(CC_NE, ph)
+    self.a.mov(R_R11, R_R8)
+    self.a.alu_m(ALU_SUB, R_R11, mm(R_R10, 16 - 56))
+    // the section of dynamic symbols (SHT_DYNSYM, 11) and its names
+    self.a.load(R_R10, mm(R_R8, 0x28))
+    self.a.alu(ALU_ADD, R_R10, R_R8)
+    self.a.load_u16(R_R9, mm(R_R8, 0x3C))
+    self.a.bind(sh)
+    self.a.test(R_R9, R_R9)
+    self.a.jcc(CC_E, none)
+    self.a.load32(R_RAX, mm(R_R10, 4))
+    self.a.alui(ALU_ADD, R_R10, 64)
+    self.a.dec(R_R9)
+    self.a.alui32(ALU_CMP, R_RAX, 11)
+    self.a.jcc(CC_NE, sh)
+    // rsi = the symbols, rcx = their end, rdx = the names
+    self.a.load(R_RSI, mm(R_R10, 24 - 64))
+    self.a.alu(ALU_ADD, R_RSI, R_R8)
+    self.a.load(R_RCX, mm(R_R10, 32 - 64))
+    self.a.alu(ALU_ADD, R_RCX, R_RSI)
+    self.a.load32(R_RAX, mm(R_R10, 40 - 64))
+    self.a.shl_i(R_RAX, 6)
+    self.a.alu_m(ALU_ADD, R_RAX, mm(R_R8, 0x28))
+    self.a.load(R_RDX, mmi(R_R8, R_RAX, 1, 24))
+    self.a.alu(ALU_ADD, R_RDX, R_R8)
+    name := "__vdso_clock_gettime"
+    self.a.bind(sym)
+    self.a.alu(ALU_CMP, R_RSI, R_RCX)
+    self.a.jcc(CC_AE, none)
+    self.a.load32(R_R9, mm(R_RSI, 0))
+    self.a.alu(ALU_ADD, R_R9, R_RDX)
+    self.lea_lit(R_RDI, name)
+    self.a.movi(R_R10, 0)
+    self.a.bind(cmp)
+    self.a.load_u8(R_RAX, mmi(R_R9, R_R10, 1, 0))
+    self.a.alui(ALU_CMP, R_R10, blen(name))
+    self.a.jcc(CC_E, found)
+    self.a.load_u8(R_R8, mmi(R_RDI, R_R10, 1, 0))
+    self.a.alu(ALU_CMP, R_RAX, R_R8)
+    self.a.jcc(CC_NE, next)
+    self.a.inc(R_R10)
+    self.a.jmp(cmp)
+    self.a.bind(found)
+    // the whole name (it ends there), and a function's
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, next)
+    self.a.load(R_RAX, mm(R_RSI, 8))
+    self.a.alu(ALU_ADD, R_RAX, R_R11)
+    self.a.store(out, R_RAX)
+    self.a.ret()
+    self.a.bind(next)
+    self.a.alui(ALU_ADD, R_RSI, 24)
+    self.a.jmp(sym)
+    self.a.bind(none)
+    self.a.movi(R_RAX, 0)
+    self.a.store(out, R_RAX)
+    self.a.ret()
+}
+
+fn Gen.rt_clock_ns(mut self) {
+    // -> rax = a steady clock in nanoseconds
+    if self.os == OS_LINUX {
+            // clock_gettime(CLOCK_MONOTONIC): the vDSO's, called like C
+            // (an aligned stack; it may change the caller-saved
+            // registers, which every runtime call may), or else the
+            // system call
+            vd := self.bss("vdso_clock", 8)
+            sys := self.a.label()
+            self.a.load(R_RAX, vd)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, sys)
+            self.a.push(R_RBX)
+            self.a.mov(R_RBX, R_RSP)
+            self.a.alui(ALU_AND, R_RSP, -16)
+            self.a.alui(ALU_SUB, R_RSP, 16)
+            self.a.movi(R_RDI, 1)
+            self.a.mov(R_RSI, R_RSP)
+            self.a.call_r(R_RAX)
+            self.a.load(R_RAX, mm(R_RSP, 0))
+            self.a.imul_i(R_RAX, R_RAX, 1_000_000_000)
+            self.a.alu_m(ALU_ADD, R_RAX, mm(R_RSP, 8))
+            self.a.mov(R_RSP, R_RBX)
+            self.a.pop(R_RBX)
+            self.a.ret()
+            self.a.bind(sys)
+            self.a.alui(ALU_SUB, R_RSP, 24)
+            self.a.movi(R_RDI, 1)
+            self.a.mov(R_RSI, R_RSP)
+            self.sys(228)
+            self.a.load(R_RAX, mm(R_RSP, 0))
+            self.a.imul_i(R_RAX, R_RAX, 1_000_000_000)
+            self.a.alu_m(ALU_ADD, R_RAX, mm(R_RSP, 8))
+            self.a.alui(ALU_ADD, R_RSP, 24)
+            self.a.ret()
+    } else if self.os == OS_WINDOWS {
+            // counter * 10^9 / frequency, through 128 bits
+            // (the counter on the stack: threads read the clock at once)
+            qpf := self.bss("qpf", 8)
+            self.a.push(R_RAX)
+            self.a.mov(R_RCX, R_RSP)
+            self.win_call("QueryPerformanceCounter", [])
+            self.a.pop(R_RAX)
+            self.a.movi(R_RCX, 1_000_000_000)
+            self.a.mul(R_RCX)
+            self.a.load(R_RCX, qpf)
+            self.a.div(R_RCX)
+            self.a.ret()
+    }
+}
+
+fn Gen.rt_wait_ms(mut self) {
+    // rdi = milliseconds: below 0 counts as 0, huge as forever
+    ns := self.rt_label(rt(RT_WAITNS))
+    pos := self.a.label()
+    big := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_G, pos)
+    self.a.movi(R_RDI, 0)
+    self.a.jmp(ns)
+    self.a.bind(pos)
+    self.a.movi(R_RAX, 9223372036854775807 / 1_000_000)
+    self.a.alu(ALU_CMP, R_RDI, R_RAX)
+    self.a.jcc(CC_G, big)
+    self.a.imul_i(R_RDI, R_RDI, 1_000_000)
+    self.a.jmp(ns)
+    self.a.bind(big)
+    self.a.movi(R_RDI, 9223372036854775807)
+    self.a.jmp(ns)
+}
+
+// rax = now + rdi, stopping at the largest time instead of wrapping.
+fn Gen.deadline(mut self) {
+    self.a.push(R_RDI)
+    self.call_rt(rt(RT_CLOCKNS))
+    self.a.pop(R_RDI)
+    ok := self.a.label()
+    self.a.alu(ALU_ADD, R_RAX, R_RDI)
+    self.a.jcc(CC_NO, ok)
+    self.a.movi(R_RAX, 9223372036854775807)
+    self.a.bind(ok)
+}
+
+fn Gen.rt_wait_ns(mut self) {
+    // rdi = nanoseconds; other tasks run meanwhile. 0 lets the tasks
+    // that can run go first. (A thread just sleeps: tasks are the
+    // program's own thread's.)
+    back := self.a.label()
+    alone := self.a.label()
+    if self.uses_rt(rt(RT_TASKSPAWN)) {
+        if self.threads {
+            main := self.bss("main_block", TH_SIZE)
+            self.thread_block(R_RAX)
+            self.a.lea(R_RCX, main)
+            self.a.alu(ALU_CMP, R_RAX, R_RCX)
+            self.a.jcc(CC_NE, alone)
+        }
+        head := self.bss("rq_head", 8)
+        n := self.bss("t_heap_n", 8)
+        cur := self.bss("t_cur", 8)
+        busy := self.a.label()
+        turn := self.a.label()
+        self.a.alui_m(ALU_CMP, head, 0)
+        self.a.jcc(CC_NE, busy)
+        self.a.alui_m(ALU_CMP, n, 0)
+        self.a.jcc(CC_E, alone)
+        self.a.bind(busy)
+        self.a.test(R_RDI, R_RDI)
+        self.a.jcc(CC_LE, turn)
+        self.deadline()
+        self.a.load(R_RDI, cur)
+        self.a.store(mm(R_RDI, TK_T_DL), R_RAX)
+        self.call_rt(rt(RT_HEAPPUSH))
+        s := self.rt_label(rt(RT_SCHEDULE))
+        self.a.jmp(s)
+        self.a.bind(turn)
+        self.a.load(R_RDI, cur)
+        self.call_rt(rt(RT_READYPUSH))
+        self.a.jmp(s)
+    }
+    // nothing else can run: just sleep
+    self.a.bind(alone)
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_LE, back)
+    self.deadline()
+    self.a.mov(R_RDI, R_RAX)
+    sl := self.rt_label(rt(RT_SLEEPUNTIL))
+    self.a.jmp(sl)
+    self.a.bind(back)
+    self.a.ret()
+}
+
+fn Gen.rt_sleep_until(mut self) {
+    // rdi = deadline on the ClockNs clock. The OS sleeps until a bit
+    // before it (by how late the OS has been waking up lately) and the
+    // rest is spun, so even wait(0.1) ends within microseconds.
+    self.flush_out()
+    late := self.bss("sleep_late", 8)
+    done := self.a.label()
+    spin := self.a.label()
+    lower := self.a.label()
+    upd := self.a.label()
+    pos := self.a.label()
+    ok := self.a.label()
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_RBX, R_RDI)
+    top := self.a.here()
+    self.call_rt(rt(RT_CLOCKNS))
+    self.a.mov(R_RCX, R_RBX)
+    self.a.alu(ALU_SUB, R_RCX, R_RAX)
+    self.a.jcc(CC_LE, done)
+    self.a.alu_m(ALU_CMP, R_RCX, late)
+    self.a.jcc(CC_LE, spin)
+    self.a.mov(R_R12, R_RBX)
+    self.a.alu_m(ALU_SUB, R_R12, late)
+    self.os_sleep()
+    // how late the OS woke up; the estimate rises fast and falls slowly
+    self.call_rt(rt(RT_CLOCKNS))
+    self.a.alu(ALU_SUB, R_RAX, R_R12)
+    self.a.load(R_RCX, late)
+    self.a.alu(ALU_SUB, R_RAX, R_RCX)
+    self.a.jcc(CC_L, lower)
+    self.a.sar_i(R_RAX, 2)
+    self.a.jmp(upd)
+    self.a.bind(lower)
+    self.a.sar_i(R_RAX, 4)
+    self.a.bind(upd)
+    self.a.alu(ALU_ADD, R_RAX, R_RCX)
+    self.a.jcc(CC_NS, pos)
+    self.a.movi(R_RAX, 0)
+    self.a.bind(pos)
+    self.a.alui(ALU_CMP, R_RAX, TK_LATE_MAX)
+    self.a.jcc(CC_LE, ok)
+    self.a.movi(R_RAX, TK_LATE_MAX)
+    self.a.bind(ok)
+    self.a.store(late, R_RAX)
+    self.a.jmp(top)
+    self.a.bind(spin)
+    self.a.pause()
+    self.a.jmp(top)
+    self.a.bind(done)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+// rax = a new waitable timer: a high-resolution one (Windows 10 1803
+// and later), or a plain one.
+fn Gen.new_timer(mut self) {
+    ok := self.a.label()
+    for flags in [2, 0] {
+        self.a.movi(R_RCX, 0)
+        self.a.movi(R_RDX, 0)
+        self.a.movi(R_R8, flags)
+        self.a.movi(R_R9, 0x1F0003)
+        self.win_call("CreateWaitableTimerExW", [])
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_NE, ok)
+    }
+    self.a.bind(ok)
+}
+
+// Sleeps until r12 on the ClockNs clock (rax = now). Keeps rbx, r12.
+fn Gen.os_sleep(mut self) {
+    if self.os == OS_LINUX {
+            // clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)
+            self.a.alui(ALU_SUB, R_RSP, 24)
+            self.a.mov(R_RAX, R_R12)
+            self.a.movi(R_RDX, 0)
+            self.a.movi(R_RCX, 1_000_000_000)
+            self.a.div(R_RCX)
+            self.a.store(mm(R_RSP, 0), R_RAX)
+            self.a.store(mm(R_RSP, 8), R_RDX)
+            again := self.a.here()
+            self.a.movi(R_RDI, 1)
+            self.a.movi(R_RSI, 1)
+            self.a.mov(R_RDX, R_RSP)
+            self.a.movi(R_R10, 0)
+            self.sys(230)
+            // a signal cut it short: sleep on
+            self.a.alui(ALU_CMP, R_RAX, -4)
+            self.a.jcc(CC_E, again)
+            self.a.alui(ALU_ADD, R_RSP, 24)
+    } else if self.os == OS_WINDOWS {
+            // a waitable tmr, relative time in 100 ns units (negative);
+            // on the stack: the time, then the timer
+            self.a.mov(R_RCX, R_R12)
+            self.a.alu(ALU_SUB, R_RCX, R_RAX)
+            self.a.mov(R_RAX, R_RCX)
+            self.a.movi(R_RDX, 0)
+            self.a.movi(R_RCX, 100)
+            self.a.div(R_RCX)
+            self.a.neg(R_RAX)
+            self.a.push(R_RAX)
+            if self.threads {
+                // the running thread's own (threads sleep at once)
+                have := self.a.label()
+                self.thread_block(R_RCX)
+                self.a.load(R_RAX, mm(R_RCX, TH_TIMER))
+                self.a.test(R_RAX, R_RAX)
+                self.a.jcc(CC_NE, have)
+                self.new_timer()
+                self.thread_block(R_RCX)
+                self.a.store(mm(R_RCX, TH_TIMER), R_RAX)
+                self.a.bind(have)
+            } else {
+                tmr := self.bss("w_timer", 8)
+                self.a.load(R_RAX, tmr)
+            }
+            self.a.push(R_RAX)
+            self.a.mov(R_RCX, R_RAX)
+            self.a.lea(R_RDX, mm(R_RSP, 8))
+            self.a.movi(R_R8, 0)
+            self.a.movi(R_R9, 0)
+            self.a.movi(R_R10, 0)
+            self.a.movi(R_R11, 0)
+            self.win_call("SetWaitableTimer", [R_R10, R_R11])
+            self.a.load(R_RCX, mm(R_RSP, 0))
+            self.a.movi(R_RDX, 0xFFFFFFFF)
+            self.win_call("WaitForSingleObject", [])
+            self.a.alui(ALU_ADD, R_RSP, 16)
+    }
+}
+
+

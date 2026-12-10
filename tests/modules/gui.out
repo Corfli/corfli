@@ -1,0 +1,33 @@
+427252332
+  frame box at 8,8 220x166
+    label title at 10,10 200x22 "Lemonade stand"
+    slider many at 10,38 200x22
+    checkbox ice at 10,66 200x20 "With ice"
+    textbox name at 10,92 200x28
+    frame row at 10,126 200x30
+      button buy at 0,0 80x30 "Buy"
+      button no at 88,0 80x30 "Cancel"
+  label heb at 8,230 208x17 "מחיר: 12 ₪ (כולל מע״מ) – café"
+true true true
+true true true
+true 13 true
+Noha שלום true true true
+677698423 false
+Sold out ice false
+113105337 false
+Hello םולש (world) 2026 (םלוע) םולש
+Shop 2 true
+false
+[world]
+hello worldworld true
+J worldworld 897697173
+96
+true -16
+false
+200
+868934677
+Large 2 true
+Eilat true
+362715154
+390 180 260 797960906
+true

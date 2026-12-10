@@ -1,0 +1,6 @@
+s := "Hello World, this is Corfli. ".repeat(4000)
+total := 0
+for i in 0..400 {
+    total += s.upper().len + s.lower().len
+}
+print(total)

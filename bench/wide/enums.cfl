@@ -1,0 +1,23 @@
+enum E {
+    Num(int)
+    Add(E, E)
+    Mul(E, E)
+}
+fn E.eval(self) -> int {
+    switch self {
+        case Num(n): return n
+        case Add(a, b): return a.eval() + b.eval()
+        case Mul(a, b): return a.eval() * b.eval()
+    }
+}
+fn build(int d) -> E {
+    if d == 0 { return Num(d + 1) }
+    if d % 2 == 0 { return Add(build(d - 1), Num(d)) }
+    return Mul(build(d - 1), Num(1))
+}
+e := build(30)
+total := 0
+for i in 0..200000 {
+    total += e.eval()
+}
+print(total)

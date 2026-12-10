@@ -1,0 +1,89 @@
+// table: text tables with lined-up columns.
+//
+//     t := Table(head = ["name", "score"])
+//     t.add(["Noa", "12"])
+//     t.add(["Ari", "7"])
+//     t.print()
+//
+// prints
+//
+//     name  score
+//     ----  -----
+//     Noa      12
+//     Ari       7
+//
+// Each column is as wide as its widest cell, and cells that are numbers
+// line up on the right. A row with too few cells gets empty ones; extra
+// cells are left out. This copy is yours: change it however you like.
+
+struct Table {
+    string[] head
+    // every row's cells, one row after another
+    string[] cells
+    int rows
+}
+
+fn Table.add(mut self, string[] row) {
+    for i in 0..self.head.len {
+        if i < row.len {
+            self.cells.add(row[i])
+        } else {
+            self.cells.add("")
+        }
+    }
+    self.rows += 1
+}
+
+fn Table.text(self) -> string {
+    n := self.head.len
+    int[] widths := []
+    for i in 0..n {
+        widths.add(self.head[i].len)
+    }
+    for r in 0..self.rows {
+        for i in 0..n {
+            w := self.cells[r * n + i].len
+            if w > widths[i] {
+                widths[i] = w
+            }
+        }
+    }
+    string[] lines := [table_line(self.head, 0, widths)]
+    string[] rule := []
+    for w in widths {
+        rule.add("-".repeat(w))
+    }
+    lines.add(rule.join("  "))
+    for r in 0..self.rows {
+        lines.add(table_line(self.cells, r * n, widths))
+    }
+    return lines.join("\n")
+}
+
+fn Table.print(self) {
+    print(self.text())
+}
+
+// One line: the cells from `start` on, one per column.
+fn table_line(string[] cells, int start, int[] widths) -> string {
+    line := ""
+    for i in 0..widths.len {
+        cell := cells[start + i]
+        gap := " ".repeat(widths[i] - cell.len)
+        if i > 0 {
+            line += "  "
+        }
+        if cell.is_int() or cell.is_double() {
+            line += gap + cell
+        } else if i < widths.len - 1 {
+            line += cell + gap
+        } else {
+            line += cell
+        }
+    }
+    // (empty cells at the end leave no spaces behind)
+    while line.ends_with(" ") {
+        line = line.slice(0, line.len - 1)
+    }
+    return line
+}

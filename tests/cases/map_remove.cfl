@@ -1,0 +1,80 @@
+// removing keys: what's left keeps its order, and the map stays quick
+// however many come and go
+int[int] m := {}
+for i in 0..10 {
+    m[i] = i * i
+}
+m.remove(3)
+m.remove(9)
+m.remove(0)
+print(m, m.len, m.keys, m.values)
+for k, v in m {
+    print(k, v)
+}
+for k in m {
+    if k == 5 { m.remove(5) }
+}
+print(m, 5 in m, m.has(4))
+m[3] = 100
+m[0] = 1
+print(m, m.len)
+string[string] s := {"a": "x", "b": "y", "c": "z"}
+s.remove("b")
+s["b"] = "again"
+s.remove("zzz")
+print(s, s.len, s.get("b", "-"), s.get("q", "-"))
+s.remove("b")
+s.remove("a")
+s.remove("c")
+print(s, s.len, s == {})
+int[string] e1 := {"x": 1}
+int[string] e2 := {"x": 1}
+for i in 0..20 {
+    e2["k{i}"] = i
+}
+for i in 0..20 {
+    e2.remove("k{i}")
+}
+print(e1 == e2, e1 != e2, {"a": 1, "b": 2} == {"b": 2, "a": 1}, {"a": 1} == {"a": 2})
+// many in and out: the same as a list kept by hand
+int.long seed := 5
+fn next(mut int.long seed, int n) -> int {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return int((seed / 65536) % n)
+}
+int[int] big := {}
+int[] ks := []
+int[] vs := []
+bad := 0
+for round in 0..20000 {
+    k := next(seed, 300)
+    if next(seed, 3) == 0 {
+        big.remove(k)
+        at := ks.find(k)
+        if at >= 0 {
+            ks.remove(at)
+            vs.remove(at)
+        }
+    } else {
+        if k in big {
+            big[k] = round
+            vs[ks.find(k)] = round
+        } else {
+            big[k] = round
+            ks.add(k)
+            vs.add(round)
+        }
+    }
+    if round % 997 == 0 {
+        if big.keys != ks or big.values != vs or big.len != ks.len { bad++ }
+    }
+}
+print(bad, "wrong", big.len)
+struct Box {
+    int[string] m
+}
+b1 := Box(m = {"a": 1})
+b2 := Box(m = {"a": 1})
+b2.m["z"] = 2
+b2.m.remove("z")
+print(b1 == b2, b1.m, b2.m)

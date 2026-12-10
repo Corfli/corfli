@@ -1,0 +1,8 @@
+text := "alpha beta gamma\ndelta epsilon\nzeta eta theta iota\n".repeat(50000)
+total := 0
+for r in 0..10 {
+    ls := text.lines()
+    ws := text.words()
+    total += ls.len + ws.len
+}
+print(total)

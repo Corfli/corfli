@@ -1,0 +1,902 @@
+// Lowering statements (lower.rs stmt and what it calls).
+include lower.cfl
+include check.cfl
+include lower_val.cfl
+include lower_expr.cfl
+
+fn Lower.value_owned(mut self, TExpr e) -> int[] {
+    vals := self.val(e)
+    if !needs_copy(e) {
+        return vals
+    }
+    t := e.ty
+    if self.tell_copies and (t == T_STR or ty_is_list(t) or ty_is_struct(t)) {
+        self.tell_copy(e.span, t, "a value kept")
+    }
+    if t == T_STR {
+        vals = self.need(vals, 2)
+        return self.rt(rt(RT_STRCOPY), vals, 2)
+    }
+    sid := self.prog.types.struct_items(t)
+    if sid >= 0 {
+        vals = self.need(vals, 1)
+        return self.rt(rt_of(RT_STRUCTLISTCOPY, sid, 0), vals, 1)
+    }
+    if self.prog.types.list_items(t) >= 0 and ty_is_list(t) {
+        vals = self.need(vals, 1)
+        return self.rt(rt_of(RT_NESTEDCOPY, ty_num(t), 0), vals, 1)
+    }
+    if ty_is_list(t) {
+        vals = self.need(vals, 1)
+        size := self.konst(self.prog.types.elem_size(t))
+        s := self.konst(int.long(self.prog.types.elem(t) == T_STR))
+        return self.rt(rt(RT_LISTCOPY), [vals[0], size, s], 1)
+    }
+    if ty_is_struct(t) {
+        vals = self.need(vals, 1)
+        return self.rt(rt_of(RT_STRUCTCOPY, ty_num(t), 0), vals, 1)
+    }
+    return vals
+}
+
+fn Lower.stmt(mut self, TStmt s) {
+    switch s {
+        case Decl(r, e):
+            int[] vals := []
+            if self.var_kind(ref_key(r)) == LocalKind.Borrowed {
+                vals = self.val(e)
+            } else {
+                vals = self.value_owned(e)
+            }
+            vals = self.need(vals, words(e.ty))
+            key := ref_key(r)
+            if self.is_reg(key) {
+                self.write_reg(key, vals)
+            } else {
+                st := self.mem_st(r)
+                self.store_words(st.a, vals)
+                if st.dynamic {
+                    pa := self.lea(st.a)
+                    self.store(st.p, opd_v(pa))
+                }
+            }
+            self.cur_ver[key] = ref_ver(r)
+            if !key_is_global(key) {
+                self.scopes[self.scopes.len - 1].add(Cleanup(key = key))
+            }
+        case Replace(r, e):
+            vals := self.value_owned(e)
+            vals = self.need(vals, words(e.ty))
+            self.replace(r, vals)
+        case Assign(p, e, sp):
+            if is_self_append(p, e) and !append_rest_writes(self.writes, p, e) {
+                // s += ...: added where the string is, not copied (its old
+                // block is the builder's now, so it isn't freed here)
+                Piece[] rest := []
+                switch e.kind {
+                    case Concat(ps): rest = ps.slice(1, ps.len)
+                    default:
+                }
+                old := self.read_place(p)
+                if rest.len == 1 and self.append_one(p, old, rest[0]) {
+                    return
+                }
+                r := self.build_from(true, old[0], old[1], rest)
+                self.write_place(p, r)
+                return
+            }
+            ty := self.place_ty(p)
+            if ty_is_task(ty) {
+                vals := self.val(e)
+                vals = self.need(vals, 1)
+                old := self.read_place(p)[0]
+                self.drop_word(ty, old)
+                self.write_place(p, vals)
+            } else if owns_heap(ty) {
+                vals := self.value_owned(e)
+                vals = self.need(vals, words(ty))
+                old := self.read_place(p)[0]
+                self.drop_word(ty, old)
+                self.write_place(p, vals)
+            } else {
+                vals := self.val(e)
+                vals = self.need(vals, words(ty))
+                self.write_place(p, vals)
+            }
+        case OpAssign(p, op, e, sp):
+            ty := self.place_ty(p)
+            v := self.val(e)
+            vv := self.need(v, 1)[0]
+            cur := self.read_place(p)[0]
+            r := self.arith(op, ty, cur, vv, sp)
+            self.write_place(p, [r])
+        case IncDec(p, inc, sp):
+            ty := self.place_ty(p)
+            cur := self.read_place(p)[0]
+            int.long c := 1
+            if ty == T_F64 {
+                c = i64_of(float_bits(1.0))
+            }
+            one := self.konst(c)
+            op := BinOp.Sub
+            if inc {
+                op = BinOp.Add
+            }
+            r := self.arith(op, ty, cur, one, sp)
+            self.write_place(p, [r])
+        case Do(e):
+            vals := self.val(e)
+            if (is_temp(e) or ty_is_task(e.ty)) and vals.len > 0 {
+                self.drop_word(e.ty, vals[0])
+            }
+        case IfStmt(arms, els):
+            end := self.block()
+            for a in arms {
+                then := self.block()
+                next := self.block()
+                self.cond(a.cond, then, next)
+                self.seal(then)
+                self.seal(next)
+                self.cur = then
+                self.body(a.body)
+                self.jmp(end)
+                self.cur = next
+            }
+            if els.present {
+                self.body(els.stmts)
+            }
+            self.jmp(end)
+            self.seal(end)
+            self.cur = end
+        case WhileStmt(c, body):
+            // tested once on the way in and then at the bottom, so each
+            // round costs one branch instead of a branch and a jump
+            inside := self.block()
+            exit_b := self.block()
+            check := self.block()
+            self.cond(c, inside, exit_b)
+            depth := self.scopes.len
+            self.loops.add(LoopCx(brk = exit_b, cont = check, depth = depth))
+            self.cur = inside
+            self.body(body)
+            self.jmp(check)
+            self.loops.pop()
+            self.seal(check)
+            self.cur = check
+            self.cond(c, inside, exit_b)
+            self.seal(inside)
+            self.seal(exit_b)
+            self.cur = exit_b
+        case ForStmt(fl):
+            // xs[var] needs no check in there (see fits_lists)
+            n := self.fits.len
+            vk := ref_key(fl.var)
+            for l in fl.fits {
+                self.fits.add(FitPair(list = l, counter = vk))
+            }
+            // and a struct item's pointer can be loaded once a round if no
+            // item is replaced or moved
+            self.cache_next.clear()
+            for l in fl.fits {
+                ver := 0
+                if l in self.cur_ver {
+                    ver = self.cur_ver[l]
+                }
+                if self.prog.types.struct_items(self.var_ty(l, ver)) >= 0 and !moves_items(fl.body, l, false) {
+                    self.cache_next.add(l)
+                }
+            }
+            c := self.item_cache.len
+            self.for_loop(fl.var, fl.ty, fl.start, fl.end, fl.inclusive, fl.body)
+            while self.item_cache.len > c {
+                self.item_cache.pop()
+            }
+            while self.fits.len > n {
+                self.fits.pop()
+            }
+        case SwitchStmt(subject, cases, dflt): self.switch_stmt(subject, cases, dflt)
+        case BreakStmt:
+            l := self.loops[self.loops.len - 1]
+            self.emit_drops(l.depth)
+            self.jmp(l.brk)
+            self.dead()
+        case ContinueStmt:
+            l := self.loops[self.loops.len - 1]
+            self.emit_drops(l.depth)
+            self.jmp(l.cont)
+            self.dead()
+        case ReturnStmt(e):
+            int[] vals := []
+            if e != none {
+                v := self.value_owned(e.value)
+                vals = self.need(v, words(e.value.ty))
+            }
+            self.emit_drops(0)
+            self.terminate(t_ret(vals))
+            self.dead()
+        case Destroy(r, ty, sp): self.destroy(r, ty)
+        case Print(ps): self.print(ps, 1)
+        case Assert(c, ps):
+            ok := self.block()
+            fail_b := self.block()
+            self.cond(c, ok, fail_b)
+            self.seal(ok)
+            self.seal(fail_b)
+            self.cur = fail_b
+            if self.has_try {
+                // as a string, so a try around it can keep the message
+                msg := TExpr(kind = EK.Concat(ps), ty = T_STR, span = c.span)
+                sv := self.val(msg)
+                self.rt(rt(RT_PANIC), [sv[0], sv[1]], 0)
+            } else {
+                self.print(ps, 2)
+            }
+            code := self.konst(1)
+            self.terminate(t_exit(code))
+            self.cur = ok
+        case SetField(sl, op, value, sp):
+            ty := self.slot_ty(sl)
+            int[] vals := []
+            if op == none {
+                vals = self.value_owned(value)
+            } else {
+                vals = self.val(value)
+            }
+            vals = self.need(vals, words(ty))
+            at := self.slot_at(sl)
+            a := at.addr
+            if op == none {
+                if owns_heap(ty) {
+                    old := self.load(a)
+                    self.drop_word(ty, old)
+                }
+                self.store_item(a, vals, ty)
+            } else {
+                old := self.load_item(a, ty)[0]
+                r := self.arith(op.value, ty, old, vals[0], sp)
+                self.store_item(a, [r], ty)
+            }
+        case ListAdd(sl, e):
+            lty := self.slot_ty(sl)
+            vals := self.value_owned(e)
+            vals = self.need(vals, words(e.ty))
+            at := self.slot_at(sl)
+            lv := self.at_read(at)
+            esz := self.prog.types.elem_size(lty)
+            if esz > 8 {
+                size := self.konst(esz)
+                r := self.rt(rt(RT_LISTADD), [lv, size], 2)
+                self.at_write(at, r[0])
+                self.store_item(addr_val(r[1], 0), vals, e.ty)
+            } else {
+                // with room left (nearly always) the item goes straight in;
+                // a full list goes to ListAdd, which moves it somewhere bigger
+                len := self.load(addr_val(lv, L_LEN))
+                cap := self.load(addr_val(lv, L_CAP))
+                room := self.block()
+                full := self.block()
+                join := self.block()
+                sv := self.temp_svar()
+                self.br(CC_B, len, opd_v(cap), room, full)
+                self.seal(room)
+                self.seal(full)
+                self.cur = room
+                n1 := self.bin(OP_ADD, len, opd_i(1))
+                self.store(addr_val(lv, L_LEN), opd_v(n1))
+                a := self.item_at(lv, n1, e.ty)
+                a.disp -= esz
+                self.store_item(a, vals, e.ty)
+                self.write(sv, room, lv)
+                self.jmp(join)
+                self.cur = full
+                size := self.konst(esz)
+                r := self.rt(rt(RT_LISTADD), [lv, size], 2)
+                self.store_item(addr_val(r[1], 0), vals, e.ty)
+                self.write(sv, full, r[0])
+                self.jmp(join)
+                self.seal(join)
+                self.cur = join
+                nl := self.read(sv, join)
+                self.at_write(at, nl)
+            }
+        case ListInsert(sl, index, value, sp):
+            lty := self.slot_ty(sl)
+            vals := self.value_owned(value)
+            vals = self.need(vals, words(value.ty))
+            at := self.slot_at(sl)
+            iv := self.val(index)
+            ivv := self.need(iv, 1)[0]
+            lv := self.at_read(at)
+            len := self.load(addr_val(lv, L_LEN))
+            m := self.index_stub(sp)
+            self.trap(CC_A, ivv, opd_v(len), m)
+            size := self.konst(self.prog.types.elem_size(lty))
+            r := self.rt(rt(RT_LISTINSERT), [lv, size, ivv], 2)
+            self.at_write(at, r[0])
+            self.store_item(addr_val(r[1], 0), vals, value.ty)
+        case ListClear(sl):
+            lty := self.slot_ty(sl)
+            at := self.slot_at(sl)
+            lv := self.at_read(at)
+            sid := self.prog.types.struct_items(lty)
+            if sid >= 0 {
+                self.rt(rt_of(RT_STRUCTLISTCLEAR, sid, 0), [lv], 0)
+            } else if self.prog.types.list_items(lty) >= 0 and ty_is_list(lty) {
+                self.rt(rt_of(RT_NESTEDCLEAR, ty_num(lty), 0), [lv], 0)
+            } else if self.prog.types.elem(lty) == T_STR {
+                self.rt(rt(RT_LISTCLEAR), [lv, self.konst(1)], 0)
+            } else {
+                // (nothing in it to free: the length goes to 0, the room stays)
+                self.store(addr_val(lv, L_LEN), opd_i(0))
+            }
+    }
+}
+
+fn Lower.destroy(mut self, int.long r, int ty) {
+    key := ref_key(r)
+    if ty_is_list(ty) {
+        p := self.read_var(r)[0]
+        s := self.konst(int.long(self.prog.types.elem(ty) == T_STR))
+        one := self.konst(1)
+        self.rt(rt(RT_LISTFREE), [p, s, one], 0)
+        e := self.empty_list()
+        if self.is_reg(key) {
+            self.write_reg(key, [e])
+        } else {
+            a := self.mem_addr(r)
+            self.store(a, opd_v(e))
+        }
+        return
+    }
+    if ty_is_task(ty) {
+        h := self.read_var(r)[0]
+        self.drop_word(ty, h)
+        z := self.konst(0)
+        if self.is_reg(key) {
+            self.write_reg(key, [z])
+        } else {
+            a := self.mem_addr(r)
+            self.store(a, opd_v(z))
+        }
+        return
+    }
+    if self.is_reg(key) {
+        if ty == T_STR {
+            p := self.read_var(r)[0]
+            self.rt(rt(RT_WIPEFREE), [p], 0)
+            e := self.lit("")
+            self.write_reg(key, e)
+        } else {
+            z := self.konst(0)
+            self.write_reg(key, [z])
+        }
+        return
+    }
+    a := self.mem_addr(r)
+    if ty == T_STR {
+        p := self.load(a)
+        self.rt(rt(RT_WIPEFREE), [p], 0)
+        e := self.lit("")
+        a2 := self.mem_addr(r)
+        self.store(a2, opd_v(e[0]))
+        self.store(a2.plus(8), opd_i(0))
+    } else {
+        self.store(a, opd_i(0))
+    }
+}
+
+fn Lower.replace(mut self, int.long r, int[] vals) {
+    key := ref_key(r)
+    prev := ref_ver(r)
+    if key in self.cur_ver {
+        prev = self.cur_ver[key]
+    }
+    old_ty := self.var_ty(key, prev)
+    free_old := (owns_heap(old_ty) or ty_is_task(old_ty)) and self.owned(key, prev)
+    if self.is_reg(key) {
+        if free_old {
+            old := self.read_var(var_ref(key, prev))[0]
+            self.drop_word(old_ty, old)
+        }
+        self.write_reg(key, vals)
+    } else {
+        st := self.mem_st(r)
+        if !st.dynamic {
+            self.store_words(st.a, vals)
+            if free_old and prev != ref_ver(r) {
+                ost := self.mem_st(var_ref(key, prev))
+                if !ost.dynamic {
+                    p := self.load(ost.a)
+                    self.drop_word(old_ty, p)
+                }
+            }
+        } else {
+            // the new home is the one that isn't current: a + b - current
+            cur := self.load(st.p)
+            pa := self.lea(st.a)
+            pb := self.lea(st.b)
+            sum := self.bin(OP_ADD, pa, opd_v(pb))
+            nw := self.bin(OP_SUB, sum, opd_v(cur))
+            self.store_words(addr_val(nw, 0), vals)
+            self.store(st.p, opd_v(nw))
+            if owns_heap(old_ty) or ty_is_task(old_ty) {
+                old := self.load(addr_val(cur, 0))
+                self.drop_word(old_ty, old)
+            }
+        }
+    }
+    self.cur_ver[key] = ref_ver(r)
+}
+
+fn Lower.for_loop(mut self, int.long var, int ty, TExpr start, TExpr end, bool inclusive, TStmt[] body) {
+    self.scopes.add([])
+    depth := self.scopes.len - 1
+    self.cur_ver[ref_key(var)] = 0
+    sv := self.val(start)
+    sv = self.need(sv, 1)
+    place := var
+    self.write_place(place, sv)
+    ev := self.val(end)
+    e := self.need(ev, 1)[0]
+    signed := ty_is_signed(ty)
+    lt := CC_B
+    ge := CC_AE
+    gt := CC_A
+    if signed {
+        lt = CC_L
+        ge = CC_GE
+        gt = CC_G
+    }
+    inside := self.block()
+    cont := self.block()
+    exit_b := self.block()
+    v := self.read_place(place)[0]
+    first := ge
+    if inclusive {
+        first = gt
+    }
+    self.br(first, v, opd_v(e), exit_b, inside)
+    self.cur = inside
+    nexts := self.cache_next
+    self.cache_next.clear()
+    for l in nexts {
+        lp := self.list_place(l)
+        lv := self.read_place(lp)[0]
+        kv := self.read_place(place)[0]
+        ety := self.prog.types.elem(self.place_ty(lp))
+        a := self.item_at(lv, kv, ety)
+        p := self.load(a)
+        self.item_cache.add(CachedItem(list = l, counter = ref_key(var), item = p))
+    }
+    self.loops.add(LoopCx(brk = exit_b, cont = cont, depth = depth))
+    for st in body {
+        self.stmt(st)
+    }
+    self.emit_drops(depth)
+    self.jmp(cont)
+    self.loops.pop()
+    self.seal(cont)
+    self.cur = cont
+    v2 := self.read_place(place)[0]
+    if inclusive {
+        inc := self.block()
+        self.br(ge, v2, opd_v(e), exit_b, inc)
+        self.seal(inc)
+        self.cur = inc
+        v1 := self.bin(OP_ADD, v2, opd_i(1))
+        self.write_place(place, [v1])
+        self.jmp(inside)
+    } else {
+        v1 := self.bin(OP_ADD, v2, opd_i(1))
+        self.write_place(place, [v1])
+        self.br(lt, v1, opd_v(e), inside, exit_b)
+    }
+    self.seal(inside)
+    self.seal(exit_b)
+    self.cur = exit_b
+    self.scopes.pop()
+}
+
+fn Lower.switch_stmt(mut self, TExpr? subject, TCase[] cases, Body dflt) {
+    end := self.block()
+    int[] bodies := []
+    for c in cases {
+        bodies.add(self.block())
+    }
+    def := -1
+    if dflt.present {
+        def = self.block()
+    }
+    miss := end
+    if def >= 0 {
+        miss = def
+    }
+    self.scopes.add([])
+    outer := self.scopes.len - 1
+    if subject == none {
+        for i, c in cases {
+            for p in c.pats {
+                switch p {
+                    case CondPat(e):
+                        next := self.block()
+                        self.cond(e, bodies[i], next)
+                        self.seal(next)
+                        self.cur = next
+                    default:
+                }
+            }
+        }
+        self.jmp(miss)
+    } else {
+        e := subject.value
+        vals := self.val(e)
+        vals = self.need(vals, max(words(e.ty), 1))
+        if is_temp(e) {
+            self.scopes[outer].add(Cleanup(temp = true, v = vals[0]))
+        }
+        if e.ty == T_STR {
+            for i, c in cases {
+                for p in c.pats {
+                    switch p {
+                        case StrPat(s):
+                            l := self.lit(s)
+                            eq := self.rt(rt(RT_STREQ), [vals[0], vals[1], l[0], l[1]], 1)[0]
+                            next := self.block()
+                            self.br(CC_NE, eq, opd_i(0), bodies[i], next)
+                            self.seal(next)
+                            self.cur = next
+                        default:
+                    }
+                }
+            }
+            self.jmp(miss)
+        } else if !self.jump_table(vals[0], cases, bodies, miss) {
+            v := vals[0]
+            for i, c in cases {
+                for p in c.pats {
+                    next := self.block()
+                    switch p {
+                        case IntPat(hi, lo): self.br(CC_E, v, opd_i(i64_of(lo)), bodies[i], next)
+                        case RangePat(h1, l1, h2, l2):
+                            t := self.bin(OP_SUB, v, opd_i(i64_of(l1)))
+                            d := wide_sub(wide_from_bits(h2, l2), wide_from_bits(h1, l1))
+                            self.br(CC_BE, t, opd_i(i64_of(d.lo_bits())), bodies[i], next)
+                        default: self.jmp(next)
+                    }
+                    self.seal(next)
+                    self.cur = next
+                }
+            }
+            self.jmp(miss)
+        }
+    }
+    for i, c in cases {
+        self.seal(bodies[i])
+        self.cur = bodies[i]
+        self.body(c.body)
+        if c.falls {
+            next := end
+            if i + 1 < cases.len {
+                next = bodies[i + 1]
+            } else if def >= 0 {
+                next = def
+            }
+            self.jmp(next)
+        } else {
+            self.jmp(end)
+        }
+    }
+    if dflt.present {
+        self.seal(def)
+        self.cur = def
+        self.body(dflt.stmts)
+        self.jmp(end)
+    }
+    self.seal(end)
+    self.cur = end
+    self.emit_drops(outer)
+    self.scopes.pop()
+}
+
+fn Lower.jump_table(mut self, int v, TCase[] cases, int[] bodies, int miss) -> bool {
+    Wide[] xs := []
+    int[] which := []
+    one := wide_i(1)
+    for i, c in cases {
+        for p in c.pats {
+            switch p {
+                case IntPat(hi, lo):
+                    xs.add(wide_from_bits(hi, lo))
+                    which.add(i)
+                case RangePat(h1, l1, h2, l2):
+                    a := wide_from_bits(h1, l1)
+                    b := wide_from_bits(h2, l2)
+                    if wide_cmp(wide_sub(b, a), wide_i(256)) > 0 {
+                        return false
+                    }
+                    x := a
+                    while wide_cmp(x, b) <= 0 {
+                        xs.add(x)
+                        which.add(i)
+                        x = wide_add(x, one)
+                    }
+                default: return false
+            }
+        }
+    }
+    if xs.len < 4 {
+        return false
+    }
+    lo := xs[0]
+    hi := xs[0]
+    for x in xs {
+        if wide_cmp(x, lo) < 0 {
+            lo = x
+        }
+        if wide_cmp(x, hi) > 0 {
+            hi = x
+        }
+    }
+    span := wide_sub(hi, lo)
+    if wide_cmp(span, wide_i(1024)) > 0 or wide_cmp(span, wide_i(3 * xs.len + 8)) > 0 {
+        return false
+    }
+    int[string] first := {}
+    for k, x in xs {
+        key := x.text()
+        if !(key in first) {
+            first[key] = which[k]
+        }
+    }
+    int[] targets := []
+    x := lo
+    while wide_cmp(x, hi) <= 0 {
+        key := x.text()
+        if key in first {
+            targets.add(bodies[first[key]])
+        } else {
+            targets.add(miss)
+        }
+        x = wide_add(x, one)
+    }
+    self.terminate(Term(kind = TM_TABLE, v = v, lo = i64_of(lo.lo_bits()), vals = targets, other = miss))
+    return true
+}
+
+fn all_text(Piece[] ps) -> bool {
+    for p in ps {
+        switch p {
+            case Value(v): return false
+            default:
+        }
+    }
+    return true
+}
+
+fn pieces_text(Piece[] ps) -> string {
+    out := ""
+    for p in ps {
+        switch p {
+            case Words(t): out += t
+            default:
+        }
+    }
+    return out
+}
+
+// Writes the pieces to fd 1 (stdout) or 2 (stderr).
+fn Lower.print(mut self, Piece[] ps, int fd) {
+    one := self.konst(fd)
+    if all_text(ps) {
+        l := self.lit(pieces_text(ps))
+        self.rt(rt(RT_WRITE), [one, l[0], l[1]], 0)
+        return
+    }
+    s := self.build(ps)
+    self.rt(rt(RT_WRITE), [one, s[0], s[1]], 0)
+    self.free(s[0])
+}
+
+// s += one string (a literal or a string value) or "{c}" (a char): one
+// StrAppend / StrAddChar call, the string kept in registers, no builder.
+// False for other pieces.
+fn Lower.append_one(mut self, int.long p, int[] old, Piece piece) -> bool {
+    switch piece {
+        case Words(t):
+            if t == "" {
+                return true
+            }
+            l := self.lit(t)
+            r := self.rt(rt(RT_STRAPPEND), [old[0], old[1], l[0], l[1]], 2)
+            self.write_place(p, r)
+            return true
+        case Value(v):
+            if v.ty == T_CHAR {
+                c := self.need(self.val(v), 1)
+                r := self.rt(rt(RT_STRADDCHAR), [old[0], old[1], c[0]], 2)
+                self.write_place(p, r)
+                return true
+            }
+            if v.ty != T_STR {
+                return false
+            }
+            switch v.kind {
+                case Concat(inner):
+                    // s += "{x}": the one piece inside
+                    if inner.len == 1 {
+                        return self.append_one(p, old, inner[0])
+                    }
+                    return false
+                default:
+            }
+            vals := self.need(self.val(v), 2)
+            r := self.rt(rt(RT_STRAPPEND), [old[0], old[1], vals[0], vals[1]], 2)
+            if is_temp(v) {
+                self.free(vals[0])
+            }
+            self.write_place(p, r)
+            return true
+    }
+    return false
+}
+
+// Builds a new string from the pieces (a heap string, or "" ).
+fn Lower.build(mut self, Piece[] ps) -> int[] {
+    return self.build_from(false, 0, 0, ps)
+}
+
+// A string of the pieces, after a string handed over (when `start`).
+fn Lower.build_from(mut self, bool start, int p, int n, Piece[] ps) -> int[] {
+    // builders are free again once finished, so nested ones get their own
+    sl := 0
+    if self.builders.len > 0 {
+        sl = self.builders.pop()
+    } else {
+        sl = self.fs[0].slot(3)
+    }
+    b := addr_slot(sl)
+    if start {
+        // the string handed over, its length as the capacity for now
+        // (SbAppend looks up what its block really holds when that's short)
+        self.store(b, opd_v(p))
+        self.store(b.plus(8), opd_v(n))
+        self.store(b.plus(16), opd_v(n))
+    } else {
+        for k in 0..3 {
+            self.store(b.plus(8 * k), opd_i(0))
+        }
+    }
+    self.append_pieces(b, ps)
+    int[] r := []
+    if start {
+        // what was handed over is a string already, so the builder's
+        // pointer is one too, even with nothing added
+        r = [self.load(b), self.load(b.plus(8))]
+    } else {
+        bp := self.lea(b)
+        r = self.rt(rt(RT_SBFINISH), [bp], 2)
+    }
+    self.builders.add(sl)
+    return r
+}
+
+// What a list holds, for printing it (codegen.rs list_kind).
+fn Lower.list_kind(self, int t) -> int {
+    e := self.prog.types.elem(t)
+    if e == T_F64 {
+        return 5
+    }
+    if e == T_STR {
+        return 4
+    }
+    if e == T_CHAR {
+        return 3
+    }
+    if e == T_BOOL {
+        return 2
+    }
+    if ty_is_signed(e) {
+        return 0
+    }
+    return 1
+}
+
+// Appends each piece's text to the builder at b.
+fn Lower.append_pieces(mut self, Addr b, Piece[] ps) {
+    for p in ps {
+        switch p {
+            case Words(t):
+                if t == "" {
+                    continue
+                }
+                l := self.lit(t)
+                bp := self.lea(b)
+                self.rt(rt(RT_SBAPPEND), [bp, l[0], l[1]], 0)
+            case Value(v): self.append_value(b, v)
+        }
+    }
+}
+
+fn Lower.append_value(mut self, Addr b, TExpr v) {
+    // a string made of pieces itself ("{i}," in s += "{i},") goes straight
+    // in, not built on its own first
+    if v.ty == T_STR {
+        switch v.kind {
+            case Concat(inner):
+                self.append_pieces(b, inner)
+                return
+            default:
+        }
+    }
+    vals := self.val(v)
+    t := v.ty
+    if t == T_STR {
+        vals = self.need(vals, 2)
+        bp := self.lea(b)
+        self.rt(rt(RT_SBAPPEND), [bp, vals[0], vals[1]], 0)
+        if is_temp(v) {
+            self.free(vals[0])
+        }
+    } else if t == T_CHAR {
+        vals = self.need(vals, 1)
+        bp := self.lea(b)
+        self.rt(rt(RT_SBCHAR), [bp, vals[0]], 0)
+    } else if t == T_BOOL {
+        vals = self.need(vals, 1)
+        tl := self.lit("true")
+        fl := self.lit("false")
+        // pointer and length picked without a branch
+        mask := self.un(U_NEG, vals[0])
+        dp := self.bin(OP_XOR, tl[0], opd_v(fl[0]))
+        dp2 := self.bin(OP_AND, dp, opd_v(mask))
+        ptr := self.bin(OP_XOR, fl[0], opd_v(dp2))
+        len := self.bin(OP_SUB, fl[1], opd_v(vals[0]))
+        bp := self.lea(b)
+        self.rt(rt(RT_SBAPPEND), [bp, ptr, len], 0)
+    } else if t == T_ADDR {
+        vals = self.need(vals, 1)
+        bp := self.lea(b)
+        self.rt(rt(RT_SBHEX), [bp, vals[0]], 0)
+    } else if t == T_F64 {
+        vals = self.need(vals, 1)
+        bp := self.lea(b)
+        self.rt(rt(RT_SBDOUBLE), [bp, vals[0]], 0)
+    } else if ty_is_enum(t) {
+        vals = self.need(vals, 1)
+        bp := self.lea(b)
+        self.rt(rt_of(RT_SBENUM, ty_num(t), 0), [bp, vals[0]], 0)
+    } else if ty_is_struct(t) {
+        vals = self.need(vals, 1)
+        bp := self.lea(b)
+        self.rt(rt_of(RT_SBSTRUCT, ty_num(t), 0), [bp, vals[0]], 0)
+        if is_temp(v) {
+            self.drop_word(t, vals[0])
+        }
+    } else if ty_is_list(t) {
+        vals = self.need(vals, 1)
+        bp := self.lea(b)
+        if self.prog.types.is_opt(t) {
+            // shown alone: a string as it is
+            self.rt(rt_of(RT_SBOPT, ty_num(t), 1), [bp, vals[0]], 0)
+        } else if self.prog.types.struct_items(t) >= 0 {
+            self.rt(rt_of(RT_SBSTRUCTLIST, self.prog.types.struct_items(t), 0), [bp, vals[0]], 0)
+        } else if self.prog.types.list_items(t) >= 0 {
+            self.rt(rt_of(RT_SBNESTED, ty_num(t), 0), [bp, vals[0]], 0)
+        } else if self.prog.types.enum_items(t) >= 0 {
+            self.rt(rt_of(RT_SBENUMLIST, self.prog.types.enum_items(t), 0), [bp, vals[0]], 0)
+        } else {
+            k := self.konst(self.list_kind(t))
+            sz := self.konst(self.prog.types.elem_size(t))
+            self.rt(rt(RT_SBLIST), [bp, vals[0], k, sz], 0)
+        }
+        if is_temp(v) {
+            self.drop_word(t, vals[0])
+        }
+    } else if t == T_VOID or t == T_NEVER {
+    } else {
+        vals = self.need(vals, 1)
+        bp := self.lea(b)
+        sg := self.konst(int.long(ty_is_signed(t)))
+        self.rt(rt(RT_SBINT), [bp, vals[0], sg], 0)
+    }
+}

@@ -1,0 +1,69 @@
+// The optimizer's driver: functions lowered, optimized and inlined (what
+// codegen.rs optimized does), and the dump commands that show each stage.
+include vector.cfl
+include regalloc.cfl
+
+// The passes after inlining, up to the vector ones.
+fn post_passes(mut LFunc f) {
+    skip_first_rem(f)
+    version_loops(f)
+    unroll_rotations(f)
+    narrow(f)
+    while forward_sums(f) {
+    }
+    shorten_chains(f)
+    float_divides(f)
+}
+
+fn vector_passes(mut LFunc f) {
+    sum_loops(f)
+    pair_doubles(f)
+    pair_rounds(f)
+}
+
+// corflic opt1|pre|post|ssa: each function at that stage
+//   opt1  after its first optimize
+//   pre   optimized and inlined, before narrow
+//   post  after the passes that follow inlining
+//   ssa   right before registers are given out
+//   alloc with the registers given out
+fn dump_stage(string stage, string entry, bool windows, bool web) {
+    prog, ok, diags, l := check_and_pass(entry, windows, web)
+    if !ok or diags.len > 0 {
+        print_diags(diags)
+        return
+    }
+    order := reachable_funcs(prog)
+    lw := lower_new(prog, l.srcs)
+    if stage == "opt1" {
+        for fid in order {
+            f := lw.lower_func(fid)
+            optimize(f, lw.prog.types)
+            d := lfunc_dump(f, lw.prog.funcs[fid].name, lw.rnames, lw.rshapes)
+            print(d.slice(0, d.len - 1))
+        }
+        return
+    }
+    stages := Stages()
+    done, live := optimize_program(lw, order, stages)
+    for fid in order {
+        if !live[fid] {
+            continue
+        }
+        f := done[fid]
+        if stage != "pre" {
+            post_passes(f)
+        }
+        if stage == "ssa" or stage == "alloc" {
+            vector_passes(f)
+        }
+        if stage == "alloc" {
+            al := allocate(f)
+            d := lfunc_dump_at(f, lw.prog.funcs[fid].name, lw.rnames, lw.rshapes, al.loc)
+            print(d.slice(0, d.len - 1))
+            continue
+        }
+        d := lfunc_dump(f, lw.prog.funcs[fid].name, lw.rnames, lw.rshapes)
+        print(d.slice(0, d.len - 1))
+    }
+}

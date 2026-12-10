@@ -1,0 +1,768 @@
+// The optimizer: `i % c` and `i / c` of a loop counter (c a constant, not a
+// power of two) kept as counters of their own instead of multiplies: the
+// remainder steps with the counter and goes back to 0 when it reaches c,
+// the quotient goes up by one each time it does.
+include opt4.cfl
+
+priv const DC_TOP := 2147483647
+
+priv fn divide_op(int o) -> bool {
+    return o == OP_SDIV or o == OP_SREM or o == OP_UDIV or o == OP_UREM or o == OP_SDIV32 or o == OP_SREM32 or o == OP_UDIV32 or o == OP_UREM32
+}
+
+priv fn rem_op(int o) -> bool {
+    return o == OP_SREM or o == OP_UREM or o == OP_SREM32 or o == OP_UREM32
+}
+
+// The most a value never negative can be for the division o to see it as
+// it is.
+priv fn op_top(int o) -> int.long {
+    if o == OP_SDIV32 or o == OP_SREM32 {
+        return 2147483647
+    }
+    if o == OP_UDIV32 or o == OP_UREM32 {
+        return 4294967295
+    }
+    return 9223372036854775807
+}
+
+// The most what extension u makes can hold.
+priv fn ext_top(int u) -> int.long {
+    if u == U_SX32 {
+        return 2147483647
+    }
+    if u == U_ZX32 {
+        return 4294967295
+    }
+    if u == U_SX16 {
+        return 32767
+    }
+    if u == U_ZX16 {
+        return 65535
+    }
+    return 255
+}
+
+// An extension a counter's step can come through (reduce_one checks that
+// the step never wraps).
+priv fn step_ext(Inst i) -> bool {
+    return i.op == I_UN and (i.sub == U_SX32 or i.sub == U_ZX32 or i.sub == U_SX16 or i.sub == U_ZX16 or i.sub == U_ZX8)
+}
+
+// v through copies, phis of one value (same) and with ext, extensions,
+// in the lists of where each value is made (-1: a phi or a parameter)
+priv fn dc_through(LFunc f, int[] db, int[] dk, int[] same, int v, bool ext) -> int {
+    x := v
+    for hop in 0..8 {
+        if x >= 0 and same[x] != x {
+            x = same[x]
+            continue
+        }
+        if x < 0 or db[x] < 0 {
+            return x
+        }
+        i := f.blocks[db[x]].insts[dk[x]]
+        if i.op == I_COPY {
+            x = i.a
+        } else if ext and step_ext(i) {
+            x = i.a
+        } else {
+            return x
+        }
+    }
+    return x
+}
+
+// The constant o is (or holds), with whether it is one.
+priv fn dc_const(LFunc f, int[] db, int[] dk, int[] same, Opd o) -> (bool, int.long) {
+    if !o.is_v {
+        return true, o.i
+    }
+    x := dc_through(f, db, dk, same, o.v, false)
+    if x >= 0 and db[x] >= 0 and f.blocks[db[x]].insts[dk[x]].op == I_CONST {
+        return true, f.blocks[db[x]].insts[dk[x]].imm
+    }
+    return false, 0
+}
+
+// Whether v is a phi of block pb[v] that some way in brings back as
+// itself plus a constant over 0.
+priv fn dc_counter_phi(LFunc f, int[] db, int[] dk, int[] same, int[] pb, int v) -> bool {
+    if v < 0 or pb[v] < 0 {
+        return false
+    }
+    for ph in f.blocks[pb[v]].phis {
+        if ph.d != v {
+            continue
+        }
+        for x in ph.vals {
+            y := dc_through(f, db, dk, same, x, true)
+            if y < 0 or db[y] < 0 {
+                continue
+            }
+            i := f.blocks[db[y]].insts[dk[y]]
+            if i.op != I_BIN or i.sub != OP_ADD {
+                continue
+            }
+            isc, c := dc_const(f, db, dk, same, i.b)
+            if isc and c > 0 and dc_through(f, db, dk, same, i.a, false) == v {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Marks (in f.hold) the divisions by a constant over 1, not a power of
+// two, of a loop counter or the counter after its step, so simplify
+// leaves them for reduce_divides. False when there are none (for most
+// functions after one look at the instructions).
+fn hold_divides(mut LFunc f) -> bool {
+    some := false
+    for blk in f.blocks {
+        for i in blk.insts {
+            if i.op == I_BIN and divide_op(i.sub) {
+                some = true
+                break
+            }
+        }
+        if some {
+            break
+        }
+    }
+    if !some or !may_loop(f) {
+        return false
+    }
+    n := f.nv
+    db := [-1].repeat(n)
+    dk := [-1].repeat(n)
+    pb := [-1].repeat(n)
+    for b in 0..f.blocks.len {
+        for ph in f.blocks[b].phis {
+            pb[ph.d] = b
+        }
+        for k in 0..f.blocks[b].insts.len {
+            d := f.blocks[b].insts[k].d
+            if d >= 0 and d < n and f.blocks[b].insts[k].op != I_CALL and f.blocks[b].insts[k].op != I_PARCOPY {
+                db[d] = b
+                dk[d] = k
+            }
+        }
+    }
+    // phis that only bring in one value (besides themselves) are it
+    same := [0].repeat(n)
+    for v in 0..n {
+        same[v] = v
+    }
+    for round in 0..3 {
+        again := false
+        for b in 0..f.blocks.len {
+            for ph in f.blocks[b].phis {
+                one := -1
+                for x in ph.vals {
+                    y := dc_through(f, db, dk, same, x, false)
+                    if y == ph.d {
+                        continue
+                    }
+                    if one == -1 {
+                        one = y
+                    } else if y != one {
+                        one = -2
+                    }
+                }
+                if one >= 0 and same[ph.d] != one {
+                    same[ph.d] = one
+                    again = true
+                }
+            }
+        }
+        if !again {
+            break
+        }
+    }
+    // the divisions of a counter: value, counter, divisor, remainder or not
+    int[] hd := []
+    int[] hp := []
+    int.long[] hc := []
+    bool[] hr := []
+    for b in 0..f.blocks.len {
+        for i in f.blocks[b].insts {
+            if !(i.op == I_BIN and divide_op(i.sub)) {
+                continue
+            }
+            isc, c := dc_const(f, db, dk, same, i.b)
+            if !isc or c <= 1 or c > DC_TOP or is_pow2(u64_of(c)) {
+                continue
+            }
+            a := dc_through(f, db, dk, same, i.a, false)
+            p := -1
+            if dc_counter_phi(f, db, dk, same, pb, a) {
+                p = a
+            } else if a >= 0 and db[a] >= 0 {
+                // the counter after its step
+                s := dc_through(f, db, dk, same, a, true)
+                if s >= 0 and db[s] >= 0 {
+                    j := f.blocks[db[s]].insts[dk[s]]
+                    if j.op == I_BIN and j.sub == OP_ADD {
+                        x := dc_through(f, db, dk, same, j.a, false)
+                        if dc_counter_phi(f, db, dk, same, pb, x) {
+                            p = x
+                        }
+                    }
+                }
+            }
+            if p >= 0 {
+                hd.add(i.d)
+                hp.add(p)
+                hc.add(c)
+                hr.add(rem_op(i.sub))
+            }
+        }
+    }
+    // (only where the counter has a remainder by that divisor: see
+    // reduce_one)
+    any := false
+    for e in 0..hd.len {
+        yes := false
+        for g in 0..hd.len {
+            if hr[g] and hp[g] == hp[e] and hc[g] == hc[e] {
+                yes = true
+                break
+            }
+        }
+        if yes {
+            if !any {
+                f.hold = [false].repeat(n)
+                any = true
+            }
+            f.hold[hd[e]] = true
+        }
+    }
+    return any
+}
+
+// After the first round: only the held divisions of a value known to be
+// never negative (and under 2^31 for an int's) stay held; the others go
+// the usual way. False when none stay.
+fn keep_holds(mut LFunc f, int[] order) -> bool {
+    nonneg := nonneg_bounds_open(f, order, true)
+    any := false
+    for b in order {
+        for i in f.blocks[b].insts {
+            d := i.d
+            if d < 0 or d >= f.hold.len or !f.hold[d] {
+                continue
+            }
+            if i.op == I_BIN and divide_op(i.sub) {
+                h := nonneg_hi(nonneg, i.a)
+                if h >= 0 and h <= op_top(i.sub) {
+                    any = true
+                    continue
+                }
+            }
+            f.hold[d] = false
+        }
+    }
+    if !any {
+        f.hold = []
+    }
+    return any
+}
+
+// Turns the held divisions into counters where that's right, then lets
+// the rest go: true when something changed.
+fn reduce_divides(mut LFunc f) -> bool {
+    // (what's known of the values before any change stays true of them:
+    // the counters made here don't change what the others hold)
+    nonneg := nonneg_bounds_open(f, rpo(f), true)
+    any := false
+    for k in 0..8 {
+        if !reduce_one(f, nonneg) {
+            break
+        }
+        any = true
+    }
+    f.hold = []
+    return any
+}
+
+// One counter (a loop counter and a divisor): its divisions become
+// copies of the remainder and quotient kept round the loop.
+priv fn reduce_one(mut LFunc f, int.long[] nonneg) -> bool {
+    int[] sb1 := []
+    order := rpo(f)
+    idom := dominators(f, order)
+    loops := loop_sets(f, order, idom)
+    if loops.len == 0 {
+        return false
+    }
+    nb := f.blocks.len
+    n := f.nv
+    // the innermost loop each block is in, and the loop whose header has
+    // each phi
+    inner := [-1].repeat(nb)
+    for li in 0..loops.len {
+        for x in loops[li].blocks {
+            if inner[x] < 0 {
+                inner[x] = li
+            }
+        }
+    }
+    head_of := [-1].repeat(n)
+    for li in 0..loops.len {
+        for ph in f.blocks[loops[li].h].phis {
+            head_of[ph.d] = li
+        }
+    }
+    def := def_sites(f, order)
+    // in_loop[x] == li + 1: x is in loop li (filled for one loop at a time)
+    in_loop := [0].repeat(nb)
+    filled := -1
+    // the divisions that can be counted: value, block, place, counter phi,
+    // after the step or not, divisor, on every way round the loop
+    int[] cd := []
+    int[] cb := []
+    int[] ck := []
+    int[] cp := []
+    bool[] cnext := []
+    int.long[] cc := []
+    bool[] cmain := []
+    for b in order {
+        for k in 0..f.blocks[b].insts.len {
+            d := f.blocks[b].insts[k].d
+            if d < 0 or d >= f.hold.len or !f.hold[d] {
+                continue
+            }
+            // (looked at once: from here on it goes the usual way unless
+            // it is counted below)
+            f.hold[d] = false
+            i := f.blocks[b].insts[k]
+            if !(i.op == I_BIN and divide_op(i.sub)) or i.b.is_v {
+                continue
+            }
+            c := i.b.i
+            if c <= 1 or c > DC_TOP or is_pow2(u64_of(c)) {
+                continue
+            }
+            a := i.a
+            h := nonneg_hi(nonneg, a)
+            if h < 0 or h > op_top(i.sub) {
+                continue
+            }
+            // the counter: a itself, or a is the value it steps to
+            p := a
+            next := false
+            if head_of[a] < 0 {
+                s := a
+                if def.blk[s] >= 0 and step_ext(f.blocks[def.blk[s]].insts[def.at[s]]) {
+                    s = f.blocks[def.blk[s]].insts[def.at[s]].a
+                }
+                if s < 0 or def.blk[s] < 0 {
+                    continue
+                }
+                j := f.blocks[def.blk[s]].insts[def.at[s]]
+                if !(j.op == I_BIN and j.sub == OP_ADD and !j.b.is_v) or j.a < 0 or head_of[j.a] < 0 {
+                    continue
+                }
+                p = j.a
+                next = true
+            }
+            if nonneg_hi(nonneg, p) < 0 {
+                continue
+            }
+            li := head_of[p]
+            hb := loops[li].h
+            // (a loop at the very start has no way in to start r and q on)
+            if hb == 0 {
+                continue
+            }
+            if filled != li {
+                for x in loops[li].blocks {
+                    in_loop[x] = li + 1
+                }
+                filled = li
+            }
+            // every way back brings in the same value, p plus a constant
+            // (an int's sign-extended), made in this loop and not in one
+            // inside it
+            bv := -1
+            same := true
+            for ph in f.blocks[hb].phis {
+                if ph.d != p {
+                    continue
+                }
+                for j in 0..ph.from.len {
+                    if in_loop[ph.from[j]] == li + 1 {
+                        if bv < 0 {
+                            bv = ph.vals[j]
+                        } else if ph.vals[j] != bv {
+                            same = false
+                        }
+                    }
+                }
+            }
+            if bv < 0 or !same or def.blk[bv] < 0 {
+                continue
+            }
+            ad := bv
+            int.long most := 9223372036854775807
+            if step_ext(f.blocks[def.blk[bv]].insts[def.at[bv]]) {
+                ad = f.blocks[def.blk[bv]].insts[def.at[bv]].a
+                most = ext_top(f.blocks[def.blk[bv]].insts[def.at[bv]].sub)
+            }
+            if ad < 0 or def.blk[ad] < 0 {
+                continue
+            }
+            j := f.blocks[def.blk[ad]].insts[def.at[ad]]
+            if !(j.op == I_BIN and j.sub == OP_ADD and !j.b.is_v and j.a == p and j.b.i > 0) or inner[def.blk[ad]] != li {
+                continue
+            }
+            // the step never wraps: the most the counter is at the top,
+            // plus the step, still fits (its range alone doesn't say so: a
+            // byte's step is 0 to 255 whatever it was)
+            if nonneg_hi(nonneg, p) > most - j.b.i {
+                continue
+            }
+            if next and a != ad and a != bv {
+                continue
+            }
+            // does it run on every way round?
+            main := in_loop[b] == li + 1
+            if main {
+                for q in f.blocks[hb].preds {
+                    if in_loop[q] == li + 1 and !dominates(idom, b, q) {
+                        main = false
+                    }
+                }
+            }
+            cd.add(d)
+            cb.add(b)
+            ck.add(k)
+            cp.add(p)
+            cnext.add(next)
+            cc.add(c)
+            cmain.add(main)
+        }
+    }
+    // the first counter with a remainder on every way round (a quotient
+    // alone is a multiply and a shift, about what the counters cost)
+    pick := -1
+    for e in 0..cd.len {
+        if cmain[e] and rem_op(f.blocks[cb[e]].insts[ck[e]].sub) {
+            pick = e
+            break
+        }
+    }
+    if pick < 0 {
+        return false
+    }
+    p := cp[pick]
+    cdiv := cc[pick]
+    li := head_of[p]
+    hb := loops[li].h
+    if filled != li {
+        for x in loops[li].blocks {
+            in_loop[x] = li + 1
+        }
+        filled = li
+    }
+    // the others go the usual way, or wait for the next call
+    need_q := false
+    for e in 0..cd.len {
+        if cp[e] == p and cc[e] == cdiv {
+            if !rem_op(f.blocks[cb[e]].insts[ck[e]].sub) {
+                need_q = true
+            }
+        } else {
+            f.hold[cd[e]] = true
+        }
+    }
+    // the step, and where the counter takes it
+    bv := -1
+    for ph in f.blocks[hb].phis {
+        if ph.d == p {
+            for j in 0..ph.from.len {
+                if in_loop[ph.from[j]] == li + 1 {
+                    bv = ph.vals[j]
+                }
+            }
+        }
+    }
+    ad := bv
+    if f.blocks[def.blk[bv]].insts[def.at[bv]].op == I_UN {
+        ad = f.blocks[def.blk[bv]].insts[def.at[bv]].a
+    }
+    sb := def.blk[ad]
+    sk := def.at[ad]
+    step := f.blocks[sb].insts[sk].b.i
+    sq := step / cdiv
+    sr := step % cdiv
+    // r and q at the top of the loop, and after the step
+    r := f.new_v()
+    q := f.new_v()
+    rn := f.new_v()
+    qn := f.new_v()
+    any_next := false
+    for e in 0..cd.len {
+        if cp[e] == p and cc[e] == cdiv {
+            o := f.blocks[cb[e]].insts[ck[e]].sub
+            v := r
+            if !rem_op(o) {
+                v = q
+            }
+            if cnext[e] {
+                any_next = true
+                v = rn
+                if !rem_op(o) {
+                    v = qn
+                }
+            }
+            f.blocks[cb[e]].insts[ck[e]] = i_copy(cd[e], v)
+        }
+    }
+    // where they start: worked out once before the loop
+    int[] outside := []
+    for x in f.blocks[hb].preds {
+        if in_loop[x] != li + 1 {
+            outside.add(x)
+        }
+    }
+    pre := preheader(f, hb, outside)
+    s := -1
+    for ph in f.blocks[hb].phis {
+        if ph.d == p {
+            s = phi_from(ph, pre)
+        }
+    }
+    r0 := f.new_v()
+    q0 := f.new_v()
+    if s >= 0 and s < def.blk.len and def.blk[s] >= 0 and f.blocks[def.blk[s]].insts[def.at[s]].op == I_CONST {
+        sv := f.blocks[def.blk[s]].insts[def.at[s]].imm
+        f.blocks[pre].insts.add(i_const(r0, sv % cdiv))
+        if need_q {
+            f.blocks[pre].insts.add(i_const(q0, sv / cdiv))
+        }
+    } else {
+        // (s is never negative: the counter's least value is)
+        wide := nonneg_hi(nonneg, p) > DC_TOP
+        orem := OP_SREM32
+        odiv := OP_SDIV32
+        if wide {
+            orem = OP_SREM
+            odiv = OP_SDIV
+        }
+        f.blocks[pre].insts.add(i_bin(r0, orem, s, opd_i(cdiv)))
+        if need_q {
+            f.blocks[pre].insts.add(i_bin(q0, odiv, s, opd_i(cdiv)))
+        }
+    }
+    // the step: r goes up by the step's remainder and wraps (a branch the
+    // predictor learns, not a chain that puts more on r each round), q by
+    // the rest and one more when r wraps
+    if sr == 0 {
+        Inst[] at_step := []
+        at_step.add(i_copy(rn, r))
+        if need_q {
+            at_step.add(i_bin(qn, OP_ADD, q, opd_i(sq)))
+        }
+        for x in 0..at_step.len {
+            f.blocks[sb].insts.insert(sk + 1 + x, at_step[x])
+        }
+        add_top_phis(f, hb, pre, need_q, r, q, r0, q0, rn, qn, [], [], [])
+        return true
+    }
+    // When every way back to the top comes from a block that only goes
+    // back or out of the loop and nothing reads the stepped values, each
+    // such block steps at its end and the wrap gets its own copy of the
+    // jump: the usual way round then takes one jump, not two (blocks are
+    // laid out in order: a join after the wrap would put the wrap in the
+    // way). (At most 4 such blocks: each makes two.)
+    int[] latches := []
+    for x in f.blocks[hb].preds {
+        if x < in_loop.len and in_loop[x] == li + 1 and !(x in latches) {
+            latches.add(x)
+        }
+    }
+    own := !any_next and latches.len <= 4
+    for x in latches {
+        f.blocks[x].term.succs_into(sb1)
+        for t in sb1 {
+            if t != hb and in_loop[t] == li + 1 {
+                own = false
+            }
+        }
+    }
+    if own {
+        // the blocks back to the top, with the values r and q take there
+        int[] ways := []
+        int[] rw := []
+        int[] qw := []
+        for x in latches {
+            st := step_at_end(f, x, r, q, sr, sq, cdiv, need_q)
+            ways.extend(st.ways)
+            rw.extend(st.rs)
+            qw.extend(st.qs)
+        }
+        add_top_phis(f, hb, pre, need_q, r, q, r0, q0, rn, qn, ways, rw, qw)
+        return true
+    }
+    // else right after the counter's step, the rest of the block moving to
+    // jb where the two ways meet
+    q1 := q
+    Inst[] at_step := []
+    if need_q and sq > 0 {
+        q1 = f.new_v()
+        at_step.add(i_bin(q1, OP_ADD, q, opd_i(sq)))
+    }
+    r1 := f.new_v()
+    at_step.add(i_bin(r1, OP_ADD, r, opd_i(sr)))
+    jb := f.new_block()
+    wb := f.new_block()
+    Inst[] head := []
+    Inst[] tail := []
+    for x in 0..f.blocks[sb].insts.len {
+        if x <= sk {
+            head.add(f.blocks[sb].insts[x])
+        } else {
+            tail.add(f.blocks[sb].insts[x])
+        }
+    }
+    head.extend(at_step)
+    f.blocks[jb].insts = tail
+    f.blocks[jb].term = f.blocks[sb].term
+    f.blocks[jb].term.succs_into(sb1)
+    // (a block met twice has nothing left to change the second time)
+    for t in sb1 {
+        for z in 0..f.blocks[t].preds.len {
+            if f.blocks[t].preds[z] == sb {
+                f.blocks[t].preds[z] = jb
+            }
+        }
+        for z in 0..f.blocks[t].phis.len {
+            for w in 0..f.blocks[t].phis[z].from.len {
+                if f.blocks[t].phis[z].from[w] == sb {
+                    f.blocks[t].phis[z].from[w] = jb
+                }
+            }
+        }
+    }
+    f.blocks[sb].insts = head
+    r2, q2, wrap := wrap_insts(f, r1, q1, sr, cdiv, need_q)
+    f.blocks[wb].insts = wrap
+    f.blocks[wb].term = t_jmp(jb)
+    f.blocks[wb].preds = [sb]
+    f.blocks[jb].preds = [sb, wb]
+    f.blocks[jb].phis.add(Phi(d = rn, from = [sb, wb], vals = [r1, r2]))
+    if need_q {
+        f.blocks[jb].phis.add(Phi(d = qn, from = [sb, wb], vals = [q1, q2]))
+    }
+    f.blocks[sb].term = wrap_test(r1, sr, cdiv, jb, wb)
+    add_top_phis(f, hb, pre, need_q, r, q, r0, q0, rn, qn, [], [], [])
+    return true
+}
+
+// The branch on the stepped remainder r1: on to dest, or to wrap when it
+// reached the divisor.
+priv fn wrap_test(int r1, int.long sr, int.long cdiv, int dest, int wrap) -> Term {
+    br := t_br(CC_L, r1, opd_i(cdiv), dest, wrap)
+    br.w32 = cdiv - 1 + sr <= DC_TOP
+    return br
+}
+
+// What the wrap does: r back under the divisor, q one more.
+priv fn wrap_insts(mut LFunc f, int r1, int q1, int.long sr, int.long cdiv, bool need_q) -> (int, int, Inst[]) {
+    r2 := f.new_v()
+    Inst[] wrap := []
+    if sr == 1 {
+        wrap.add(i_const(r2, 0))
+    } else {
+        wrap.add(i_bin(r2, OP_SUB, r1, opd_i(cdiv)))
+    }
+    q2 := q1
+    if need_q {
+        q2 = f.new_v()
+        wrap.add(i_bin(q2, OP_ADD, q1, opd_i(1)))
+    }
+    return r2, q2, wrap
+}
+
+struct StepWays {
+    int[] ways
+    int[] rs
+    int[] qs
+}
+
+// Block x (a way back to the top) steps r and q at its end: it ends in
+// the wrap test, and two new blocks take its jump, one after the wrap.
+priv fn step_at_end(mut LFunc f, int x, int r, int q, int.long sr, int.long sq, int.long cdiv, bool need_q) -> StepWays {
+    int[] sb1 := []
+    q1 := q
+    if need_q and sq > 0 {
+        q1 = f.new_v()
+        f.blocks[x].insts.add(i_bin(q1, OP_ADD, q, opd_i(sq)))
+    }
+    r1 := f.new_v()
+    f.blocks[x].insts.add(i_bin(r1, OP_ADD, r, opd_i(sr)))
+    r2, q2, wrap := wrap_insts(f, r1, q1, sr, cdiv, need_q)
+    jb := f.new_block()
+    wb := f.new_block()
+    tm := f.blocks[x].term
+    f.blocks[jb].term = tm
+    f.blocks[wb].term = tm
+    f.blocks[jb].preds = [x]
+    f.blocks[wb].preds = [x]
+    f.blocks[wb].insts = wrap
+    tm.succs_into(sb1)
+    // (a block met twice has nothing left to change the second time)
+    for t in sb1 {
+        ways := 0
+        for z in 0..f.blocks[t].preds.len {
+            if f.blocks[t].preds[z] == x {
+                f.blocks[t].preds[z] = jb
+                ways += 1
+            }
+        }
+        for w in 0..ways {
+            f.blocks[t].preds.add(wb)
+        }
+        for z in 0..f.blocks[t].phis.len {
+            nf := f.blocks[t].phis[z].from.len
+            for w in 0..nf {
+                if f.blocks[t].phis[z].from[w] == x {
+                    f.blocks[t].phis[z].from[w] = jb
+                    f.blocks[t].phis[z].from.add(wb)
+                    f.blocks[t].phis[z].vals.add(f.blocks[t].phis[z].vals[w])
+                }
+            }
+        }
+    }
+    f.blocks[x].term = wrap_test(r1, sr, cdiv, jb, wb)
+    return StepWays(ways = [jb, wb], rs = [r1, r2], qs = [q1, q2])
+}
+
+// The phis at the top for r and q: the start from before the loop, from
+// the ways listed what they say, from the others rn and qn.
+priv fn add_top_phis(mut LFunc f, int hb, int pre, bool need_q, int r, int q, int r0, int q0, int rn, int qn, int[] ways, int[] rw, int[] qw) {
+    int[] rv := []
+    int[] qv := []
+    for x in f.blocks[hb].preds {
+        rx := rn
+        qx := qn
+        if x == pre {
+            rx = r0
+            qx = q0
+        }
+        for k in 0..ways.len {
+            if ways[k] == x {
+                rx = rw[k]
+                qx = qw[k]
+            }
+        }
+        rv.add(rx)
+        qv.add(qx)
+    }
+    f.blocks[hb].phis.add(Phi(d = r, from = f.blocks[hb].preds, vals = rv))
+    if need_q {
+        f.blocks[hb].phis.add(Phi(d = q, from = f.blocks[hb].preds, vals = qv))
+    }
+}

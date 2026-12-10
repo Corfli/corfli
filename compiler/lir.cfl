@@ -1,0 +1,922 @@
+// Low-level IR: SSA values in basic blocks of three-address instructions,
+// close to the machine (lir.rs). An instruction is one flat struct here
+// (its kind and every field any kind uses), so passes change operands in
+// place; the text form (lfunc_dump) is the one lir.rs prints.
+include rt.cfl
+
+// ---------- operations ----------
+
+// two values in, one out (Op2)
+const OP_ADD := 0
+const OP_SUB := 1
+const OP_MUL := 2
+const OP_AND := 3
+const OP_OR := 4
+const OP_XOR := 5
+const OP_SHL := 6
+const OP_SHR := 7
+const OP_SAR := 8
+const OP_SDIV := 9
+const OP_SREM := 10
+const OP_UDIV := 11
+const OP_UREM := 12
+const OP_SDIV32 := 13
+const OP_SREM32 := 14
+const OP_UDIV32 := 15
+const OP_UREM32 := 16
+const OP_ROR := 17
+const OP_ROR32 := 18
+const OP_MULHIS := 19
+const OP_MULHIU := 20
+const OP_FADD := 21
+const OP_FSUB := 22
+const OP_FMUL := 23
+const OP_FDIV := 24
+
+fn op2_name(int op) -> string {
+    string[] n := ["Add", "Sub", "Mul", "And", "Or", "Xor", "Shl", "Shr", "Sar", "SDiv", "SRem", "UDiv", "URem", "SDiv32", "SRem32", "UDiv32", "URem32", "Ror", "Ror32", "MulHiS", "MulHiU", "FAdd", "FSub", "FMul", "FDiv"]
+    return n[op]
+}
+
+fn op2_commutes(int op) -> bool {
+    return op == OP_ADD or op == OP_MUL or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_MULHIS or op == OP_MULHIU or op == OP_FADD or op == OP_FMUL
+}
+
+// one value in (Op1)
+const U_NEG := 0
+const U_NOT := 1
+const U_SX16 := 2
+const U_SX32 := 3
+const U_ZX8 := 4
+const U_ZX16 := 5
+const U_ZX32 := 6
+const U_I2F := 7
+const U_F2I := 8
+const U_FSQRT := 9
+
+fn op1_name(int op) -> string {
+    string[] n := ["Neg", "Not", "Sx16", "Sx32", "Zx8", "Zx16", "Zx32", "I2F", "F2I", "FSqrt"]
+    return n[op]
+}
+
+// conditions, numbered as x86 numbers them (x86.rs Cc)
+const CC_O := 0
+const CC_NO := 1
+const CC_B := 2
+const CC_AE := 3
+const CC_E := 4
+const CC_NE := 5
+const CC_BE := 6
+const CC_A := 7
+const CC_S := 8
+const CC_NS := 9
+const CC_P := 10
+const CC_NP := 11
+const CC_L := 12
+const CC_GE := 13
+const CC_LE := 14
+const CC_G := 15
+
+fn cc_name(int cc) -> string {
+    string[] n := ["O", "No", "B", "Ae", "E", "Ne", "Be", "A", "S", "Ns", "P", "Np", "L", "Ge", "Le", "G"]
+    return n[cc]
+}
+
+// the opposite condition (opt.rs invert): x86 pairs them up
+fn cc_invert(int cc) -> int {
+    return cc ^ 1
+}
+
+// ---------- operands and addresses ----------
+
+// A value, or a constant.
+struct Opd {
+    bool is_v
+    int v
+    int.long i
+}
+
+// The same 64 bits read as a signed number (no range check: a double's
+// bits, a constant past int.long's top).
+fn i64_of(unsigned int.long u) -> int.long {
+    return wrap_add(wrap_mul(int.long(u >> 1), 2), int.long(u & 1))
+}
+
+fn opd_v(int v) -> Opd {
+    return Opd(is_v = true, v = v)
+}
+
+fn opd_i(int.long i) -> Opd {
+    return Opd(i = i)
+}
+
+fn opd_text(Opd o) -> string {
+    if o.is_v {
+        return "V({o.v})"
+    }
+    return "I({o.i})"
+}
+
+// where code or data is (x86.rs Target)
+const TG_LABEL := 0
+const TG_DATA := 1
+const TG_IMPORT := 2
+const TG_BSS := 3
+
+// what an address starts from (lir.rs Base)
+const A_SLOT := 0
+const A_RIP := 1
+const A_VAL := 2
+const A_IDX := 3
+
+// LOCAL: a literal or named memory asked for while lowering, numbered in
+// the function's own list until they're given out (lower.rs resolve)
+const TG_LOCAL := 0x80000000
+
+// slot: x = the frame slot. rip: x = the target's kind, t = its number.
+// val: x = the value. idx: x = the value, y = the index, scale.
+struct Addr {
+    int base
+    int x
+    int y
+    int scale
+    int.long t
+    int disp
+}
+
+fn addr_slot(int s) -> Addr {
+    return Addr(base = A_SLOT, x = s)
+}
+
+fn addr_rip(int kind, int.long t, int disp) -> Addr {
+    return Addr(base = A_RIP, x = kind, t = t, disp = disp)
+}
+
+fn addr_val(int v, int disp) -> Addr {
+    return Addr(base = A_VAL, x = v, disp = disp)
+}
+
+fn addr_idx(int v, int i, int scale, int disp) -> Addr {
+    return Addr(base = A_IDX, x = v, y = i, scale = scale, disp = disp)
+}
+
+fn Addr.plus(self, int d) -> Addr {
+    a := self
+    a.disp += d
+    return a
+}
+
+fn Addr.same(self, Addr o) -> bool {
+    if self.base != o.base or self.disp != o.disp {
+        return false
+    }
+    if self.base == A_SLOT or self.base == A_VAL {
+        return self.x == o.x
+    }
+    if self.base == A_RIP {
+        return self.x == o.x and self.t == o.t
+    }
+    return self.x == o.x and self.y == o.y and self.scale == o.scale
+}
+
+fn target_text(int kind, int.long t) -> string {
+    if kind == TG_LABEL {
+        return "Label(Label({t}))"
+    }
+    if kind == TG_DATA {
+        return "Data({t})"
+    }
+    if kind == TG_IMPORT {
+        return "Import({t})"
+    }
+    return "Bss({t})"
+}
+
+fn addr_text(Addr a) -> string {
+    b := ""
+    if a.base == A_SLOT {
+        b = "Slot({a.x})"
+    } else if a.base == A_RIP {
+        b = "Rip({target_text(a.x, a.t)})"
+    } else if a.base == A_VAL {
+        b = "Val({a.x})"
+    } else {
+        b = "Idx({a.x}, {a.y}, {a.scale})"
+    }
+    return "Addr \{ base: {b}, disp: {a.disp} \}"
+}
+
+// ---------- runtime routines ----------
+
+fn rt_of(int kind, int a, int b) -> int.long {
+    return int.long(kind) << 48 | int.long(a) << 16 | int.long(b)
+}
+
+fn rt(int kind) -> int.long {
+    return int.long(kind) << 48
+}
+
+fn rt_kind(int.long r) -> int {
+    return int(r >> 48)
+}
+
+fn rt_a(int.long r) -> int {
+    return int(r >> 16 & 0xFFFFFFFF)
+}
+
+fn rt_b(int.long r) -> int {
+    return int(r & 0xFFFF)
+}
+
+// A routine as Rust's Debug prints it: `SbInt`, `ListRepeat(1)`,
+// `ListSort(4, true)`.
+fn rt_text(int.long r, string[] names, string[] shapes) -> string {
+    k := rt_kind(r)
+    shape := shapes[k]
+    if shape == "" {
+        return names[k]
+    }
+    a := "{rt_a(r)}"
+    if shape.len == 1 {
+        return "{names[k]}({a})"
+    }
+    b := "{rt_b(r)}"
+    if shape[1] == 'b' {
+        b = "{rt_b(r) != 0}"
+    }
+    return "{names[k]}({a}, {b})"
+}
+
+// ---------- instructions ----------
+
+const I_PARAM := 0
+const I_CONST := 1
+const I_COPY := 2
+const I_BIN := 3
+const I_UN := 4
+const I_CMP := 5
+const I_FCMP := 6
+const I_LOAD := 7
+const I_STORE := 8
+const I_LOADN := 9
+const I_STOREN := 10
+const I_LEA := 11
+const I_CALL := 12
+const I_TRAP := 13
+const I_PARCOPY := 14
+const I_VLOAD2 := 15
+const I_VADD := 16
+const I_VZERO := 17
+const I_VSUM := 18
+const I_VLOADF := 19
+const I_VSTOREF := 20
+const I_VBINF := 21
+const I_VSPLATF := 22
+const I_VPACKF := 23
+const I_VLO := 24
+const I_VHI := 25
+
+// who a call calls
+const CK_FN := 0
+const CK_RT := 1
+const CK_SPAWN := 2
+const CK_THREAD := 3
+
+// One instruction: `op` says which, and so which fields mean something.
+//   param: d, msg = the argument word's number
+//   const: d, imm
+//   copy, un (sub = Op1): d, a
+//   bin (sub = Op2), cmp (sub = cc, flag = w32): d, a, b
+//   fcmp (sub = cc): d, a, b (b.v)
+//   load, lea: d, addr; loadn: d, addr, w, flag = signed
+//   store: addr, b; storen: addr, a = the value, w
+//   call: rets, ck and cf (a function, or a packed routine), args
+//   trap (sub = cc, flag = w32, msg = its stub): a, b
+//   parcopy: dsts[k] = args[k], all at once
+//   vload2: d, addr, w, flag = signed; vadd, vbinf (sub = Op2): d, a, b.v
+//   vzero: d; vsum, vsplatf, vlo, vhi: d, a; vloadf: d, addr
+//   vstoref: addr, a; vpackf: d, a = lo, b.v = hi
+struct Inst {
+    int op
+    int d
+    int sub
+    int a
+    Opd b
+    int.long imm
+    Addr addr
+    int w
+    bool flag
+    int msg
+    int ck
+    int.long cf
+    int[] rets
+    int[] args
+    int[] dsts
+}
+
+fn i_const(int d, int.long v) -> Inst {
+    return Inst(op = I_CONST, d = d, imm = v)
+}
+
+fn i_copy(int d, int a) -> Inst {
+    return Inst(op = I_COPY, d = d, a = a)
+}
+
+fn i_bin(int d, int op, int a, Opd b) -> Inst {
+    return Inst(op = I_BIN, d = d, sub = op, a = a, b = b)
+}
+
+fn i_un(int d, int op, int a) -> Inst {
+    return Inst(op = I_UN, d = d, sub = op, a = a)
+}
+
+fn i_cmp(int d, int cc, int a, Opd b) -> Inst {
+    return Inst(op = I_CMP, d = d, sub = cc, a = a, b = b)
+}
+
+fn i_fcmp(int d, int cc, int a, int b) -> Inst {
+    return Inst(op = I_FCMP, d = d, sub = cc, a = a, b = opd_v(b))
+}
+
+fn i_load(int d, Addr a) -> Inst {
+    return Inst(op = I_LOAD, d = d, addr = a)
+}
+
+fn i_store(Addr a, Opd v) -> Inst {
+    return Inst(op = I_STORE, d = -1, addr = a, b = v)
+}
+
+fn i_loadn(int d, Addr a, int w, bool signed) -> Inst {
+    return Inst(op = I_LOADN, d = d, addr = a, w = w, flag = signed)
+}
+
+fn i_storen(Addr a, int v, int w) -> Inst {
+    return Inst(op = I_STOREN, d = -1, addr = a, a = v, w = w)
+}
+
+fn i_lea(int d, Addr a) -> Inst {
+    return Inst(op = I_LEA, d = d, addr = a)
+}
+
+fn i_trap(int cc, int a, Opd b, int msg) -> Inst {
+    return Inst(op = I_TRAP, d = -1, sub = cc, a = a, b = b, msg = msg)
+}
+
+fn i_call(int[] rets, int ck, int.long cf, int[] args) -> Inst {
+    return Inst(op = I_CALL, d = -1, ck = ck, cf = cf, rets = rets, args = args)
+}
+
+// What the instruction reads, in order.
+fn Inst.uses(self) -> int[] {
+    int[] out := []
+    op := self.op
+    if op == I_PARAM or op == I_CONST or op == I_VZERO {
+        return out
+    }
+    if op == I_COPY or op == I_UN or op == I_VSUM or op == I_VSPLATF or op == I_VLO or op == I_VHI {
+        out.add(self.a)
+        return out
+    }
+    if op == I_BIN or op == I_CMP or op == I_TRAP {
+        out.add(self.a)
+        if self.b.is_v {
+            out.add(self.b.v)
+        }
+        return out
+    }
+    if op == I_LOAD or op == I_LOADN or op == I_LEA or op == I_VLOAD2 or op == I_VLOADF {
+        addr_uses(self.addr, out)
+        return out
+    }
+    if op == I_STORE {
+        addr_uses(self.addr, out)
+        if self.b.is_v {
+            out.add(self.b.v)
+        }
+        return out
+    }
+    if op == I_STOREN or op == I_VSTOREF {
+        addr_uses(self.addr, out)
+        out.add(self.a)
+        return out
+    }
+    if op == I_CALL or op == I_PARCOPY {
+        return self.args
+    }
+    // fcmp, vadd, vbinf, vpackf
+    out.add(self.a)
+    out.add(self.b.v)
+    return out
+}
+
+fn addr_uses(Addr a, mut int[] out) {
+    if a.base == A_VAL {
+        out.add(a.x)
+    } else if a.base == A_IDX {
+        out.add(a.x)
+        out.add(a.y)
+    }
+}
+
+// What the instruction makes.
+fn Inst.defs(self) -> int[] {
+    if self.op == I_CALL {
+        return self.rets
+    }
+    if self.op == I_PARCOPY {
+        return self.dsts
+    }
+    int[] out := []
+    if self.d >= 0 and !(self.op == I_STORE or self.op == I_STOREN or self.op == I_TRAP or self.op == I_VSTOREF) {
+        out.add(self.d)
+    }
+    return out
+}
+
+fn Inst.has_addr(self) -> bool {
+    op := self.op
+    return op == I_LOAD or op == I_LOADN or op == I_STORE or op == I_STOREN or op == I_LEA or op == I_VLOAD2 or op == I_VLOADF or op == I_VSTOREF
+}
+
+// No effect besides its result (so it can go if the result is unused).
+fn Inst.is_pure(self) -> bool {
+    op := self.op
+    return op == I_CONST or op == I_COPY or op == I_BIN or op == I_UN or op == I_CMP or op == I_FCMP or op == I_LOAD or op == I_LOADN or op == I_LEA
+}
+
+// Every value read becomes map[it] (values past the map's end stay).
+fn Inst.remap(mut self, int[] map) {
+    op := self.op
+    if op == I_PARAM or op == I_CONST or op == I_VZERO {
+        return
+    }
+    if op == I_CALL or op == I_PARCOPY {
+        for k in 0..self.args.len {
+            u := self.args[k]
+            if u < map.len {
+                self.args[k] = map[u]
+            }
+        }
+        return
+    }
+    if self.has_addr() {
+        if self.addr.base == A_VAL or self.addr.base == A_IDX {
+            if self.addr.x < map.len {
+                self.addr.x = map[self.addr.x]
+            }
+        }
+        if self.addr.base == A_IDX and self.addr.y < map.len {
+            self.addr.y = map[self.addr.y]
+        }
+        if op == I_STORE {
+            if self.b.is_v and self.b.v < map.len {
+                self.b.v = map[self.b.v]
+            }
+        } else if (op == I_STOREN or op == I_VSTOREF) and self.a < map.len {
+            self.a = map[self.a]
+        }
+        return
+    }
+    if self.a < map.len {
+        self.a = map[self.a]
+    }
+    if self.b.is_v and self.b.v < map.len {
+        self.b.v = map[self.b.v]
+    }
+}
+
+// ---------- block ends ----------
+
+const TM_OPEN := 0
+const TM_JMP := 1
+const TM_BR := 2
+const TM_RET := 3
+const TM_TABLE := 4
+const TM_EXIT := 5
+const TM_UNREACHABLE := 6
+
+//   jmp: t.  br: (a cc b) ? t : f, w32.  ret: vals.  exit: v.
+//   table: v - lo indexes vals (the targets), anything else goes to other
+struct Term {
+    int kind
+    int cc
+    int a
+    Opd b
+    int t
+    int f
+    bool w32
+    int[] vals
+    int.long lo
+    int other
+    int v
+}
+
+fn t_jmp(int b) -> Term {
+    return Term(kind = TM_JMP, t = b)
+}
+
+fn t_br(int cc, int a, Opd b, int t, int f) -> Term {
+    return Term(kind = TM_BR, cc = cc, a = a, b = b, t = t, f = f)
+}
+
+fn t_ret(int[] vals) -> Term {
+    return Term(kind = TM_RET, vals = vals)
+}
+
+fn t_exit(int v) -> Term {
+    return Term(kind = TM_EXIT, v = v)
+}
+
+fn Term.succs(self) -> int[] {
+    int[] out := []
+    if self.kind == TM_JMP {
+        out.add(self.t)
+    } else if self.kind == TM_BR {
+        out.add(self.t)
+        out.add(self.f)
+    } else if self.kind == TM_TABLE {
+        out = self.vals
+        out.add(self.other)
+    }
+    return out
+}
+
+fn Term.uses(self) -> int[] {
+    int[] out := []
+    if self.kind == TM_BR {
+        out.add(self.a)
+        if self.b.is_v {
+            out.add(self.b.v)
+        }
+    } else if self.kind == TM_RET {
+        return self.vals
+    } else if self.kind == TM_TABLE or self.kind == TM_EXIT {
+        out.add(self.v)
+    }
+    return out
+}
+
+// The same lists written into a list the caller keeps (cleared first): the
+// passes walk every instruction many times, and a fresh list each time was
+// most of what they asked the allocator for.
+fn Inst.uses_into(self, mut int[] out) {
+    out.clear()
+    // (a switch: one jump through a table instead of a test per op; the
+    // passes call this for every instruction many times)
+    switch self.op {
+        case I_PARAM, I_CONST, I_VZERO:
+        case I_COPY, I_UN, I_VSUM, I_VSPLATF, I_VLO, I_VHI: out.add(self.a)
+        case I_BIN, I_CMP, I_TRAP:
+            out.add(self.a)
+            if self.b.is_v {
+                out.add(self.b.v)
+            }
+        case I_LOAD, I_LOADN, I_LEA, I_VLOAD2, I_VLOADF: addr_uses(self.addr, out)
+        case I_STORE:
+            addr_uses(self.addr, out)
+            if self.b.is_v {
+                out.add(self.b.v)
+            }
+        case I_STOREN, I_VSTOREF:
+            addr_uses(self.addr, out)
+            out.add(self.a)
+        case I_CALL, I_PARCOPY:
+            for x in self.args {
+                out.add(x)
+            }
+        default:
+            out.add(self.a)
+            out.add(self.b.v)
+    }
+}
+
+fn Inst.defs_into(self, mut int[] out) {
+    out.clear()
+    if self.op == I_CALL {
+        for x in self.rets {
+            out.add(x)
+        }
+    } else if self.op == I_PARCOPY {
+        for x in self.dsts {
+            out.add(x)
+        }
+    } else if self.d >= 0 and !(self.op == I_STORE or self.op == I_STOREN or self.op == I_TRAP or self.op == I_VSTOREF) {
+        out.add(self.d)
+    }
+}
+
+fn Term.succs_into(self, mut int[] out) {
+    out.clear()
+    if self.kind == TM_JMP {
+        out.add(self.t)
+    } else if self.kind == TM_BR {
+        out.add(self.t)
+        out.add(self.f)
+    } else if self.kind == TM_TABLE {
+        for x in self.vals {
+            out.add(x)
+        }
+        out.add(self.other)
+    }
+}
+
+fn Term.uses_into(self, mut int[] out) {
+    out.clear()
+    if self.kind == TM_BR {
+        out.add(self.a)
+        if self.b.is_v {
+            out.add(self.b.v)
+        }
+    } else if self.kind == TM_RET {
+        for x in self.vals {
+            out.add(x)
+        }
+    } else if self.kind == TM_TABLE or self.kind == TM_EXIT {
+        out.add(self.v)
+    }
+}
+
+fn Term.remap(mut self, int[] map) {
+    if self.kind == TM_BR {
+        if self.a < map.len {
+            self.a = map[self.a]
+        }
+        if self.b.is_v and self.b.v < map.len {
+            self.b.v = map[self.b.v]
+        }
+    } else if self.kind == TM_RET {
+        for k in 0..self.vals.len {
+            u := self.vals[k]
+            if u < map.len {
+                self.vals[k] = map[u]
+            }
+        }
+    } else if self.kind == TM_TABLE or self.kind == TM_EXIT {
+        if self.v < map.len {
+            self.v = map[self.v]
+        }
+    }
+}
+
+// Every way out of the block that goes to `from` goes to `to` instead.
+fn Term.retarget(mut self, int from, int dest) {
+    if self.kind == TM_JMP or self.kind == TM_BR {
+        if self.t == from {
+            self.t = dest
+        }
+        if self.kind == TM_BR and self.f == from {
+            self.f = dest
+        }
+    } else if self.kind == TM_TABLE {
+        for k in 0..self.vals.len {
+            if self.vals[k] == from {
+                self.vals[k] = dest
+            }
+        }
+        if self.other == from {
+            self.other = dest
+        }
+    }
+}
+
+fn int_list_text(int[] xs) -> string {
+    return "[" + [("{x}") for x in xs].join(", ") + "]"
+}
+
+fn term_text(Term t) -> string {
+    k := t.kind
+    if k == TM_OPEN {
+        return "Open"
+    }
+    if k == TM_JMP {
+        return "Jmp({t.t})"
+    }
+    if k == TM_BR {
+        return "Br \{ cc: {cc_name(t.cc)}, a: {t.a}, b: {opd_text(t.b)}, t: {t.t}, f: {t.f}, w32: {t.w32} \}"
+    }
+    if k == TM_RET {
+        return "Ret({int_list_text(t.vals)})"
+    }
+    if k == TM_TABLE {
+        return "Table \{ v: {t.v}, lo: {t.lo}, targets: {int_list_text(t.vals)}, other: {t.other} \}"
+    }
+    if k == TM_EXIT {
+        return "Exit({t.v})"
+    }
+    return "Unreachable"
+}
+
+// ---------- blocks and functions ----------
+
+struct Phi {
+    int d
+    // (from block, value) for each way in
+    int[] from
+    int[] vals
+}
+
+struct LBlock {
+    Phi[] phis
+    Inst[] insts
+    Term term
+    int[] preds
+}
+
+// Takes out the instructions marked in gone (n of them): a few are taken
+// out where they are, so the rest aren't copied; many, into a new list.
+fn LBlock.drop(mut self, bool[] gone, int n) {
+    if n == 0 {
+        return
+    }
+    if n <= 8 {
+        k := self.insts.len - 1
+        while k >= 0 {
+            if gone[k] {
+                self.insts.remove(k)
+            }
+            k -= 1
+        }
+        return
+    }
+    Inst[] kept := []
+    for k, i in self.insts {
+        if !gone[k] {
+            kept.add(i)
+        }
+    }
+    self.insts = kept
+}
+
+// What a trap writes when it stops the program: the whole message (with
+// its place), or for an index error the place, after the two numbers.
+struct Stub {
+    bool index
+    string text
+}
+
+struct LFunc {
+    LBlock[] blocks
+    int nv
+    // size in 8-byte words of each frame slot
+    int[] slots
+    Stub[] stubs
+    int param_words
+    // parameter words that always hold a value in int's range
+    bool[] param_small
+    // values whose upper 32 bits nothing reads (narrow fills it in)
+    bool[] low32
+    // values known to stay in int's range: adds and subtracts the
+    // branches before them showed can't wrap (narrow's unwrappable), and
+    // ones whose bounds are under 2^31 (read by the 32-bit x86 backend)
+    bool[] sx_ok
+    // the hidden function behind a `try` (never copied into its caller)
+    bool catch
+    // the program has no `try`
+    bool no_try
+    // divisions simplify leaves as they are for now (hold_divides)
+    bool[] hold
+}
+
+fn LFunc.new_v(mut self) -> int {
+    self.nv += 1
+    return self.nv - 1
+}
+
+fn LFunc.new_block(mut self) -> int {
+    self.blocks.add(LBlock())
+    return self.blocks.len - 1
+}
+
+fn LFunc.slot(mut self, int words) -> int {
+    self.slots.add(max(words, 1))
+    return self.slots.len - 1
+}
+
+priv fn quoted(string[] xs) -> string {
+    return "[" + [("\"{x}\"") for x in xs].join(", ") + "]"
+}
+
+// The text form of a function (lir.rs dump, without registers).
+fn lfunc_dump(LFunc f, string name, string[] rnames, string[] rshapes) -> string {
+    string[] out := ["fn {name}:"]
+    for bi, b in f.blocks {
+        if b.term.kind == TM_UNREACHABLE and b.insts.len == 0 and b.preds.len == 0 {
+            continue
+        }
+        out.add(" b{bi} preds {int_list_text(b.preds)}")
+        for ph in b.phis {
+            string[] args := []
+            for k in 0..ph.from.len {
+                args.add("b{ph.from[k]}:v{ph.vals[k]}")
+            }
+            out.add("   v{ph.d} = phi {quoted(args)}")
+        }
+        for i in b.insts {
+            ds := [("v{x}") for x in i.defs()].join(",")
+            us := [("v{x}") for x in i.uses()].join(",")
+            out.add("   {ds} = {inst_kind_text(i, rnames, rshapes)} ({us})")
+        }
+        out.add("   -> {term_text(b.term)} uses {quoted([("v{x}") for x in b.term.uses()])}")
+    }
+    return out.join("\n") + "\n"
+}
+
+priv fn bits_text(bool signed, int w) -> string {
+    if signed {
+        return "s{w * 8}"
+    }
+    return "u{w * 8}"
+}
+
+fn inst_kind_text(Inst i, string[] rnames, string[] rshapes) -> string {
+    op := i.op
+    w32 := ""
+    if i.flag {
+        w32 = "32"
+    }
+    if op == I_PARAM {
+        return "param {i.msg}"
+    }
+    if op == I_CONST {
+        return "const {i.imm}"
+    }
+    if op == I_COPY {
+        return "copy"
+    }
+    if op == I_BIN {
+        return "{op2_name(i.sub)} {opd_text(i.b)}"
+    }
+    if op == I_UN {
+        return op1_name(i.sub)
+    }
+    if op == I_CMP {
+        return "cmp{w32} {cc_name(i.sub)} {opd_text(i.b)}"
+    }
+    if op == I_FCMP {
+        return "fcmp {cc_name(i.sub)}"
+    }
+    if op == I_LOAD {
+        return "load {addr_text(i.addr)}"
+    }
+    if op == I_STORE {
+        return "store {addr_text(i.addr)} {opd_text(i.b)}"
+    }
+    if op == I_LOADN {
+        return "load{bits_text(i.flag, i.w)} {addr_text(i.addr)}"
+    }
+    if op == I_STOREN {
+        return "store{i.w * 8} {addr_text(i.addr)}"
+    }
+    if op == I_LEA {
+        return "lea {addr_text(i.addr)}"
+    }
+    if op == I_CALL {
+        if i.ck == CK_FN {
+            return "call Fn({i.cf})"
+        }
+        if i.ck == CK_SPAWN {
+            return "call Spawn({i.cf})"
+        }
+        if i.ck == CK_THREAD {
+            return "call Thread({i.cf})"
+        }
+        return "call Rt({rt_text(i.cf, rnames, rshapes)})"
+    }
+    if op == I_TRAP {
+        return "trap{w32} {cc_name(i.sub)} {opd_text(i.b)} #{i.msg}"
+    }
+    if op == I_PARCOPY {
+        return "parcopy"
+    }
+    if op == I_VLOAD2 {
+        return "vload2 {bits_text(i.flag, i.w)} {addr_text(i.addr)}"
+    }
+    if op == I_VADD {
+        return "vadd"
+    }
+    if op == I_VZERO {
+        return "vzero"
+    }
+    if op == I_VSUM {
+        return "vsum"
+    }
+    if op == I_VLOADF {
+        return "vloadf {addr_text(i.addr)}"
+    }
+    if op == I_VSTOREF {
+        return "vstoref {addr_text(i.addr)}"
+    }
+    if op == I_VBINF {
+        return "v{op2_name(i.sub)}"
+    }
+    if op == I_VSPLATF {
+        return "vsplatf"
+    }
+    if op == I_VPACKF {
+        return "vpackf"
+    }
+    if op == I_VLO {
+        return "vlo"
+    }
+    return "vhi"
+}

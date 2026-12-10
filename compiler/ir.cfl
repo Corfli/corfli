@@ -1,0 +1,917 @@
+// Typed intermediate form: what the checker produces and codegen consumes.
+//
+// A type is one int (so it's compared, kept in lists and passed on like
+// any number): the plain types by number, the others a kind in the top
+// bits with a number below it.
+include diag.cfl
+include ast.cfl
+
+const T_I16 := 0
+const T_I32 := 1
+const T_I64 := 2
+const T_U8 := 3
+const T_U16 := 4
+const T_U32 := 5
+const T_U64 := 6
+const T_BOOL := 7
+const T_CHAR := 8
+const T_STR := 9
+const T_ADDR := 10
+const T_VOID := 11
+const T_NEVER := 12
+// A 64-bit floating-point number (IEEE double)
+const T_F64 := 13
+// A running `async fn` call or thread; the number says what it gives
+// back (see ty_pack) and which it is.
+const T_TASK := 0x10000000
+// A list; the number says of what: one of the eleven LIST_OF, then lists
+// of structs, of enums (from ENUM_LISTS) and of lists (from NESTED_LISTS;
+// see Types.list_of).
+const T_LIST := 0x20000000
+// A struct (a place in the program's struct table). Like a list it is one
+// pointer to its own heap block.
+const T_STRUCT := 0x30000000
+// An enum: the number of one of its values, 0 up
+const T_ENUM := 0x40000000
+const T_KIND := 0x70000000
+const T_NUM := 0x0FFFFFFF
+
+fn ty_task(int n) -> int {
+    return T_TASK | n
+}
+
+fn ty_list(int n) -> int {
+    return T_LIST | n
+}
+
+fn ty_struct(int id) -> int {
+    return T_STRUCT | id
+}
+
+fn ty_enum(int id) -> int {
+    return T_ENUM | id
+}
+
+// The number in a task, list, struct or enum type.
+fn ty_num(int t) -> int {
+    return t & T_NUM
+}
+
+fn ty_is_task(int t) -> bool {
+    return t & T_KIND == T_TASK
+}
+
+fn ty_is_list(int t) -> bool {
+    return t & T_KIND == T_LIST
+}
+
+fn ty_is_struct(int t) -> bool {
+    return t & T_KIND == T_STRUCT
+}
+
+fn ty_is_enum(int t) -> bool {
+    return t & T_KIND == T_ENUM
+}
+
+// What a list can hold: the list of type i (below LIST_COUNT) holds
+// LIST_OF i, which are the plain types in this order.
+const LIST_COUNT := 11
+
+fn list_of_plain(int i) -> int {
+    switch i {
+        case 0: return T_I16
+        case 1: return T_I32
+        case 2: return T_I64
+        case 3: return T_U8
+        case 4: return T_U16
+        case 5: return T_U32
+        case 6: return T_U64
+        case 7: return T_BOOL
+        case 8: return T_CHAR
+        case 9: return T_STR
+        default: return T_F64
+    }
+}
+
+// Which plain list holds this type (-1: none does).
+fn plain_list_of(int t) -> int {
+    for i in 0..LIST_COUNT {
+        if list_of_plain(i) == t {
+            return i
+        }
+    }
+    return -1
+}
+
+// Where lists of enums start among the list types.
+const ENUM_LISTS := 2048
+// Where lists of lists start: their item types (and names) are kept in
+// Types.nested, made as the checker meets them.
+const NESTED_LISTS := 2560
+
+// string[]
+const STR_LIST := 0x20000009
+// char[]
+const CHAR_LIST := 0x20000008
+
+// Bytes a value of type `t` takes as a list item.
+fn item_size(int t) -> int {
+    if t == T_STR {
+        return 16
+    }
+    if t == T_I64 or t == T_U64 or t == T_F64 or t == T_ADDR or ty_is_list(t) or ty_is_struct(t) or ty_is_task(t) {
+        return 8
+    }
+    if t == T_I32 or t == T_U32 or t == T_CHAR {
+        return 4
+    }
+    if t == T_I16 or t == T_U16 {
+        return 2
+    }
+    return 1
+}
+
+fn plain_list_name(int i) -> string {
+    switch i {
+        case 0: return "int.short[]"
+        case 1: return "int[]"
+        case 2: return "int.long[]"
+        case 3: return "byte[]"
+        case 4: return "unsigned int.short[]"
+        case 5: return "unsigned int[]"
+        case 6: return "unsigned int.long[]"
+        case 7: return "bool[]"
+        case 8: return "char[]"
+        case 9: return "string[]"
+        default: return "double[]"
+    }
+}
+
+// What a task gives back, packed into the low 16 bits of its number:
+// a struct (0x8000 | id), an enum (0x4000 | id), a list (0x2000 | its
+// number) or a plain type (its own number, 0 to 13).
+// In a task type's number: it's a thread's (thread f(...)).
+const THREAD := 0x10000
+// With THREAD: a list of threads (`thread int[]`). Like a task it can't
+// be copied or passed on; it can only grow, and `await` gives every
+// result at once.
+const THREADS := 0x20000
+
+fn ty_pack(int t) -> int {
+    if ty_is_struct(t) {
+        return 0x8000 | ty_num(t)
+    }
+    if ty_is_enum(t) {
+        return 0x4000 | ty_num(t)
+    }
+    if ty_is_list(t) {
+        return 0x2000 | ty_num(t)
+    }
+    if t >= 0 and t <= T_F64 {
+        return t
+    }
+    return T_NEVER
+}
+
+fn ty_unpack(int packed) -> int {
+    p := packed & 0xFFFF
+    if p & 0x8000 != 0 {
+        return ty_struct(p & 0x7FFF)
+    }
+    if p & 0x4000 != 0 {
+        return ty_enum(p & 0x3FFF)
+    }
+    if p & 0x2000 != 0 {
+        return ty_list(p & 0x1FFF)
+    }
+    return p
+}
+
+// The type of a task that gives back `t`.
+fn task_of(int t) -> int {
+    return ty_task(ty_pack(t))
+}
+
+// What a task gives back (never for other types).
+fn task_result(int t) -> int {
+    if ty_is_task(t) {
+        return ty_unpack(ty_num(t))
+    }
+    return T_NEVER
+}
+
+// The handle of a thread that gives back `t` (a task type with the THREAD
+// bit: awaited and checked like one).
+fn thread_of(int t) -> int {
+    return ty_task(ty_pack(t) | THREAD)
+}
+
+fn ty_is_thread(int t) -> bool {
+    return ty_is_task(t) and ty_num(t) & (THREAD | THREADS) == THREAD
+}
+
+// The type of a list of threads that give back `t`.
+fn threads_of(int t) -> int {
+    return ty_task(ty_pack(t) | THREAD | THREADS)
+}
+
+fn ty_is_threads(int t) -> bool {
+    return ty_is_task(t) and ty_num(t) & THREADS != 0
+}
+
+fn ty_is_int(int t) -> bool {
+    return t >= T_I16 and t <= T_U64
+}
+
+fn ty_is_signed(int t) -> bool {
+    return t == T_I16 or t == T_I32 or t == T_I64
+}
+
+fn ty_bits(int t) -> int {
+    if t == T_U8 or t == T_BOOL or ty_is_enum(t) {
+        return 8
+    }
+    if t == T_I16 or t == T_U16 {
+        return 16
+    }
+    if t == T_I32 or t == T_U32 or t == T_CHAR {
+        return 32
+    }
+    return 64
+}
+
+// 8-byte stack slots a value of this type takes.
+fn ty_slots(int t) -> int {
+    if t == T_STR {
+        return 2
+    }
+    if t == T_VOID or t == T_NEVER {
+        return 0
+    }
+    return 1
+}
+
+// An enum type: its name and its values' names.
+struct EnumDef {
+    string name
+    string[] members
+}
+
+struct FieldDef {
+    string name
+    int ty
+    int off
+}
+
+// One value of an enum that carries values: its name and the fields it
+// uses, in order.
+struct VariantDef {
+    string name
+    int[] fields
+}
+
+// A struct type: its fields and where they sit in its heap block.
+struct StructDef {
+    string name
+    FieldDef[] fields
+    // Bytes the block takes (a multiple of 8, at least 8).
+    int size
+    // An enum that carries values, kept as a struct (the first field says
+    // which value it is). Empty for a plain struct.
+    VariantDef[] variants
+    // 0 a struct of the program's, 1 a map, 2 several values together
+    int made
+}
+
+// A list of lists, or an optional (`int?`: a list of at most one, marked so).
+struct NestedDef {
+    int item
+    string name
+    bool optional
+}
+
+// The types of the program being compiled: its enums and structs, and
+// the types made as the checker meets them (lists of lists, optionals,
+// maps, several values together).
+struct Types {
+    EnumDef[] enums
+    StructDef[] structs
+    NestedDef[] nested
+    // a map: key type, value type, the struct that holds one
+    int[] map_keys
+    int[] map_values
+    int[] map_structs
+    // several values together: the struct, and each one's types as text
+    int[] tuple_structs
+    string[] tuple_keys
+    // Windows functions called with win(): their names, by number
+    string[] win_names
+}
+
+// The types as text that says which they are (for finding the same
+// several-values type again).
+fn tys_key(int[] tys) -> string {
+    return [("{t}") for t in tys].join(",")
+}
+
+fn Types.struct_name(self, int id) -> string {
+    return self.structs[id].name
+}
+
+// A type's name, as in messages.
+fn Types.name(self, int t) -> string {
+    if ty_is_struct(t) {
+        return self.structs[ty_num(t)].name
+    }
+    if ty_is_enum(t) {
+        return self.enums[ty_num(t)].name
+    }
+    if ty_is_task(t) {
+        n := ty_num(t)
+        inner := ty_unpack(n)
+        what := ""
+        if inner != T_VOID and inner != T_NEVER {
+            what = " {self.name(inner)}"
+        }
+        if n & THREADS != 0 {
+            return "thread{what}[]"
+        }
+        if n & THREAD != 0 {
+            return "thread{what}"
+        }
+        return "task{what}"
+    }
+    if ty_is_list(t) {
+        i := ty_num(t)
+        if i < LIST_COUNT {
+            return plain_list_name(i)
+        }
+        if i >= NESTED_LISTS {
+            return self.nested[i - NESTED_LISTS].name
+        }
+        if i >= ENUM_LISTS {
+            return "{self.enums[i - ENUM_LISTS].name}[]"
+        }
+        return "{self.structs[i - LIST_COUNT].name}[]"
+    }
+    switch t {
+        case 0: return "int.short"
+        case 1: return "int"
+        case 2: return "int.long"
+        case 3: return "byte"
+        case 4: return "unsigned int.short"
+        case 5: return "unsigned int"
+        case 6: return "unsigned int.long"
+        case 7: return "bool"
+        case 8: return "char"
+        case 9: return "string"
+        case 10: return "address"
+        case 11: return "nothing"
+        case 12: return "never"
+        default: return "double"
+    }
+}
+
+fn Types.is_opt(self, int t) -> bool {
+    return ty_is_list(t) and ty_num(t) >= NESTED_LISTS and self.nested[ty_num(t) - NESTED_LISTS].optional
+}
+
+// The list type (from NESTED_LISTS) of item t, optional or not, made
+// once; -1 if there's no room for another.
+fn Types.nested_of(mut self, int t, bool optional) -> int {
+    for i, n in self.nested {
+        if n.item == t and n.optional == optional {
+            return ty_list(NESTED_LISTS + i)
+        }
+    }
+    if NESTED_LISTS + self.nested.len >= 0x2000 {
+        return -1
+    }
+    name := "{self.name(t)}[]"
+    if optional {
+        name = "{self.name(t)}?"
+    }
+    self.nested.add(NestedDef(item = t, name = name, optional = optional))
+    return ty_list(NESTED_LISTS + self.nested.len - 1)
+}
+
+// The list type of `t` (-1: there can't be one). After the plain lists
+// come lists of structs (LIST_COUNT + the struct), then from ENUM_LISTS
+// lists of enums.
+fn Types.list_of(mut self, int t) -> int {
+    if ty_is_struct(t) {
+        if LIST_COUNT + ty_num(t) < ENUM_LISTS {
+            return ty_list(ty_num(t) + LIST_COUNT)
+        }
+        return -1
+    }
+    if ty_is_enum(t) {
+        if ENUM_LISTS + ty_num(t) < NESTED_LISTS {
+            return ty_list(ENUM_LISTS + ty_num(t))
+        }
+        return -1
+    }
+    if ty_is_list(t) {
+        return self.nested_of(t, false)
+    }
+    i := plain_list_of(t)
+    if i < 0 {
+        return -1
+    }
+    return ty_list(i)
+}
+
+// `t?`: maybe a t, or none (-1: there can't be one). It's a list of at
+// most one t (so it's copied, freed and compared like one), marked as
+// optional.
+fn Types.opt_of(mut self, int t) -> int {
+    if self.is_opt(t) or t == T_VOID or t == T_NEVER or t == T_ADDR or ty_is_task(t) {
+        return -1
+    }
+    return self.nested_of(t, true)
+}
+
+// What a list holds (never for other types).
+fn Types.elem(self, int t) -> int {
+    if ty_is_list(t) {
+        i := ty_num(t)
+        if i < LIST_COUNT {
+            return list_of_plain(i)
+        }
+        if i >= NESTED_LISTS {
+            return self.nested[i - NESTED_LISTS].item
+        }
+        if i >= ENUM_LISTS {
+            return ty_enum(i - ENUM_LISTS)
+        }
+        return ty_struct(i - LIST_COUNT)
+    }
+    if ty_is_task(t) and ty_num(t) & THREADS != 0 {
+        return ty_task(ty_num(t) & ~THREADS)
+    }
+    return T_NEVER
+}
+
+// A list of enums: which enum (-1: it isn't one).
+fn Types.enum_items(self, int t) -> int {
+    e := self.elem(t)
+    if ty_is_list(t) and ty_is_enum(e) {
+        return ty_num(e)
+    }
+    return -1
+}
+
+// A list of lists: the lists it holds (-1: it isn't one).
+fn Types.list_items(self, int t) -> int {
+    e := self.elem(t)
+    if ty_is_list(t) and ty_is_list(e) and !self.is_opt(t) {
+        return e
+    }
+    return -1
+}
+
+// A list of structs: which struct (-1: it isn't one).
+fn Types.struct_items(self, int t) -> int {
+    e := self.elem(t)
+    if ty_is_list(t) and ty_is_struct(e) {
+        return ty_num(e)
+    }
+    return -1
+}
+
+// Bytes one item of a list takes (lists are packed: a byte[] item is one
+// byte).
+fn Types.elem_size(self, int t) -> int {
+    return item_size(self.elem(t))
+}
+
+// Where each field of a struct goes: the widest first, so nothing is
+// wasted between them. Gives the block's size.
+fn place_fields(mut FieldDef[] fields) -> int {
+    off := 0
+    for width in [8, 4, 2, 1] {
+        for i in 0..fields.len {
+            if min(item_size(fields[i].ty), 8) == width {
+                fields[i].off = off
+                off += item_size(fields[i].ty)
+            }
+        }
+    }
+    return max((off + 7) & ~7, 8)
+}
+
+// Several values together, `(int, string)`: what `return a, b` gives
+// back. Kept as a struct with a field for each (named 0, 1...). -1 if
+// these can't go together.
+fn Types.tuple_of(mut self, int[] tys) -> int {
+    key := tys_key(tys)
+    for i, k in self.tuple_keys {
+        if k == key {
+            return ty_struct(self.tuple_structs[i])
+        }
+    }
+    for t in tys {
+        if t == T_VOID or t == T_NEVER or ty_is_task(t) {
+            return -1
+        }
+    }
+    name := "({[self.name(t) for t in tys].join(", ")})"
+    FieldDef[] fields := []
+    for i, t in tys {
+        fields.add(FieldDef(name = "{i}", ty = t))
+    }
+    size := place_fields(fields)
+    self.structs.add(StructDef(name = name, fields = fields, size = size, made = 2))
+    self.tuple_structs.add(self.structs.len - 1)
+    self.tuple_keys.add(key)
+    return ty_struct(self.structs.len - 1)
+}
+
+fn Types.is_tuple(self, int id) -> bool {
+    return self.structs[id].made == 2
+}
+
+// `V[K]`: the map type from K to V, made the first time it's asked for
+// (-1: there can't be one). A map is a struct with three lists: its keys
+// and its values in the order they were added, and a hash table of where
+// each key is.
+fn Types.map_of(mut self, int k, int v) -> int {
+    for i in 0..self.map_structs.len {
+        if self.map_keys[i] == k and self.map_values[i] == v {
+            return ty_struct(self.map_structs[i])
+        }
+    }
+    keys := self.list_of(k)
+    values := self.list_of(v)
+    slots := self.list_of(T_I32)
+    gone := self.list_of(T_U8)
+    if keys < 0 or values < 0 or slots < 0 or gone < 0 {
+        return -1
+    }
+    name := "{self.name(v)}[{self.name(k)}]"
+    // (gone and dead: removed keys, see map_templates in main.rs)
+    fields := [FieldDef(name = "keys", ty = keys, off = 0), FieldDef(name = "values", ty = values, off = 8), FieldDef(name = "slots", ty = slots, off = 16), FieldDef(name = "gone", ty = gone, off = 24), FieldDef(name = "dead", ty = T_I32, off = 32)]
+    self.structs.add(StructDef(name = name, fields = fields, size = 40, made = 1))
+    self.map_keys.add(k)
+    self.map_values.add(v)
+    self.map_structs.add(self.structs.len - 1)
+    return ty_struct(self.structs.len - 1)
+}
+
+// Is this struct a map? (Its key and value types are map_key, map_value.)
+fn Types.is_map(self, int id) -> bool {
+    return self.structs[id].made == 1
+}
+
+fn Types.map_key(self, int id) -> int {
+    return self.elem(self.structs[id].fields[0].ty)
+}
+
+fn Types.map_value(self, int id) -> int {
+    return self.elem(self.structs[id].fields[1].ty)
+}
+
+// A Windows function's number (its name kept once).
+fn Types.win_id(mut self, string name) -> int {
+    for i, n in self.win_names {
+        if n == name {
+            return i
+        }
+    }
+    self.win_names.add(name)
+    return self.win_names.len - 1
+}
+
+// ---------- variables and places ----------
+
+// A variable is known by a key: a function's local (0 up) or a global
+// (below 0: global g is -(g + 1)).
+fn key_local(int i) -> int {
+    return i
+}
+
+fn key_global(int g) -> int {
+    return -(g + 1)
+}
+
+fn key_is_global(int key) -> bool {
+    return key < 0
+}
+
+fn key_index(int key) -> int {
+    if key < 0 {
+        return -(key + 1)
+    }
+    return key
+}
+
+// A variable's version (a `:=` replacement makes a new one): the key and
+// the version in one int.long. A place is that too, with PLACE_DEREF when
+// it goes through a `mut` parameter (the slot holds the caller's address).
+const PLACE_DEREF := 0x4000000000000000
+
+fn var_ref(int key, int ver) -> int.long {
+    return (int.long(key) + 0x40000000) << 31 | int.long(ver)
+}
+
+fn ref_key(int.long r) -> int {
+    return int((r & ~PLACE_DEREF) >> 31) - 0x40000000
+}
+
+fn ref_ver(int.long r) -> int {
+    return int(r & 0x7FFFFFFF)
+}
+
+fn place_deref(int.long r) -> int.long {
+    return r | PLACE_DEREF
+}
+
+fn place_is_deref(int.long p) -> bool {
+    return p & PLACE_DEREF != 0
+}
+
+// The variable a place is (or goes through).
+fn place_var(int.long p) -> int.long {
+    return p & ~PLACE_DEREF
+}
+
+enum LocalKind {
+    Normal
+    Param(int)
+    MutParam(int)
+    LoopVar
+    // a `for x in list` item that borrows the list's string or struct
+    // instead of copying it: nothing in the loop changes either
+    Borrowed
+}
+
+struct Var {
+    string name
+    int decl_block
+    // Type of each version (a `:=` replacement makes a new version).
+    int[] vers
+    // Replaced from another block: its current spot is tracked at run time.
+    bool dynamic
+    LocalKind kind
+    int.long span
+}
+
+// ---------- expressions ----------
+
+struct TExpr {
+    EK kind
+    int ty
+    int.long span
+}
+
+// A piece of text being put together: text as it is, or a value.
+enum Piece {
+    Words(string)
+    Value(TExpr)
+}
+
+// What a function is given: a value, or a place (for a `mut` parameter).
+enum TArg {
+    Val(TExpr)
+    Ref(int.long, int.long)
+}
+
+// One step from a value inward: a struct field (by index) or a list item.
+enum Step {
+    FieldStep(int)
+    ItemStep(TExpr)
+}
+
+// Where a value that a statement changes lives: a variable, or something
+// reached from it, like `p.items` or `ps[i].name`.
+struct Slot {
+    int.long root
+    Step[] path
+    // For "this index is outside the list" on the way.
+    int.long span
+}
+
+enum WaitIn { Ns, Ms, MsDouble }
+
+enum FileOp { Read, Write, Append, Exists, Delete }
+
+fn file_verb(FileOp op) -> string {
+    switch op {
+        case FileOp.Read, FileOp.Exists: return "read"
+        case FileOp.Write, FileOp.Append: return "write"
+        default: return "delete"
+    }
+}
+
+// A built-in routine: which, and for those made per type (a list's sort,
+// a struct's compare) the numbers that say which one.
+enum M {
+    Upper, Lower, Trim, Contains, StartsWith, EndsWith, Find, Replace, Repeat, Split, Words, Lines, Chars, IsInt, IsDouble,
+    // math (builtins, through the same routine-call path)
+    Sqrt, Floor, Ceil, Round, AbsF, AbsI, MinF, MaxF, MinI, MaxI, MinU, MaxU, Sin, Cos, Tan, Atan, Atan2, Exp, Log, Log2, Log10, Pow,
+    // list methods
+    Join, FindInt, FindStr,
+    // in-place sorts: numbers, chars and bools (a: item size, b: signed), strings, doubles
+    Sort, SortS, SortF, Cmp,
+    // a: the list type's number / the struct
+    ListEq, StructEq, FindStruct, FindNested, Slice, ListSlice, ListRepeat,
+    // a: item size
+    Reverse, FmtFixed, Pad,
+    // a: the struct, b: the field
+    SortBy, RandDouble, Seed,
+    // a: item size
+    Shuffle, TermRun, TermCapture, TermCode, Cores, LastError, Sys,
+    // a: the function (see Types.win_id), b: how many values
+    Win, WinFn, Memory, MemoryText, Web, Bits, StrHash, WrapAdd, WrapSub, WrapMul
+}
+
+struct Meth {
+    M which
+    int a
+    int b
+}
+
+fn meth(M which) -> Meth {
+    return Meth(which = which)
+}
+
+enum EK {
+    // a whole number: its high and low 64 bits (see wide.cfl)
+    Int(int.long, unsigned int.long)
+    // a double constant, as its bits
+    Float(unsigned int.long)
+    Bool(bool)
+    Str(string)
+    Load(int.long)
+    // A local variable's value, handed over: the variable is left empty
+    // (see moves). Only where the value gets a new owner.
+    Take(int.long)
+    // `a, b := f()`: a part handed over from the hidden variable that holds
+    // what f gave back (place, the struct, the field)
+    TakeField(int.long, int, int)
+    Unary(UnOp, TExpr)
+    // Operands already have the same type (except shifts: right is u64).
+    Binary(BinOp, TExpr, TExpr)
+    // Convert the inner value to the expression's type.
+    Cast(TExpr)
+    Call(int, TArg[])
+    StrLen(TExpr)
+    StrEq(TExpr, TExpr)
+    StrAt(TExpr, TExpr)
+    // `x.value` of an optional (`int?`): its value, or the program stops
+    OptValue(TExpr)
+    // `x.or(d)` of an optional: its value, or d when it's none
+    OptOr(TExpr, TExpr)
+    StrDecode(TExpr, TExpr)
+    StrNext(TExpr, TExpr)
+    RandRange(TExpr, TExpr)
+    Method(Meth, TExpr[])
+    Concat(Piece[])
+    Address(int.long)
+    // prompt, is there a place, the place, hidden typing
+    Input(Piece[], bool, int.long, bool)
+    Exit(TExpr)
+    File(FileOp, TExpr[])
+    Key(TExpr)
+    Spawn(int, TArg[])
+    Thread(int, TArg[])
+    Await(int.long)
+    AwaitAll(int.long)
+    TaskDone(int.long)
+    Wait(TExpr, WaitIn)
+    Clock
+    ListLit(TExpr[])
+    Index(TExpr, TExpr)
+    ListLen(TExpr)
+    StructNew(int, TExpr[])
+    Field(TExpr, int)
+    ListPop(Slot)
+    Args
+    ListRemove(Slot, TExpr)
+    Parse(TExpr)
+}
+
+// ---------- statements ----------
+
+enum Pat {
+    // a whole number: high and low 64 bits
+    IntPat(int.long, unsigned int.long)
+    RangePat(int.long, unsigned int.long, int.long, unsigned int.long)
+    StrPat(string)
+    CondPat(TExpr)
+}
+
+struct TCase {
+    Pat[] pats
+    TStmt[] body
+    bool falls
+}
+
+struct TArm {
+    TExpr cond
+    TStmt[] body
+}
+
+// A list of statements that may not be there (an `else`, a `default`).
+struct Body {
+    bool present
+    TStmt[] stmts
+}
+
+enum TStmt {
+    Decl(int.long, TExpr)
+    Replace(int.long, TExpr)
+    // place, value, where
+    Assign(int.long, TExpr, int.long)
+    OpAssign(int.long, BinOp, TExpr, int.long)
+    // place, ++ (true) or --, where
+    IncDec(int.long, bool, int.long)
+    Do(TExpr)
+    IfStmt(TArm[], Body)
+    WhileStmt(TExpr, TStmt[])
+    ForStmt(ForLoop)
+    SwitchStmt(TExpr?, TCase[], Body)
+    BreakStmt
+    ContinueStmt
+    ReturnStmt(TExpr?)
+    // variable, its type, where
+    Destroy(int.long, int, int.long)
+    Print(Piece[])
+    // slot, the operator of `+=` (none: plain `=`), value, where
+    SetField(Slot, BinOp?, TExpr, int.long)
+    ListAdd(Slot, TExpr)
+    ListClear(Slot)
+    // list, index, value, where
+    ListInsert(Slot, TExpr, TExpr, int.long)
+    Assert(TExpr, Piece[])
+}
+
+struct ForLoop {
+    int.long var
+    int ty
+    TExpr start
+    TExpr end
+    bool inclusive
+    TStmt[] body
+    // list variables whose length the loop's end keeps inside
+    int[] fits
+}
+
+// A function's parameter: its type, and whether it's `mut`.
+struct FParam {
+    int ty
+    bool is_mut
+}
+
+struct Func {
+    string name
+    // a method with `mut self`: its first parameter is the struct it changes
+    bool self_mut
+    FParam[] params
+    int ret
+    Var[] locals
+    TStmt[] body
+    int.long span
+    // only ever started as a thread (never called): what it's given is
+    // its own, made for it alone. Moves can hand its parameters over, and
+    // it frees them itself (see threads_check).
+    bool owns_params
+}
+
+// Which globals a function (or what it calls) may change (effects.rs).
+struct Writes {
+    // anything: it waits or starts tasks, and others may change globals
+    bool all
+    bool[] globals
+}
+
+fn Writes.changes(self, int g) -> bool {
+    return self.all or (g < self.globals.len and self.globals[g])
+}
+
+fn Writes.changes_itself(self, int g) -> bool {
+    return g < self.globals.len and self.globals[g]
+}
+
+struct Program {
+    Func[] funcs
+    int main
+    Var[] globals
+    // Every string literal is valid UTF-8 already; true if any is non-ASCII
+    // or a string can come from input (Windows console needs UTF-16 then).
+    bool unicode_output
+    // clear(), cursor(), color(), hide_cursor() are used: the terminal is
+    // put back (colors, cursor) when the program ends
+    bool screen
+    Types types
+    // a thread is started somewhere (as checked: see pruned)
+    bool threads
+    // prune_enum_cases left code out
+    bool pruned
+    // global_writes, if the checker needed it (one per function; none if
+    // not). Moves don't change it; pruning can.
+    Writes[] writes
+    // (make_exe) the functions each function's body calls, worked out once
+    // for the passes that ask (see prog_calls); empty otherwise
+    int[][] calls
+}

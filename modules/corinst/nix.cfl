@@ -1,0 +1,235 @@
+// corinst on Linux: the setup asks its questions in the terminal, puts the
+// program where its files go (~/.local/share/<id>, or /opt/<id> for
+// everyone), its menu entry in the applications menu and its folder on the
+// PATH through the shell's start-up files.
+
+include sys.cfl
+
+// A question with a yes or no answer: Enter takes `yes`.
+fn ci_nix_yes(string question, bool yes) -> bool {
+    hint := "[y/N]"
+    if yes {
+        hint = "[Y/n]"
+    }
+    while true {
+        string line
+        ci_out("{question} {hint} ")
+        if !input(line) {
+            ci_line("")
+            return yes
+        }
+        a := line.trim().lower()
+        if a == "" {
+            return yes
+        }
+        if a == "y" or a == "yes" {
+            return true
+        }
+        if a == "n" or a == "no" {
+            return false
+        }
+        ci_line("  answer y or n")
+    }
+    return yes
+}
+
+// A question with a written answer: Enter takes `given`.
+fn ci_nix_line(string question, string given) -> string {
+    string line
+    ci_out("{question} [{given}]: ")
+    if !input(line) {
+        ci_line("")
+        return given
+    }
+    a := line.trim()
+    if a == "" {
+        return given
+    }
+    return a
+}
+
+// ~ at the front written out.
+fn ci_nix_home(string p) -> string {
+    if p == "~" {
+        return ci_home()
+    }
+    if p.starts_with("~/") {
+        return ci_home() + p.slice(1, p.len)
+    }
+    return p
+}
+
+// ~ for the home folder, for showing.
+fn ci_nix_short(string p) -> string {
+    h := ci_home()
+    if h != "" and p.starts_with(h + "/") {
+        return "~" + p.slice(h.len, p.len)
+    }
+    return p
+}
+
+// A line on the terminal, written straight out (so it stays in order
+// with the progress bar, which is written that way too).
+fn ci_line(string s) {
+    ci_out(s + "\n")
+}
+
+fn ci_nix_title(string title) {
+    ci_line("")
+    ci_line("  {title}")
+    ci_line("  " + "-".repeat(title.len))
+}
+
+// Text, wrapped to the terminal's usual width, two spaces in.
+fn ci_nix_text(string text) {
+    for para in text.split("\n") {
+        line := ""
+        for w in para.words() {
+            if line != "" and line.len + 1 + w.len > 74 {
+                ci_line("  " + line)
+                line = w
+            } else if line == "" {
+                line = w
+            } else {
+                line += " " + w
+            }
+        }
+        ci_line("  " + line)
+    }
+}
+
+fn ci_nix_bar(int permille) {
+    n := permille * 30 / 1000
+    ci_out("\r  Installing  [" + "#".repeat(n) + ".".repeat(30 - n) + "]  {permille / 10}%  ")
+}
+
+// ---------- the PATH, through the shell's start-up files ----------
+
+fn ci_nix_marker(string name) -> string {
+    return "# {name}: its folder on the PATH (added by its setup)"
+}
+
+fn ci_nix_export(string dir) -> string {
+    return "export PATH=\"$PATH:{dir}\""
+}
+
+// The start-up files to put the line in: for everyone /etc/profile.d,
+// else ~/.profile and the shells' own that are there.
+fn ci_nix_profiles(string id, bool machine) -> string[] {
+    if machine {
+        return ["/etc/profile.d/{id}.sh"]
+    }
+    h := ci_home()
+    string[] out := [ci_join(h, ".profile")]
+    for f in [".bashrc", ".zshrc"] {
+        p := ci_join(h, f)
+        if ci_kind(p) == 1 {
+            out.add(p)
+        }
+    }
+    return out
+}
+
+fn ci_nix_path_add(string file, string name, string dir) -> bool {
+    text := ""
+    if ci_kind(file) == 1 {
+        got := try read_file(file)
+        if got == none {
+            return false
+        }
+        text = got.value
+    }
+    line := ci_nix_export(dir)
+    if text.contains(line) {
+        return true
+    }
+    if text != "" and !text.ends_with("\n") {
+        text += "\n"
+    }
+    text += "\n" + ci_nix_marker(name) + "\n" + line + "\n"
+    return ci_write(file, to_bytes(text)) == ""
+}
+
+fn ci_nix_path_remove(string file, string name, string dir) {
+    if ci_kind(file) != 1 {
+        return
+    }
+    got := try read_file(file)
+    if got == none {
+        return
+    }
+    line := ci_nix_export(dir)
+    mark := ci_nix_marker(name)
+    string[] keep := []
+    lines := got.value.split("\n")
+    for k, l in lines {
+        if l == line or l == mark {
+            // (and the empty line put before the marker)
+            if l == mark and keep.len > 0 and keep[keep.len - 1] == "" {
+                keep.pop()
+            }
+            continue
+        }
+        keep.add(l)
+    }
+    text := keep.join("\n")
+    // (a start-up file with nothing left in it does nothing: it goes, so
+    // one the setup made isn't left behind)
+    if text.trim() == "" {
+        ci_remove_file(file)
+        return
+    }
+    ci_write(file, to_bytes(text))
+}
+
+// Whether the folder's on the PATH the program runs with now.
+fn ci_nix_on_path(string dir) -> bool {
+    for e in env("PATH").split(":") {
+        if ci_same(e, dir) {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------- menu entries ----------
+
+fn ci_nix_apps(bool machine) -> string {
+    if machine {
+        return "/usr/share/applications"
+    }
+    data := env("XDG_DATA_HOME")
+    if data == "" {
+        data = ci_join(ci_home(), ".local/share")
+    }
+    return ci_join(data, "applications")
+}
+
+fn ci_nix_desktop_dir() -> string {
+    d := ci_join(ci_home(), "Desktop")
+    if ci_kind(d) == 2 {
+        return d
+    }
+    return ""
+}
+
+// A .desktop file starting the program.
+fn ci_nix_entry(string name, string exe, string dir, bool terminal) -> string {
+    t := "false"
+    if terminal {
+        t = "true"
+    }
+    return "[Desktop Entry]\nType=Application\nName={name}\nExec=\"{exe}\"\nPath={dir}\nTerminal={t}\nCategories=Utility;\n"
+}
+
+// Where the record of an install is kept (what's installed where).
+fn ci_nix_record(string id, bool machine) -> string {
+    if machine {
+        return "/var/lib/corinst/{id}.txt"
+    }
+    data := env("XDG_DATA_HOME")
+    if data == "" {
+        data = ci_join(ci_home(), ".local/share")
+    }
+    return ci_join(data, "corinst/{id}.txt")
+}

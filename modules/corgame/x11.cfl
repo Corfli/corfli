@@ -1,0 +1,576 @@
+// corgame's window on Linux: the X11 protocol, spoken straight to the X
+// server over its socket (no Xlib, no other library). Works under X11,
+// and under Wayland through XWayland. The local display only.
+
+include corgame.cfl
+
+struct CgX11 {
+    int.long fd := -1
+    int.long win
+    int.long gc
+    int.long root
+    int.long next_id
+    int max_bytes
+    int min_key
+    int per_key
+    int[] keysyms
+    int.long atom_delete
+    byte[] out
+    byte[] inbox
+    int have
+    int at
+}
+
+// A file's bytes (empty if it can't be read).
+fn cg_file(string path) -> byte[] {
+    byte[] name := []
+    for c in path {
+        name.add(byte(int(c) & 255))
+    }
+    name.add(0)
+    byte[] out := []
+    fd := unsafe sys(2, unsafe memory(name), 0x80000, 0)
+    if fd < 0 {
+        return out
+    }
+    byte[] chunk := [0].repeat(4096)
+    while true {
+        n := unsafe sys(0, fd, unsafe memory(chunk), 4096)
+        if n == -4 {
+            continue
+        }
+        if n <= 0 {
+            break
+        }
+        for k in 0..int(n) {
+            out.add(chunk[k])
+        }
+    }
+    unsafe sys(3, fd)
+    return out
+}
+
+// An environment variable ("" if it isn't set).
+fn cg_env(string name) -> string {
+    data := cg_file("/proc/self/environ")
+    want := "{name}="
+    entry := ""
+    for k in 0..data.len + 1 {
+        if k < data.len and data[k] != 0 {
+            entry += "{char(int(data[k]))}"
+            continue
+        }
+        if entry.starts_with(want) {
+            return entry.slice(want.len, entry.len)
+        }
+        entry = ""
+    }
+    return ""
+}
+
+// The MIT-MAGIC-COOKIE-1 for display `number` in .Xauthority (none: empty).
+fn cg_cookie(string number) -> byte[] {
+    path := cg_env("XAUTHORITY")
+    if path == "" {
+        path = cg_env("HOME") + "/.Xauthority"
+    }
+    data := cg_file(path)
+    byte[] any := []
+    at := 0
+    while at + 2 <= data.len {
+        // family, then address, number, name and data, each with its length
+        at += 2
+        string[] parts := []
+        byte[] last := []
+        for f in 0..4 {
+            if at + 2 > data.len {
+                return any
+            }
+            n := int(data[at]) << 8 | int(data[at + 1])
+            at += 2
+            s := ""
+            byte[] raw := []
+            for j in 0..n {
+                if at + j < data.len {
+                    s += "{char(int(data[at + j]))}"
+                    raw.add(data[at + j])
+                }
+            }
+            parts.add(s)
+            last = raw
+            at += n
+        }
+        if parts[2] == "MIT-MAGIC-COOKIE-1" {
+            if parts[1] == number {
+                return last
+            }
+            if any.len == 0 {
+                any = last
+            }
+        }
+    }
+    return any
+}
+
+// ---------- talking to the server ----------
+
+fn Game.cg_x8(mut self, int.long v) {
+    self.x11.out.add(byte(v & 255))
+}
+
+fn Game.cg_x16(mut self, int.long v) {
+    self.cg_x8(v)
+    self.cg_x8(v >> 8)
+}
+
+fn Game.cg_x32(mut self, int.long v) {
+    self.cg_x16(v)
+    self.cg_x16(v >> 16)
+}
+
+fn Game.cg_xpad(mut self) {
+    while self.x11.out.len % 4 != 0 {
+        self.cg_x8(0)
+    }
+}
+
+// A request's first 4 bytes: what it is, one byte of it, its length in
+// 4-byte words.
+fn Game.cg_xreq(mut self, int op, int b, int words) {
+    self.cg_x8(op)
+    self.cg_x8(b)
+    self.cg_x16(words)
+}
+
+fn Game.cg_xwrite(mut self, int.long at, int.long n) -> bool {
+    done := int.long(0)
+    while done < n {
+        r := unsafe sys(1, self.x11.fd, at + done, n - done)
+        if r == -4 {
+            continue
+        }
+        if r == -11 {
+            // the server is busy: wait until it takes more
+            byte[] p := [0].repeat(8)
+            p[0] = byte(self.x11.fd & 255)
+            p[4] = 4
+            unsafe sys(7, unsafe memory(p), 1, 1000)
+            continue
+        }
+        if r <= 0 {
+            self.closed = true
+            self.error = "corgame: lost the X server"
+            return false
+        }
+        done += r
+    }
+    return true
+}
+
+fn Game.cg_xsend(mut self) -> bool {
+    if self.x11.out.len == 0 {
+        return true
+    }
+    ok := self.cg_xwrite(unsafe memory(self.x11.out), self.x11.out.len)
+    self.x11.out.clear()
+    return ok
+}
+
+// At least n bytes in: waits up to wait_ms for them (-1: forever).
+fn Game.cg_xneed(mut self, int n, int wait_ms) -> bool {
+    while self.x11.have < n {
+        if self.x11.at > 0 {
+            for k in 0..self.x11.have {
+                self.x11.inbox[k] = self.x11.inbox[self.x11.at + k]
+            }
+            self.x11.at = 0
+        }
+        if wait_ms >= 0 {
+            byte[] p := [0].repeat(8)
+            p[0] = byte(self.x11.fd & 255)
+            p[4] = 1
+            r := unsafe sys(7, unsafe memory(p), 1, wait_ms)
+            if r <= 0 {
+                return false
+            }
+        }
+        room := self.x11.inbox.len - self.x11.have
+        r := unsafe sys(0, self.x11.fd, unsafe memory(self.x11.inbox) + self.x11.have, room)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            self.closed = true
+            return false
+        }
+        self.x11.have += int(r)
+    }
+    return true
+}
+
+fn Game.cg_xtake(mut self, int n) {
+    self.x11.at += n
+    self.x11.have -= n
+}
+
+fn Game.cg_xr8(self, int i) -> int {
+    return int(self.x11.inbox[self.x11.at + i])
+}
+
+fn Game.cg_xr16(self, int i) -> int {
+    return self.cg_xr8(i) | self.cg_xr8(i + 1) << 8
+}
+
+fn Game.cg_xr32(self, int i) -> int.long {
+    return int.long(self.cg_xr16(i)) | int.long(self.cg_xr16(i + 2)) << 16
+}
+
+// Sends what's waiting, then reads until the answer (taking in the events
+// that come before it). False on an error.
+fn Game.cg_xreply(mut self) -> bool {
+    if !self.cg_xsend() {
+        return false
+    }
+    while true {
+        if !self.cg_xneed(32, -1) {
+            return false
+        }
+        kind := self.cg_xr8(0)
+        if kind == 1 {
+            return self.cg_xneed(32 + 4 * int(self.cg_xr32(4)), -1)
+        }
+        if kind == 0 {
+            self.error = "corgame: the X server said: error {self.cg_xr8(1)} (request {self.cg_xr8(10)})"
+            self.cg_xtake(32)
+            return false
+        }
+        self.cg_xevent()
+    }
+    return false
+}
+
+fn Game.cg_xatom(mut self, string name) -> int.long {
+    self.cg_xreq(16, 0, 2 + (name.len + 3) / 4)
+    self.cg_x16(name.len)
+    self.cg_x16(0)
+    for c in name {
+        self.cg_x8(int(c))
+    }
+    self.cg_xpad()
+    if !self.cg_xreply() {
+        return 0
+    }
+    a := self.cg_xr32(8)
+    self.cg_xtake(32)
+    return a
+}
+
+// ChangeProperty on the window: 32-bit values, or 8-bit text.
+fn Game.cg_xprop(mut self, int.long prop, int.long kind, int format, byte[] data) {
+    self.cg_xreq(18, 0, 6 + (data.len + 3) / 4)
+    self.cg_x32(self.x11.win)
+    self.cg_x32(prop)
+    self.cg_x32(kind)
+    self.cg_x8(format)
+    self.cg_x8(0)
+    self.cg_x16(0)
+    self.cg_x32(data.len * 8 / format)
+    for b in data {
+        self.cg_x8(b)
+    }
+    self.cg_xpad()
+}
+
+// ---------- the window ----------
+
+fn Game.cg_x11_open(mut self) -> bool {
+    display := cg_env("DISPLAY")
+    colon := display.find(":")
+    if colon < 0 {
+        self.error = "corgame: no display to open a window on (DISPLAY isn't set)"
+        return false
+    }
+    number := display.slice(colon + 1, display.len)
+    dot := number.find(".")
+    if dot >= 0 {
+        number = number.slice(0, dot)
+    }
+    fd := unsafe sys(41, 1, 0x80001, 0)
+    if fd < 0 {
+        self.error = "corgame: can't make a socket"
+        return false
+    }
+    path := "/tmp/.X11-unix/X{number}"
+    connected := false
+    for abstract in [false, true] {
+        byte[] addr := [1, 0]
+        if abstract {
+            addr.add(0)
+        }
+        for c in path {
+            addr.add(byte(int(c) & 255))
+        }
+        if !abstract {
+            addr.add(0)
+        }
+        if unsafe sys(42, fd, unsafe memory(addr), addr.len) == 0 {
+            connected = true
+            break
+        }
+    }
+    if !connected {
+        unsafe sys(3, fd)
+        self.error = "corgame: can't reach the X server at {path}"
+        return false
+    }
+    self.x11.fd = fd
+    self.x11.inbox = [0].repeat(65536)
+    // the hello: who we are (with the cookie from .Xauthority, if there
+    // is one), and what the server tells us about itself
+    cookie := cg_cookie(number)
+    name := "MIT-MAGIC-COOKIE-1"
+    if cookie.len == 0 {
+        name = ""
+    }
+    self.cg_x8(0x6C)
+    self.cg_x8(0)
+    self.cg_x16(11)
+    self.cg_x16(0)
+    self.cg_x16(name.len)
+    self.cg_x16(cookie.len)
+    self.cg_x16(0)
+    for c in name {
+        self.cg_x8(int(c))
+    }
+    self.cg_xpad()
+    for b in cookie {
+        self.cg_x8(b)
+    }
+    self.cg_xpad()
+    if !self.cg_xsend() or !self.cg_xneed(8, 5000) {
+        self.error = "corgame: the X server didn't answer"
+        return false
+    }
+    total := 8 + 4 * self.cg_xr16(6)
+    if !self.cg_xneed(total, 5000) {
+        self.error = "corgame: the X server didn't answer"
+        return false
+    }
+    if self.cg_xr8(0) != 1 {
+        why := ""
+        for k in 0..self.cg_xr8(1) {
+            why += "{char(self.cg_xr8(8 + k))}"
+        }
+        self.error = "corgame: the X server said no: {why.trim()}"
+        return false
+    }
+    self.x11.next_id = self.cg_xr32(12)
+    self.x11.max_bytes = 4 * self.cg_xr16(26)
+    self.x11.min_key = self.cg_xr8(34)
+    vendor := self.cg_xr16(24)
+    formats := self.cg_xr8(29)
+    s := 40 + (vendor + 3) / 4 * 4 + 8 * formats
+    self.x11.root = self.cg_xr32(s)
+    depth := self.cg_xr8(s + 38)
+    self.cg_xtake(total)
+    if depth != 24 {
+        self.error = "corgame: the screen isn't 24-bit color (depth {depth})"
+        return false
+    }
+    w := self.width * self.zoom
+    h := self.height * self.zoom
+    // the window: black to start with; it tells us about keys going down
+    // and up, the mouse's button and moves, and parts uncovered
+    self.x11.next_id += 1
+    self.x11.win = self.x11.next_id
+    self.cg_xreq(1, 0, 10)
+    self.cg_x32(self.x11.win)
+    self.cg_x32(self.x11.root)
+    self.cg_x16(0)
+    self.cg_x16(0)
+    self.cg_x16(w)
+    self.cg_x16(h)
+    self.cg_x16(0)
+    self.cg_x16(1)
+    self.cg_x32(0)
+    self.cg_x32(0x802)
+    self.cg_x32(0)
+    self.cg_x32(0x804F)
+    // its name, a size that stays, and closing it with the window's X
+    byte[] title := []
+    for c in self.title {
+        v := int(c)
+        if v < 128 {
+            title.add(byte(v))
+        } else {
+            title.add(63)
+        }
+    }
+    self.cg_xprop(39, 31, 8, title)
+    byte[] hints := []
+    cg_put32(hints, 48)
+    for k in 0..4 {
+        cg_put32(hints, 0)
+    }
+    for k in 0..2 {
+        cg_put32(hints, w)
+        cg_put32(hints, h)
+    }
+    for k in 0..9 {
+        cg_put32(hints, 0)
+    }
+    self.cg_xprop(40, 41, 32, hints)
+    self.x11.atom_delete = self.cg_xatom("WM_DELETE_WINDOW")
+    byte[] del := []
+    cg_put32(del, self.x11.atom_delete)
+    self.cg_xprop(self.cg_xatom("WM_PROTOCOLS"), 4, 32, del)
+    // what each key is
+    self.cg_xreq(101, 0, 2)
+    self.cg_x8(self.x11.min_key)
+    self.cg_x8(255 - self.x11.min_key)
+    self.cg_x16(0)
+    if !self.cg_xreply() {
+        return false
+    }
+    self.x11.per_key = self.cg_xr8(1)
+    n := int(self.cg_xr32(4))
+    for k in 0..n {
+        self.x11.keysyms.add(int(self.cg_xr32(32 + 4 * k)))
+    }
+    self.cg_xtake(32 + 4 * n)
+    // shown, and something to draw with
+    self.cg_xreq(8, 0, 2)
+    self.cg_x32(self.x11.win)
+    self.x11.next_id += 1
+    self.x11.gc = self.x11.next_id
+    self.cg_xreq(55, 0, 4)
+    self.cg_x32(self.x11.gc)
+    self.cg_x32(self.x11.win)
+    self.cg_x32(0)
+    return self.cg_xsend()
+}
+
+// A key's name from its number on this keyboard.
+fn Game.cg_xkey(self, int code) -> string {
+    k := (code - self.x11.min_key) * self.x11.per_key
+    if k < 0 or k >= self.x11.keysyms.len {
+        return ""
+    }
+    sym := self.x11.keysyms[k]
+    if sym == 32 {
+        return "space"
+    }
+    if sym > 32 and sym < 127 {
+        return "{char(sym)}".lower()
+    }
+    switch sym {
+        case 0xFF0D, 0xFF8D:
+            return "enter"
+        case 0xFF08:
+            return "backspace"
+        case 0xFF09:
+            return "tab"
+        case 0xFF1B:
+            return "escape"
+        case 0xFF51:
+            return "left"
+        case 0xFF52:
+            return "up"
+        case 0xFF53:
+            return "right"
+        case 0xFF54:
+            return "down"
+        case 0xFFE1, 0xFFE2:
+            return "shift"
+        case 0xFFE3, 0xFFE4:
+            return "ctrl"
+    }
+    return ""
+}
+
+// One event from the server (32 bytes, at the front of what's come in).
+fn Game.cg_xevent(mut self) {
+    kind := self.cg_xr8(0) & 127
+    size := 32
+    switch kind {
+        case 1:
+            size = 32 + 4 * int(self.cg_xr32(4))
+        case 2:
+            self.press(self.cg_xkey(self.cg_xr8(1)), true)
+        case 3:
+            // a key held down repeats as "up, down" at the same moment:
+            // that's not the key going up
+            code := self.cg_xr8(1)
+            repeat := self.x11.have >= 64 and self.cg_xr8(32) & 127 == 2 and self.cg_xr8(33) == code and self.cg_xr32(36) == self.cg_xr32(4)
+            if repeat {
+                size = 64
+            } else {
+                self.press(self.cg_xkey(code), false)
+            }
+        case 4, 5:
+            if self.cg_xr8(1) == 1 {
+                self.mouse_down = kind == 4
+                if kind == 4 {
+                    self.clicked = true
+                }
+            }
+            self.mouse_x = self.cg_xr16(24) / self.zoom
+            self.mouse_y = self.cg_xr16(26) / self.zoom
+        case 6:
+            self.mouse_x = self.cg_xr16(24) / self.zoom
+            self.mouse_y = self.cg_xr16(26) / self.zoom
+        case 33:
+            if self.cg_xr32(12) == self.x11.atom_delete {
+                self.closed = true
+            }
+    }
+    self.cg_xtake(size)
+}
+
+// Takes in everything that's happened, without waiting.
+fn Game.cg_x11_events(mut self) {
+    while !self.closed {
+        if self.x11.have < 32 and !self.cg_xneed(32, 0) {
+            break
+        }
+        // (a key repeat is two events: both have to be here to tell)
+        if self.cg_xr8(0) & 127 == 3 and self.x11.have < 64 {
+            self.cg_xneed(64, 2)
+        }
+        self.cg_xevent()
+    }
+}
+
+// The picture into the window, in as many pieces as the server takes.
+fn Game.cg_x11_show(mut self) {
+    w := self.width * self.zoom
+    h := self.height * self.zoom
+    at := self.cg_scaled()
+    per := max((self.x11.max_bytes - 24) / (4 * w), 1)
+    y := 0
+    while y < h {
+        n := min(per, h - y)
+        self.cg_xreq(72, 2, 6 + n * w)
+        self.cg_x32(self.x11.win)
+        self.cg_x32(self.x11.gc)
+        self.cg_x16(w)
+        self.cg_x16(n)
+        self.cg_x16(0)
+        self.cg_x16(y)
+        self.cg_x8(0)
+        self.cg_x8(24)
+        self.cg_x16(0)
+        if !self.cg_xsend() {
+            return
+        }
+        self.cg_xwrite(at + 4 * int.long(y) * w, 4 * int.long(n) * w)
+        y += n
+    }
+}
+
+fn Game.cg_x11_close(mut self) {
+    if self.x11.fd >= 0 {
+        unsafe sys(3, self.x11.fd)
+        self.x11.fd = -1
+    }
+}

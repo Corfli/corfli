@@ -1,0 +1,93 @@
+// int.long / and % by a number known only when the program runs: small
+// numbers take a quicker way when no loop waits on the answer; checked
+// against the answer worked out the long way (repeated subtraction of
+// shifted divisors)
+fn slow_divrem(int.long a, int.long b) -> (int.long, int.long) {
+    neg := (a < 0) != (b < 0)
+    x := a
+    y := b
+    if x < 0 { x = -x }
+    if y < 0 { y = -y }
+    int.long q := 0
+    int.long r := 0
+    for bit in 0..63 {
+        k := 62 - bit
+        r = r * 2 + ((x >> k) & 1)
+        q = q * 2
+        if r >= y {
+            r -= y
+            q += 1
+        }
+    }
+    if neg { q = -q }
+    if a < 0 { r = -r }
+    return q, r
+}
+int.long seed := 77
+fn next(mut int.long seed) -> int.long {
+    seed = (seed * 6364136223846793005 + 1442695040888963407)
+    return seed
+}
+edges := [0, 1, 2, 3, 7, 4294967295, 4294967296, 4294967294, 2147483647, 2147483648, 9007199254740991, 9007199254740993, 4000000000, 99999]
+bad := 0
+int.long sq := 0
+int.long sr := 0
+for round in 0..60000 {
+    int.long a := next(seed)
+    int.long b := next(seed)
+    switch round % 6 {
+        case 0:
+            a = (a >> 33) & 4294967295
+            b = (b >> 33) & 4294967295
+        case 1:
+            a = a >> 20
+            b = (b >> 40) | 1
+        case 2:
+            a = edges[int((a >> 40) & 15) % edges.len]
+            b = edges[int((b >> 40) & 15) % edges.len]
+        case 3:
+            a = (a >> 31) - 4294967296
+            b = (b >> 50) - 8000
+        case 4:
+            b = (b >> 32) & 4294967295
+        default:
+            a = (a >> 32) & 4294967295
+            b = b >> 61
+    }
+    if b == 0 { b = 3 }
+    q, r := slow_divrem(a, b)
+    if a / b != q or a % b != r {
+        bad++
+        if bad < 4 { print("differs:", a, b, a / b, q, a % b, r) }
+    }
+    sq += a / b
+    sr += a % b
+}
+print(bad, "wrong", sq, sr)
+x := 1071
+y := 462
+while y != 0 {
+    t := x % y
+    x = y
+    y = t
+}
+print("gcd", x)
+// dividing by -1, including the lowest int.long (it stays itself)
+int.long lowest := -9223372036854775807 - 1
+int.long[] ds := [-1, 1, -2, 7, -1]
+for d in ds {
+    print(lowest / d, lowest % d, 12345 / d, -12345 % d, 9223372036854775807 / d)
+}
+// a divisor of 2^32 and of 0 on the quick way
+int.long[] tops := [4294967296, 4294967295, 1, 4294967297]
+int.long[] tops_a := [4294967295, 4294967295, 4294967295, 12]
+int.long tot := 0
+for i in 0..tops.len {
+    tot += tops_a[i] / tops[i] + tops_a[i] % tops[i]
+}
+print(tot)
+fn safe_div(int.long a, int.long b) -> int.long {
+    return a / b
+}
+got := try safe_div(5, 0)
+print(got == none, error())

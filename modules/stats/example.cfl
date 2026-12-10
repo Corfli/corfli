@@ -1,0 +1,8 @@
+include modules/stats
+
+scores := [72, 85, 90, 66, 85, 100, 58]
+print(total(scores), average(scores))
+ds := doubles(scores)
+print(mean(ds), median(ds), smallest(ds), largest(ds))
+print("{stdev(ds):.3}")
+print(median([3.0, 1.0, 4.0, 1.5]))

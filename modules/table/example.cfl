@@ -1,0 +1,8 @@
+include modules/table
+
+t := Table(head = ["planet", "moons", "day (hours)"])
+t.add(["Mercury", "0", "4222.6"])
+t.add(["Earth", "1", "24"])
+t.add(["Jupiter", "95", "9.9"])
+t.add(["Pluto?"])
+t.print()

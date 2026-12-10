@@ -1,0 +1,412 @@
+include gen.cfl
+// Files: reading and writing whole files, linked in only when used.
+//
+// Errors come back as a negative kind that the caller turns into a runtime
+// error at the line of the call:
+//   -1 no such file (or folder on the way), -2 no permission,
+//   -3 it's a folder, -4 anything else.
+
+
+// Bytes read from a file at a time.
+const FL_CHUNK := 65536
+
+// (file_error is in lower.cfl)
+
+fn Gen.emit_file_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_FILEPATH {
+        self.rt_file_path()
+    } else if rt_kind(r) == RT_FILEOPEN {
+        self.rt_file_open()
+    } else if rt_kind(r) == RT_FILEERR {
+        self.rt_file_err()
+    } else if rt_kind(r) == RT_FILEREAD {
+        self.rt_file_read()
+    } else if rt_kind(r) == RT_FILEWRITE {
+        self.rt_file_write()
+    } else if rt_kind(r) == RT_FILEEXISTS {
+        self.rt_file_exists()
+    } else if rt_kind(r) == RT_FILEDELETE {
+        self.rt_file_delete()
+    } else {
+        
+    }
+}
+
+fn Gen.rt_file_path(mut self) {
+    // rdi, rsi = path -> rax = a heap copy the system can take: ends in
+    // 0, and on Windows in UTF-16
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    if self.os == OS_LINUX {
+            self.a.lea(R_RDI, mm(R_RSI, 1))
+            self.call_rt(rt(RT_ALLOC))
+            self.a.mov(R_R13, R_RAX)
+            self.a.mov(R_RDI, R_RAX)
+            self.a.mov(R_RSI, R_RBX)
+            self.a.mov(R_RCX, R_R12)
+            self.a.rep_movsb()
+            self.a.movi(R_RAX, 0)
+            self.a.store8(mm(R_RDI, 0), R_RAX)
+    } else if self.os == OS_WINDOWS {
+            self.a.lea(R_RDI, mmi(R_RSI, R_RSI, 1, 2))
+            self.call_rt(rt(RT_ALLOC))
+            self.a.mov(R_R13, R_RAX)
+            self.a.movi(R_RCX, 65001)
+            self.a.movi(R_RDX, 0)
+            self.a.mov(R_R8, R_RBX)
+            self.a.mov(R_R9, R_R12)
+            self.a.lea(R_R10, mm(R_R12, 1))
+            self.win_call("MultiByteToWideChar", [R_R13, R_R10])
+            self.a.mov32(R_RAX, R_RAX)
+            self.a.movi(R_RCX, 0)
+            self.a.store16(mmi(R_R13, R_RAX, 2, 0), R_RCX)
+    }
+    self.a.mov(R_RAX, R_R13)
+    for r in [R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.rt_file_err(mut self) {
+    // rax = the system's error (Linux: -errno, Windows: GetLastError) ->
+    // rax = -kind
+    int[] rw_l := []
+    int[] rw_k := []
+    out := self.a.label()
+    int[] codes := [2, 3, 5]
+    int[] kinds := [-1, -1, -2]
+    if self.os == OS_LINUX {
+        codes = [-2, -20, -13, -1, -30, -21]
+        kinds = [-1, -1, -2, -2, -2, -3]
+    }
+    for ck in 0..codes.len {
+        l := self.a.label()
+        self.a.alui(ALU_CMP, R_RAX, codes[ck])
+        self.a.jcc(CC_E, l)
+        rw_l.add(l)
+        rw_k.add(kinds[ck])
+    }
+    self.a.movi(R_RAX, -4)
+    self.a.ret()
+    for rk in 0..rw_l.len {
+        self.a.bind(rw_l[rk])
+        self.a.movi(R_RAX, rw_k[rk])
+        self.a.jmp(out)
+    }
+    self.a.bind(out)
+    self.a.ret()
+}
+
+fn Gen.rt_file_open(mut self) {
+    // rdi, rsi = path, edx = 0 read, 1 write (new or emptied), 2 append
+    // -> rax = file descriptor / handle, or -kind
+    done := self.a.label()
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.mov(R_R12, R_RDX)
+    self.call_rt(rt(RT_FILEPATH))
+    self.a.mov(R_RBX, R_RAX)
+    // the flags for each mode, picked without a table
+    m1 := self.a.label()
+    m2 := self.a.label()
+    go := self.a.label()
+    self.a.alui(ALU_CMP, R_R12, 1)
+    self.a.jcc(CC_E, m1)
+    self.a.jcc(CC_A, m2)
+    if self.os == OS_LINUX {
+            self.a.movi(R_RSI, 0)
+            self.a.jmp(go)
+            self.a.bind(m1)
+            self.a.movi(R_RSI, 0x241)  // O_WRONLY | O_CREAT | O_TRUNC
+            self.a.jmp(go)
+            self.a.bind(m2)
+            self.a.movi(R_RSI, 0x441)  // O_WRONLY | O_CREAT | O_APPEND
+            self.a.bind(go)
+            self.a.mov(R_RDI, R_RBX)
+            self.a.movi(R_RDX, 0o644)
+            again := self.a.here()
+            self.sys(2)
+            self.a.alui(ALU_CMP, R_RAX, -4)
+            self.a.jcc(CC_E, again)
+            self.a.push(R_RAX)
+            self.a.mov(R_RDI, R_RBX)
+            self.call_rt(rt(RT_FREE))
+            self.a.pop(R_RAX)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_NS, done)
+    } else if self.os == OS_WINDOWS {
+            // GENERIC_READ + OPEN_EXISTING, GENERIC_WRITE + CREATE_ALWAYS,
+            // FILE_APPEND_DATA + OPEN_ALWAYS
+            self.a.movi(R_RDX, 0x80000000)
+            self.a.movi(R_R10, 3)
+            self.a.jmp(go)
+            self.a.bind(m1)
+            self.a.movi(R_RDX, 0x40000000)
+            self.a.movi(R_R10, 2)
+            self.a.jmp(go)
+            self.a.bind(m2)
+            self.a.movi(R_RDX, 4)
+            self.a.movi(R_R10, 4)
+            self.a.bind(go)
+            self.a.mov(R_RCX, R_RBX)
+            self.a.movi(R_R8, 3)
+            self.a.movi(R_R9, 0)
+            self.a.movi(R_R11, 0x80)
+            self.a.movi(R_RAX, 0)
+            self.win_call("CreateFileW", [R_R10, R_R11, R_RAX])
+            self.a.push(R_RAX)
+            self.a.mov(R_RDI, R_RBX)
+            self.call_rt(rt(RT_FREE))
+            self.a.pop(R_RAX)
+            self.a.alui(ALU_CMP, R_RAX, -1)
+            self.a.jcc(CC_NE, done)
+            self.win_call("GetLastError", [])
+            self.a.mov32(R_RAX, R_RAX)
+    }
+    self.call_rt(rt(RT_FILEERR))
+    self.a.bind(done)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+// Closes the file whose descriptor / handle is in rbx.
+fn Gen.close_rbx(mut self) {
+    if self.os == OS_LINUX {
+            self.a.mov(R_RDI, R_RBX)
+            self.sys(3)
+    } else if self.os == OS_WINDOWS {
+            self.a.mov(R_RCX, R_RBX)
+            self.win_call("CloseHandle", [])
+    }
+}
+
+fn Gen.rt_file_read(mut self) {
+    // rdi, rsi = path -> rax, rdx = what the file holds (a heap string),
+    // or rax = 0, rdx = -kind. Frame: [0] the string so far (a builder),
+    // [24] the chunk being read (on the heap: threads read files at
+    // once), [32] how much ReadFile read
+    buf := mm(R_RSP, 24)
+    top := self.a.label()
+    eof := self.a.label()
+    fail := self.a.label()
+    out := self.a.label()
+    self.a.push(R_RBX)
+    self.a.push(R_R12)
+    self.a.alui(ALU_SUB, R_RSP, 40)
+    self.a.movi(R_RAX, 0)
+    for k in 0..3 {
+        self.a.store(mm(R_RSP, 8 * k), R_RAX)
+    }
+    self.a.movi(R_RDX, 0)
+    self.call_rt(rt(RT_FILEOPEN))
+    self.a.mov(R_RDX, R_RAX)
+    self.a.movi(R_RAX, 0)
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_S, out)
+    self.a.mov(R_RBX, R_RDX)
+    self.a.movi(R_RDI, FL_CHUNK)
+    self.call_rt(rt(RT_ALLOC))
+    self.a.store(buf, R_RAX)
+    self.a.bind(top)
+    if self.os == OS_LINUX {
+            self.a.mov(R_RDI, R_RBX)
+            self.a.load(R_RSI, buf)
+            self.a.movi(R_RDX, FL_CHUNK)
+            self.sys(0)
+            self.a.alui(ALU_CMP, R_RAX, -4)
+            self.a.jcc(CC_E, top)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_S, fail)
+    } else if self.os == OS_WINDOWS {
+            nread := mm(R_RSP, 32)
+            ok := self.a.label()
+            self.a.mov(R_RCX, R_RBX)
+            self.a.load(R_RDX, buf)
+            self.a.movi(R_R8, FL_CHUNK)
+            self.a.lea(R_R9, nread)
+            self.a.movi(R_R10, 0)
+            self.win_call("ReadFile", [R_R10])
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, ok)
+            self.win_call("GetLastError", [])
+            self.a.mov32(R_RAX, R_RAX)
+            self.a.jmp(fail)
+            self.a.bind(ok)
+            self.a.load32(R_RAX, nread)
+    }
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, eof)
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.a.load(R_RSI, buf)
+    self.a.mov(R_RDX, R_RAX)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.jmp(top)
+    // a read failed: Linux says EISDIR here for a folder
+    self.a.bind(fail)
+    self.call_rt(rt(RT_FILEERR))
+    self.a.mov(R_R12, R_RAX)
+    self.close_rbx()
+    self.a.load(R_RDI, buf)
+    self.call_rt(rt(RT_FREE))
+    self.a.load(R_RDI, mm(R_RSP, 0))
+    self.call_rt(rt(RT_FREE))
+    self.a.movi(R_RAX, 0)
+    self.a.mov(R_RDX, R_R12)
+    self.a.jmp(out)
+    self.a.bind(eof)
+    self.close_rbx()
+    self.a.load(R_RDI, buf)
+    self.call_rt(rt(RT_FREE))
+    self.a.lea(R_RDI, mm(R_RSP, 0))
+    self.call_rt(rt(RT_SBFINISH))
+    self.a.bind(out)
+    self.a.alui(ALU_ADD, R_RSP, 40)
+    self.a.pop(R_R12)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_file_write(mut self) {
+    // rdi, rsi = path, rdx, rcx = text, r8 = 1 write (new or emptied), 2
+    // append -> rax = 0, or -kind
+    top := self.a.label()
+    done := self.a.label()
+    fail := self.a.label()
+    out := self.a.label()
+    // (frame: [0] how much WriteFile wrote)
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    self.a.alui(ALU_SUB, R_RSP, 16)
+    self.a.mov(R_R12, R_RDX)
+    self.a.mov(R_R13, R_RCX)
+    self.a.mov(R_RDX, R_R8)
+    self.call_rt(rt(RT_FILEOPEN))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_S, out)
+    self.a.mov(R_RBX, R_RAX)
+    self.a.bind(top)
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_E, done)
+    if self.os == OS_LINUX {
+            self.a.mov(R_RDI, R_RBX)
+            self.a.mov(R_RSI, R_R12)
+            self.a.mov(R_RDX, R_R13)
+            self.sys(1)
+            self.a.alui(ALU_CMP, R_RAX, -4)
+            self.a.jcc(CC_E, top)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_S, fail)
+    } else if self.os == OS_WINDOWS {
+            written := mm(R_RSP, 0)
+            ok := self.a.label()
+            self.a.mov(R_RCX, R_RBX)
+            self.a.mov(R_RDX, R_R12)
+            self.a.mov(R_R8, R_R13)
+            self.a.lea(R_R9, written)
+            self.a.movi(R_R10, 0)
+            self.win_call("WriteFile", [R_R10])
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, ok)
+            self.win_call("GetLastError", [])
+            self.a.mov32(R_RAX, R_RAX)
+            self.a.jmp(fail)
+            self.a.bind(ok)
+            self.a.load32(R_RAX, written)
+    }
+    self.a.alu(ALU_ADD, R_R12, R_RAX)
+    self.a.alu(ALU_SUB, R_R13, R_RAX)
+    self.a.jmp(top)
+    self.a.bind(fail)
+    self.call_rt(rt(RT_FILEERR))
+    self.a.mov(R_R12, R_RAX)
+    self.close_rbx()
+    self.a.mov(R_RAX, R_R12)
+    self.a.jmp(out)
+    self.a.bind(done)
+    self.close_rbx()
+    self.a.movi(R_RAX, 0)
+    self.a.bind(out)
+    self.a.alui(ALU_ADD, R_RSP, 16)
+    for r in [R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.rt_file_exists(mut self) {
+    // rdi, rsi = path -> rax = 1 if there's a file or folder there
+    self.a.push(R_RBX)
+    self.call_rt(rt(RT_FILEPATH))
+    self.a.mov(R_RBX, R_RAX)
+    if self.os == OS_LINUX {
+            self.a.mov(R_RDI, R_RAX)
+            self.a.movi(R_RSI, 0)
+            self.sys(21)
+    } else if self.os == OS_WINDOWS {
+            self.a.mov(R_RCX, R_RAX)
+            self.win_call("GetFileAttributesW", [])
+            self.a.movsxd(R_RAX, R_RAX)
+    }
+    self.a.push(R_RAX)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_FREE))
+    self.a.pop(R_RCX)
+    // Linux: 0 means it's there; Windows: -1 means it isn't
+    done := self.a.label()
+    self.a.movi(R_RAX, 1)
+    if self.os == OS_LINUX {
+            self.a.test(R_RCX, R_RCX)
+            self.a.jcc(CC_E, done)
+    } else if self.os == OS_WINDOWS {
+            self.a.alui(ALU_CMP, R_RCX, -1)
+            self.a.jcc(CC_NE, done)
+    }
+    self.a.movi(R_RAX, 0)
+    self.a.bind(done)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+fn Gen.rt_file_delete(mut self) {
+    // rdi, rsi = path -> rax = 0, or -kind
+    done := self.a.label()
+    self.a.push(R_RBX)
+    self.call_rt(rt(RT_FILEPATH))
+    self.a.mov(R_RBX, R_RAX)
+    if self.os == OS_LINUX {
+            self.a.mov(R_RDI, R_RAX)
+            self.sys(87)
+    } else if self.os == OS_WINDOWS {
+            ok := self.a.label()
+            end := self.a.label()
+            self.a.mov(R_RCX, R_RAX)
+            self.win_call("DeleteFileW", [])
+            // (0 only after the test: making a 0 changes the flags,
+            // and a stale error from an earlier call isn't this one's)
+            self.a.test32(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, ok)
+            self.win_call("GetLastError", [])
+            self.a.mov32(R_RAX, R_RAX)
+            self.a.jmp(end)
+            self.a.bind(ok)
+            self.a.movi(R_RAX, 0)
+            self.a.bind(end)
+    }
+    self.a.push(R_RAX)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_FREE))
+    self.a.pop(R_RAX)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, done)
+    self.call_rt(rt(RT_FILEERR))
+    self.a.bind(done)
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+

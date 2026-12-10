@@ -1,0 +1,14 @@
+fn risky(int i) -> int {
+    if i % 10 == 0 { fail("bad {i}") }
+    return i
+}
+total := 0
+for i in 0..300000 {
+    r := try risky(i)
+    if r == none {
+        total += 1
+    } else {
+        total += r.value % 3
+    }
+}
+print(total)

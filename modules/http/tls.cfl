@@ -1,0 +1,1001 @@
+// TLS (1.3: RFC 8446, and 1.2: RFC 5246), written in Corfli: what turns a TCP connection into
+// the encrypted one that https uses. http.cfl uses it for https:// links;
+// on its own it's for any protocol over TLS:
+//
+//     t := tls_connect("example.com", 443)     t.open says if it worked, t.error why not
+//     t.send("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+//     t.read_line()   t.read()   t.read_exact(n)   t.read_all()   t.close()
+//     t := tls_wrap(socket, "example.com")     TLS over a connection that's already open
+//
+// The server's certificate is checked (x509.cfl): signed by an authority
+// this computer trusts, made for this host name, and not out of date; and
+// the server proves it has the certificate's key. Pass verify = false only
+// for a server you run yourself with a self-made certificate.
+//
+// What it speaks: TLS 1.3 and TLS 1.2, key exchange with X25519 (in 1.2
+// also the P-256 and P-384 curves), and ChaCha20-Poly1305 or AES-GCM for
+// the data. Older
+// versions (TLS 1.1, SSL) and old ciphers are refused.
+
+include ../sockets/sockets.cfl
+include ../hash/hash.cfl
+include x509.cfl
+
+struct Tls {
+    Socket sock
+    bool open
+    bool ended
+    string error
+    string host
+    bool verify := true
+    // the keys for each direction, and how many records went that way
+    byte[] send_key
+    byte[] send_iv
+    byte[] send_secret
+    int.long sent
+    byte[] read_key
+    byte[] read_iv
+    byte[] read_secret
+    int.long got
+    bool sealed_in
+    bool sealed_out
+    // 13 or 12: the TLS version the server picked
+    int version := 13
+    // how records are encrypted: 1 ChaCha20-Poly1305, 2 AES-GCM
+    int cipher := 1
+    // the hash the handshake uses: 256 or 384
+    int hash := 256
+    // TLS 1.2: the keys for reading, until the server says "from now on"
+    byte[] wait_key
+    byte[] wait_iv
+    // what's been decrypted and not read yet (from `at`)
+    byte[] inbox
+    int at
+    // handshake messages arrive in pieces: what's here so far
+    byte[] shake
+    // every handshake message so far (both ways): the keys and the
+    // Finished checks are made from its hash
+    byte[] script
+    // the last record's type
+    int kind
+    // the server's certificates, its own first
+    byte[][] chain
+    // the protocol the server picked ("" if none): see tls_connect's alpn
+    string protocol
+}
+
+// n bytes nobody can guess, from the system.
+fn tls_random(int n) -> byte[] {
+    byte[] out := [0].repeat(n)
+    if os == "windows" {
+        unsafe win("advapi32.SystemFunction036", unsafe memory(out), n)
+    } else {
+        got := 0
+        while got < n {
+            r := unsafe sys(318, unsafe memory(out) + got, n - got, 0)
+            if r <= 0 {
+                break
+            }
+            got += int(r)
+        }
+    }
+    return out
+}
+
+// n as `bytes` bytes, highest first (how TLS writes numbers).
+fn tls_num(mut byte[] out, int.long n, int bytes) {
+    for k in 0..bytes {
+        out.add(byte(n >> (8 * (bytes - 1 - k)) & 255))
+    }
+}
+
+fn tls_read_num(byte[] b, int at, int bytes) -> int {
+    v := 0
+    for k in 0..bytes {
+        v = v << 8 | int(b[at + k])
+    }
+    return v
+}
+
+// HKDF-Expand-Label: a named secret made from another one.
+fn tls_label(byte[] secret, string label, byte[] context, int n) -> byte[] {
+    byte[] info := []
+    tls_num(info, n, 2)
+    name := net_bytes("tls13 {label}")
+    info.add(byte(name.len))
+    info.extend(name)
+    info.add(byte(context.len))
+    info.extend(context)
+    return hkdf_expand(256, secret, info, n)
+}
+
+fn tls_alert_text(int code) -> string {
+    switch code {
+        case 0:
+            return "the server closed the connection"
+        case 10:
+            return "the server got a message it didn't expect"
+        case 20:
+            return "the server couldn't check a record (bad record MAC)"
+        case 40:
+            return "the server refused the handshake (no TLS version or cipher in common: it may only speak TLS 1.1 or older)"
+        case 42, 43, 44, 45, 46:
+            return "the server didn't accept a certificate"
+        case 47:
+            return "the server found a mistake in the handshake (illegal parameter)"
+        case 48:
+            return "the server doesn't know the certificate authority"
+        case 50:
+            return "the server couldn't read a message (decode error)"
+        case 51:
+            return "the server couldn't check a signature (decrypt error)"
+        case 70:
+            return "the server only speaks TLS 1.1 or older, which isn't safe any more"
+        case 80:
+            return "the server had an error of its own"
+        case 86:
+            return "the server refused an insecure fallback"
+        case 109:
+            return "the server needs an extension this client doesn't send"
+        case 112:
+            return "the server doesn't know this host name"
+        case 116:
+            return "the server needs a client certificate"
+        case 120:
+            return "the server knows none of the protocols asked for"
+    }
+    return "the server sent alert {code}"
+}
+
+// The nonce for record number n: the IV with n mixed into its end.
+fn tls_nonce(byte[] iv, int.long n) -> byte[] {
+    out := iv.slice(0, 12)
+    for k in 0..8 {
+        out[11 - k] = out[11 - k] ^ byte(n >> (8 * k) & 255)
+    }
+    return out
+}
+
+fn Tls.fail(mut self, string why) -> bool {
+    if self.error == "" {
+        self.error = why
+    }
+    self.open = false
+    self.sock.close()
+    return false
+}
+
+// Encrypts or decrypts one record's bytes with the cipher in use.
+fn Tls.seal(self, byte[] key, byte[] nonce, byte[] aad, byte[] plain) -> byte[] {
+    if self.cipher == 2 {
+        return aes_gcm_seal(key, nonce, aad, plain)
+    }
+    return chacha_seal(key, nonce, aad, plain)
+}
+
+fn Tls.unseal(self, byte[] key, byte[] nonce, byte[] aad, byte[] sealed, mut bool ok) -> byte[] {
+    if self.cipher == 2 {
+        return aes_gcm_open(key, nonce, aad, sealed, ok)
+    }
+    return chacha_open(key, nonce, aad, sealed, ok)
+}
+
+// TLS 1.2: what's checked along with a record: its number, type and length.
+fn tls_aad12(int.long n, int kind, int size) -> byte[] {
+    byte[] aad := []
+    tls_num(aad, n, 8)
+    aad.extend([byte(kind), 3, 3])
+    tls_num(aad, size, 2)
+    return aad
+}
+
+// One record out. kind: 20 change cipher, 21 alert, 22 handshake, 23 data.
+fn Tls.put(mut self, int kind, byte[] data) -> bool {
+    byte[] rec := []
+    if self.sealed_out and self.version == 13 {
+        plain := data.slice(0, data.len)
+        plain.add(byte(kind))
+        byte[] head := [23, 3, 3]
+        tls_num(head, plain.len + 16, 2)
+        nonce := tls_nonce(self.send_iv, self.sent)
+        self.sent += 1
+        rec = head.slice(0, 5)
+        rec.extend(self.seal(self.send_key, nonce, head, plain))
+    } else if self.sealed_out {
+        aad := tls_aad12(self.sent, kind, data.len)
+        byte[] body := []
+        if self.cipher == 2 {
+            // AES-GCM: 4 bytes from the keys, 8 sent along (the record's number)
+            nonce := self.send_iv.slice(0, 4)
+            tls_num(nonce, self.sent, 8)
+            tls_num(body, self.sent, 8)
+            body.extend(self.seal(self.send_key, nonce, aad, data))
+        } else {
+            body = self.seal(self.send_key, tls_nonce(self.send_iv, self.sent), aad, data)
+        }
+        self.sent += 1
+        rec = [byte(kind), 3, 3]
+        tls_num(rec, body.len, 2)
+        rec.extend(body)
+    } else {
+        rec = [byte(kind), 3, 3]
+        tls_num(rec, data.len, 2)
+        rec.extend(data)
+    }
+    if !self.sock.send_bytes(rec) {
+        why := self.sock.error
+        return self.fail(why)
+    }
+    return true
+}
+
+// The next record in, decrypted: its bytes, and its type in self.kind.
+// Empty with self.kind == 0 when the connection ended or broke.
+fn Tls.next(mut self) -> byte[] {
+    byte[] none := []
+    while true {
+        self.kind = 0
+        head := self.sock.read_exact(5)
+        if head.len < 5 {
+            if self.sock.ended and head.len == 0 {
+                self.ended = true
+                self.open = false
+            } else if self.sock.error != "" {
+                why := self.sock.error
+                self.fail(why)
+            } else {
+                self.fail("the connection was cut in the middle of a record")
+            }
+            return none
+        }
+        n := tls_read_num(head, 3, 2)
+        if n > 16384 + 256 {
+            self.fail("this isn't TLS (the server sent something else)")
+            return none
+        }
+        body := self.sock.read_exact(n)
+        if body.len < n {
+            self.fail("the connection was cut in the middle of a record")
+            return none
+        }
+        kind := int(head[0])
+        if kind == 20 {
+            // "change cipher spec". TLS 1.2: the server's records are
+            // encrypted from here on. TLS 1.3: a leftover that means nothing
+            if self.version == 12 and self.wait_key.len > 0 {
+                self.read_key = self.wait_key
+                self.read_iv = self.wait_iv
+                self.wait_key.clear()
+                self.got = 0
+                self.sealed_in = true
+            }
+            continue
+        }
+        if self.sealed_in and self.version == 12 {
+            ok := false
+            byte[] plain := []
+            if self.cipher == 2 {
+                if body.len < 24 {
+                    self.fail("the server sent a record that's too short")
+                    return none
+                }
+                nonce := self.read_iv.slice(0, 4)
+                nonce.extend(body.slice(0, 8))
+                plain = self.unseal(self.read_key, nonce, tls_aad12(self.got, kind, body.len - 24), body.slice(8, body.len), ok)
+            } else {
+                plain = self.unseal(self.read_key, tls_nonce(self.read_iv, self.got), tls_aad12(self.got, kind, body.len - 16), body, ok)
+            }
+            self.got += 1
+            if !ok {
+                self.fail("a record didn't pass its check (changed on the way, or the keys don't match)")
+                return none
+            }
+            body = plain
+        } else if kind == 23 and self.sealed_in {
+            ok := false
+            nonce := tls_nonce(self.read_iv, self.got)
+            self.got += 1
+            plain := self.unseal(self.read_key, nonce, head, body, ok)
+            if !ok {
+                self.fail("a record didn't pass its check (changed on the way, or the keys don't match)")
+                return none
+            }
+            last := plain.len - 1
+            while last >= 0 and plain[last] == 0 {
+                last -= 1
+            }
+            if last < 0 {
+                self.fail("the server sent an empty record")
+                return none
+            }
+            kind = int(plain[last])
+            body = plain.slice(0, last)
+        } else if self.sealed_in and kind != 21 {
+            self.fail("the server sent an unencrypted record after the keys were set")
+            return none
+        }
+        if kind == 21 {
+            code := 0
+            if body.len >= 2 {
+                code = int(body[1])
+            }
+            if code == 0 {
+                self.ended = true
+                self.open = false
+                self.sock.close()
+            } else {
+                self.fail(tls_alert_text(code))
+            }
+            return none
+        }
+        self.kind = kind
+        return body
+    }
+}
+
+// The next whole handshake message (type in its first byte), from as many
+// records as it takes. Empty if the connection failed.
+fn Tls.message(mut self) -> byte[] {
+    byte[] none := []
+    while true {
+        if self.shake.len >= 4 {
+            n := tls_read_num(self.shake, 1, 3)
+            if self.shake.len >= 4 + n {
+                msg := self.shake.slice(0, 4 + n)
+                self.shake = self.shake.slice(4 + n, self.shake.len)
+                return msg
+            }
+        }
+        rec := self.next()
+        if self.kind != 22 {
+            if self.kind != 0 {
+                self.fail("the server sent data in the middle of the handshake")
+            } else if self.error == "" {
+                self.fail("the server closed the connection during the handshake")
+            }
+            return none
+        }
+        self.shake.extend(rec)
+    }
+}
+
+// How long this cipher's key is.
+fn Tls.key_size(self) -> int {
+    if self.cipher == 2 and self.hash == 256 {
+        return 16
+    }
+    return 32
+}
+
+// TLS 1.3: the traffic keys that come from a secret.
+fn Tls.keys_in(mut self, byte[] secret) {
+    byte[] nothing := []
+    self.read_secret = secret
+    self.read_key = tls_label(secret, "key", nothing, self.key_size())
+    self.read_iv = tls_label(secret, "iv", nothing, 12)
+    self.got = 0
+    self.sealed_in = true
+}
+
+fn Tls.keys_out(mut self, byte[] secret) {
+    byte[] nothing := []
+    self.send_secret = secret
+    self.send_key = tls_label(secret, "key", nothing, self.key_size())
+    self.send_iv = tls_label(secret, "iv", nothing, 12)
+    self.sent = 0
+    self.sealed_out = true
+}
+
+// An extension: its number, then its bytes with their length.
+fn tls_ext(mut byte[] out, int kind, byte[] data) {
+    tls_num(out, kind, 2)
+    tls_num(out, data.len, 2)
+    out.extend(data)
+}
+
+// The first message: what this client can do, and its half of the key
+// exchange.
+fn tls_hello(string host, byte[] random, byte[] public, string alpn) -> byte[] {
+    byte[] body := [3, 3]
+    body.extend(random)
+    body.add(32)
+    body.extend(tls_random(32))
+    // ciphers, the ones liked best first. TLS 1.3: ChaCha20-Poly1305,
+    // AES-128-GCM. TLS 1.2 (all with a fresh key exchange): ChaCha20,
+    // AES-128-GCM, AES-256-GCM, for RSA and ECDSA certificates
+    body.extend([0, 16, 0x13, 0x03, 0x13, 0x01, 0xcc, 0xa9, 0xcc, 0xa8, 0xc0, 0x2b, 0xc0, 0x2f, 0xc0, 0x2c, 0xc0, 0x30])
+    // compression: none
+    body.extend([1, 0])
+    byte[] exts := []
+    if !net_is_ip(host) and host.len > 0 {
+        name := net_bytes(host)
+        byte[] sni := []
+        tls_num(sni, name.len + 3, 2)
+        sni.add(0)
+        tls_num(sni, name.len, 2)
+        sni.extend(name)
+        tls_ext(exts, 0, sni)
+    }
+    // versions: 1.3, 1.2
+    tls_ext(exts, 43, [4, 3, 4, 3, 3])
+    // key exchange: x25519, P-256, P-384 (uncompressed points)
+    tls_ext(exts, 10, [0, 6, 0, 0x1d, 0, 0x17, 0, 0x18])
+    tls_ext(exts, 11, [1, 0])
+    // signatures this client can check
+    tls_ext(exts, 13, [0, 16, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1])
+    // TLS 1.2: keys tied to the whole handshake, and no renegotiation
+    byte[] nothing := []
+    tls_ext(exts, 23, nothing)
+    tls_ext(exts, 0xff01, [0])
+    byte[] share := []
+    tls_num(share, public.len + 4, 2)
+    tls_num(share, 0x1d, 2)
+    tls_num(share, public.len, 2)
+    share.extend(public)
+    tls_ext(exts, 51, share)
+    if alpn != "" {
+        byte[] names := []
+        for p in alpn.split(",") {
+            b := net_bytes(p.trim())
+            names.add(byte(b.len))
+            names.extend(b)
+        }
+        byte[] al := []
+        tls_num(al, names.len, 2)
+        al.extend(names)
+        tls_ext(exts, 16, al)
+    }
+    tls_num(body, exts.len, 2)
+    body.extend(exts)
+    byte[] msg := [1]
+    tls_num(msg, body.len, 3)
+    msg.extend(body)
+    return msg
+}
+
+// TLS 1.2's way to make keys: as many bytes as asked for, from a secret,
+// a label and a seed.
+fn Tls.prf(self, byte[] secret, string label, byte[] seed, int n) -> byte[] {
+    full := net_bytes(label)
+    full.extend(seed)
+    byte[] out := []
+    a := full.slice(0, full.len)
+    while out.len < n {
+        a = hmac(self.hash, secret, a)
+        block := a.slice(0, a.len)
+        block.extend(full)
+        out.extend(hmac(self.hash, secret, block))
+    }
+    return out.slice(0, n)
+}
+
+// The certificates in a Certificate message's list (from `at`), into
+// self.chain. with_extras: TLS 1.3, where each is followed by extensions.
+fn Tls.take_chain(mut self, byte[] msg, int at, bool with_extras) -> bool {
+    p := at
+    stop := p + 3 + tls_read_num(msg, p, 3)
+    p += 3
+    while p + 3 <= stop and stop <= msg.len {
+        n := tls_read_num(msg, p, 3)
+        p += 3
+        if p + n > msg.len {
+            return self.fail("the server's certificate list is cut short")
+        }
+        self.chain.add(msg.slice(p, p + n))
+        p += n
+        if with_extras {
+            if p + 2 > msg.len {
+                return self.fail("the server's certificate list is cut short")
+            }
+            p += 2 + tls_read_num(msg, p, 2)
+        }
+    }
+    if self.chain.len == 0 {
+        return self.fail("the server sent no certificate")
+    }
+    return true
+}
+
+// The rest of a TLS 1.2 handshake, after the server's hello.
+fn Tls.handshake12(mut self, byte[] client_random, byte[] server_random, int suite, bool tied, byte[] x_secret) -> bool {
+    key_size := 32
+    iv_size := 12
+    switch suite {
+        case 0xcca8, 0xcca9:
+            self.cipher = 1
+        case 0xc02f, 0xc02b:
+            self.cipher = 2
+            key_size = 16
+            iv_size = 4
+        case 0xc030, 0xc02c:
+            self.cipher = 2
+            self.hash = 384
+            iv_size = 4
+        default:
+            return self.fail("the server picked a cipher this client didn't offer")
+    }
+    self.version = 12
+    asked_for_cert := false
+    byte[] theirs := []
+    group := 0
+    proved := false
+    while true {
+        msg := self.message()
+        if msg.len == 0 {
+            return false
+        }
+        kind := int(msg[0])
+        if kind == 11 {
+            if !self.take_chain(msg, 4, false) {
+                return false
+            }
+        } else if kind == 12 {
+            // the server's half of the key exchange, signed with its
+            // certificate's key together with both sides' random bytes
+            if self.chain.len == 0 or msg.len < 12 or msg[4] != 3 {
+                return self.fail("the server's key exchange isn't one this client knows")
+            }
+            group = tls_read_num(msg, 5, 2)
+            n := int(msg[7])
+            if 8 + n + 4 > msg.len {
+                return self.fail("the server's key exchange is cut short")
+            }
+            theirs = msg.slice(8, 8 + n)
+            scheme := tls_read_num(msg, 8 + n, 2)
+            sn := tls_read_num(msg, 10 + n, 2)
+            if self.verify {
+                signed := client_random.slice(0, 32)
+                signed.extend(server_random)
+                signed.extend(msg.slice(4, 8 + n))
+                why := x509_check_signature(self.chain[0], scheme, signed, msg.slice(12 + n, min(12 + n + sn, msg.len)), true)
+                if why != "" {
+                    return self.fail("the server couldn't prove it owns its certificate: {why}")
+                }
+            }
+            proved = true
+        } else if kind == 13 {
+            asked_for_cert = true
+        } else if kind == 14 {
+            self.script.extend(msg)
+            break
+        } else if kind != 22 {
+            return self.fail("the server sent handshake message {kind}, which doesn't belong here")
+        }
+        self.script.extend(msg)
+    }
+    if !proved {
+        return self.fail("the server never proved who it is (a cipher without a fresh key exchange?)")
+    }
+    if self.verify {
+        why := x509_check_chain(self.chain, self.host)
+        if why != "" {
+            return self.fail("the server's certificate can't be trusted: {why}")
+        }
+    }
+    // this side's half, and the secret both now share
+    byte[] mine := []
+    byte[] shared := []
+    if group == 0x1d and theirs.len == 32 {
+        mine = x25519_public(x_secret)
+        shared = x25519(x_secret, theirs)
+    } else if group == 0x17 {
+        secret := tls_random(32)
+        mine = ecdh_public(256, secret)
+        shared = ecdh_shared(256, secret, theirs)
+    } else if group == 0x18 {
+        secret := tls_random(48)
+        mine = ecdh_public(384, secret)
+        shared = ecdh_shared(384, secret, theirs)
+    }
+    if shared.len == 0 or mine.len == 0 or bytes_hex(shared) == bytes_hex([byte(0)].repeat(32)) {
+        return self.fail("the server's key exchange uses a curve this client doesn't have, or a bad point")
+    }
+    if asked_for_cert {
+        byte[] none_cert := [11, 0, 0, 3, 0, 0, 0]
+        self.script.extend(none_cert)
+        if !self.put(22, none_cert) {
+            return false
+        }
+    }
+    byte[] cke := [16]
+    tls_num(cke, mine.len + 1, 3)
+    cke.add(byte(mine.len))
+    cke.extend(mine)
+    self.script.extend(cke)
+    if !self.put(22, cke) {
+        return false
+    }
+    randoms := client_random.slice(0, 32)
+    randoms.extend(server_random)
+    byte[] master := []
+    if tied {
+        master = self.prf(shared, "extended master secret", sha(self.hash, self.script), 48)
+    } else {
+        master = self.prf(shared, "master secret", randoms, 48)
+    }
+    swapped := server_random.slice(0, 32)
+    swapped.extend(client_random)
+    block := self.prf(master, "key expansion", swapped, 2 * key_size + 2 * iv_size)
+    self.put(20, [1])
+    self.send_key = block.slice(0, key_size)
+    self.send_iv = block.slice(2 * key_size, 2 * key_size + iv_size)
+    self.sent = 0
+    self.sealed_out = true
+    self.wait_key = block.slice(key_size, 2 * key_size)
+    self.wait_iv = block.slice(2 * key_size + iv_size, 2 * key_size + 2 * iv_size)
+    byte[] fin := [20, 0, 0, 12]
+    fin.extend(self.prf(master, "client finished", sha(self.hash, self.script), 12))
+    if !self.put(22, fin) {
+        return false
+    }
+    self.script.extend(fin)
+    // the server's: a session ticket maybe, then its Finished
+    while true {
+        msg := self.message()
+        if msg.len == 0 {
+            return false
+        }
+        if msg[0] == 4 {
+            self.script.extend(msg)
+            continue
+        }
+        if msg[0] != 20 or !self.sealed_in {
+            return self.fail("the server didn't finish the handshake properly")
+        }
+        want := self.prf(master, "server finished", sha(self.hash, self.script), 12)
+        if bytes_hex(want) != bytes_hex(msg.slice(4, msg.len)) {
+            return self.fail("the handshake's check doesn't match (someone changed it on the way?)")
+        }
+        break
+    }
+    self.script.clear()
+    self.open = true
+    return true
+}
+
+// The handshake. False (with self.error) if anything is off.
+fn Tls.handshake(mut self, string alpn) -> bool {
+    byte[] nothing := []
+    byte[] zeros := [0].repeat(32)
+    secret := tls_random(32)
+    client_random := tls_random(32)
+    hello := tls_hello(self.host, client_random, x25519_public(secret), alpn)
+    self.script = hello.slice(0, hello.len)
+    if !self.put(22, hello) {
+        return false
+    }
+    sh := self.message()
+    if sh.len == 0 {
+        return false
+    }
+    if sh[0] != 2 or sh.len < 4 + 2 + 32 + 1 {
+        return self.fail("the server's first message isn't a hello")
+    }
+    server_random := sh.slice(6, 38)
+    retry := "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+    if bytes_hex(server_random) == retry {
+        return self.fail("the server wants a key exchange this client doesn't have for TLS 1.3 (only X25519)")
+    }
+    at := 38
+    at += 1 + int(sh[at])
+    if at + 3 > sh.len {
+        return self.fail("the server's hello is cut short")
+    }
+    suite := tls_read_num(sh, at, 2)
+    at += 3
+    version := tls_read_num(sh, 4, 2)
+    tied := false
+    byte[] theirs := []
+    if at + 2 <= sh.len {
+        stop := at + 2 + tls_read_num(sh, at, 2)
+        at += 2
+        while at + 4 <= stop and stop <= sh.len {
+            kind := tls_read_num(sh, at, 2)
+            n := tls_read_num(sh, at + 2, 2)
+            at += 4
+            if kind == 43 and n == 2 {
+                version = tls_read_num(sh, at, 2)
+            }
+            if kind == 51 and n >= 4 and tls_read_num(sh, at, 2) == 0x1d {
+                theirs = sh.slice(at + 4, at + n)
+            }
+            if kind == 23 {
+                tied = true
+            }
+            if kind == 16 and n >= 3 {
+                self.protocol = net_text_part(sh, at + 3, min(at + 3 + int(sh[at + 2]), at + n))
+            }
+            at += n
+        }
+    }
+    self.script.extend(sh)
+    if version == 0x0303 {
+        // a 1.3 server made to answer as 1.2 marks its random bytes
+        mark := bytes_hex(server_random.slice(24, 32))
+        if mark == "444f574e47524401" or mark == "444f574e47524400" {
+            return self.fail("someone between here and the server tried to force an older TLS version")
+        }
+        return self.handshake12(client_random, server_random, suite, tied, secret)
+    }
+    if version != 0x0304 {
+        return self.fail("this server only speaks TLS 1.1 or older, which isn't safe any more")
+    }
+    if suite == 0x1301 {
+        self.cipher = 2
+    } else if suite != 0x1303 {
+        return self.fail("the server picked a cipher this client didn't offer")
+    }
+    if theirs.len != 32 {
+        return self.fail("the server picked a key exchange this client didn't offer")
+    }
+    shared := x25519(secret, theirs)
+    if bytes_hex(shared) == bytes_hex(zeros) {
+        return self.fail("the server sent a bad key share")
+    }
+    // the key schedule (RFC 8446, 7.1)
+    empty_hash := sha256(nothing)
+    early := hkdf_extract(256, zeros, zeros)
+    hs := hkdf_extract(256, tls_label(early, "derived", empty_hash, 32), shared)
+    hello_hash := sha256(self.script)
+    client_hs := tls_label(hs, "c hs traffic", hello_hash, 32)
+    server_hs := tls_label(hs, "s hs traffic", hello_hash, 32)
+    master := hkdf_extract(256, tls_label(hs, "derived", empty_hash, 32), zeros)
+    self.keys_in(server_hs)
+
+    // the rest of the server's side, encrypted
+    asked_for_cert := false
+    proved := false
+    while true {
+        msg := self.message()
+        if msg.len == 0 {
+            return false
+        }
+        kind := int(msg[0])
+        if kind == 8 {
+            // encrypted extensions: the protocol it picked
+            p := 4 + 2
+            while p + 4 <= msg.len {
+                ek := tls_read_num(msg, p, 2)
+                en := tls_read_num(msg, p + 2, 2)
+                if ek == 16 and en >= 3 and p + 4 + en <= msg.len {
+                    self.protocol = net_text_part(msg, p + 7, p + 7 + int(msg[p + 6]))
+                }
+                p += 4 + en
+            }
+        } else if kind == 13 {
+            asked_for_cert = true
+        } else if kind == 11 {
+            if !self.take_chain(msg, 5 + int(msg[4]), true) {
+                return false
+            }
+        } else if kind == 15 {
+            // the server signs everything so far with its certificate's key
+            if self.chain.len == 0 or msg.len < 8 {
+                return self.fail("the server signed before showing a certificate")
+            }
+            if self.verify {
+                scheme := tls_read_num(msg, 4, 2)
+                n := tls_read_num(msg, 6, 2)
+                signed := [byte(32)].repeat(64)
+                signed.extend(net_bytes("TLS 1.3, server CertificateVerify"))
+                signed.add(0)
+                signed.extend(sha256(self.script))
+                why := x509_check_signature(self.chain[0], scheme, signed, msg.slice(8, min(8 + n, msg.len)))
+                if why != "" {
+                    return self.fail("the server couldn't prove it owns its certificate: {why}")
+                }
+            }
+            proved = true
+        } else if kind == 20 {
+            key := tls_label(server_hs, "finished", nothing, 32)
+            want := hmac(256, key, sha256(self.script))
+            if bytes_hex(want) != bytes_hex(msg.slice(4, msg.len)) {
+                return self.fail("the handshake's check doesn't match (someone changed it on the way?)")
+            }
+            self.script.extend(msg)
+            break
+        } else {
+            return self.fail("the server sent handshake message {kind}, which doesn't belong here")
+        }
+        self.script.extend(msg)
+    }
+    if !proved {
+        return self.fail("the server never proved who it is")
+    }
+    if self.verify {
+        why := x509_check_chain(self.chain, self.host)
+        if why != "" {
+            return self.fail("the server's certificate can't be trusted: {why}")
+        }
+    }
+    done_hash := sha256(self.script)
+    // this side's part: a leftover "change cipher" for old middleboxes,
+    // no certificate if one was asked for, and the Finished check
+    self.put(20, [1])
+    self.keys_out(client_hs)
+    if asked_for_cert {
+        byte[] none_cert := [11, 0, 0, 4, 0, 0, 0, 0]
+        self.script.extend(none_cert)
+        if !self.put(22, none_cert) {
+            return false
+        }
+    }
+    key := tls_label(client_hs, "finished", nothing, 32)
+    byte[] fin := [20, 0, 0, 32]
+    fin.extend(hmac(256, key, sha256(self.script)))
+    if !self.put(22, fin) {
+        return false
+    }
+    self.keys_in(tls_label(master, "s ap traffic", done_hash, 32))
+    self.keys_out(tls_label(master, "c ap traffic", done_hash, 32))
+    self.script.clear()
+    self.open = true
+    return true
+}
+
+// TLS over a connection that's already open (after a proxy, or a
+// protocol's STARTTLS). host is the name the certificate has to be for.
+fn tls_wrap(Socket sock, string host, bool verify := true, string alpn := "") -> Tls {
+    t := Tls(sock = sock, host = host.lower(), verify = verify)
+    if !t.sock.open {
+        t.error = t.sock.error
+        if t.error == "" {
+            t.error = "the socket isn't open"
+        }
+        return t
+    }
+    t.handshake(alpn)
+    return t
+}
+
+// An encrypted connection to host:port. alpn names the protocols to offer
+// ("http/1.1", or several with commas); t.protocol is the one picked.
+fn tls_connect(string host, int port, int timeout := 15000, bool verify := true, string alpn := "") -> Tls {
+    return tls_wrap(tcp_connect(host, port, timeout), host, verify, alpn)
+}
+
+fn Tls.send_bytes(mut self, byte[] data) -> bool {
+    if !self.open {
+        if self.error == "" {
+            self.error = "the connection isn't open"
+        }
+        return false
+    }
+    at := 0
+    while at < data.len or data.len == 0 {
+        n := min(16000, data.len - at)
+        if !self.put(23, data.slice(at, at + n)) {
+            return false
+        }
+        at += n
+        if data.len == 0 {
+            break
+        }
+    }
+    return true
+}
+
+fn Tls.send(mut self, string text) -> bool {
+    return self.send_bytes(net_bytes(text))
+}
+
+fn Tls.buffered(self) -> int {
+    return self.inbox.len - self.at
+}
+
+// Takes in the next record of data. False when no more came.
+fn Tls.fill(mut self) -> bool {
+    byte[] nothing := []
+    if !self.open {
+        return false
+    }
+    if self.at > 0 and self.at == self.inbox.len {
+        self.inbox.clear()
+        self.at = 0
+    } else if self.at > 65536 {
+        self.inbox = self.inbox.slice(self.at, self.inbox.len)
+        self.at = 0
+    }
+    while true {
+        rec := self.next()
+        if self.kind == 0 {
+            return false
+        }
+        if self.kind == 23 {
+            if rec.len == 0 {
+                continue
+            }
+            self.inbox.extend(rec)
+            return true
+        }
+        if self.kind != 22 {
+            self.fail("the server sent a record of an unknown type")
+            return false
+        }
+        // after the handshake: session tickets (not used), or new keys
+        self.shake.extend(rec)
+        while self.shake.len >= 4 and self.shake.len >= 4 + tls_read_num(self.shake, 1, 3) {
+            n := tls_read_num(self.shake, 1, 3)
+            kind := int(self.shake[0])
+            asks := n >= 1 and self.shake[4] == 1
+            self.shake = self.shake.slice(4 + n, self.shake.len)
+            if kind == 24 and self.version == 13 {
+                self.keys_in(tls_label(self.read_secret, "traffic upd", nothing, 32))
+                if asks {
+                    self.put(22, [24, 0, 0, 1, 0])
+                    self.keys_out(tls_label(self.send_secret, "traffic upd", nothing, 32))
+                }
+            }
+        }
+    }
+}
+
+// The bytes that came: waits for at least one, gives back at most `max`.
+// Empty when the other side closed, the time ran out or it broke.
+fn Tls.read(mut self, int max := 65536) -> byte[] {
+    if self.buffered() == 0 {
+        self.fill()
+    }
+    n := min(self.buffered(), max)
+    out := self.inbox.slice(self.at, self.at + n)
+    self.at += n
+    return out
+}
+
+fn Tls.read_text(mut self) -> string {
+    return net_text(self.read())
+}
+
+fn Tls.read_exact(mut self, int n) -> byte[] {
+    while self.buffered() < n {
+        if !self.fill() {
+            break
+        }
+    }
+    have := min(self.buffered(), n)
+    out := self.inbox.slice(self.at, self.at + have)
+    self.at += have
+    return out
+}
+
+fn Tls.read_all(mut self) -> byte[] {
+    while self.fill() {
+    }
+    out := self.inbox.slice(self.at, self.inbox.len)
+    self.at = self.inbox.len
+    return out
+}
+
+fn Tls.read_line(mut self) -> string {
+    scan := self.at
+    while true {
+        while scan < self.inbox.len {
+            if self.inbox[scan] == 10 {
+                stop := scan
+                if stop > self.at and self.inbox[stop - 1] == 13 {
+                    stop -= 1
+                }
+                line := net_text_part(self.inbox, self.at, stop)
+                self.at = scan + 1
+                return line
+            }
+            scan += 1
+        }
+        before := self.at
+        if !self.fill() {
+            line := net_text_part(self.inbox, self.at, self.inbox.len)
+            self.at = self.inbox.len
+            return line
+        }
+        scan -= before - self.at
+    }
+}
+
+// Says goodbye (so the other side knows nothing was cut off) and closes.
+fn Tls.close(mut self) {
+    if self.open and self.sealed_out {
+        self.put(21, [1, 0])
+    }
+    self.open = false
+    self.sock.close()
+}

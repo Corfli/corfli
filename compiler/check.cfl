@@ -1,0 +1,1612 @@
+// Name resolution and type checking: turns the syntax tree into typed IR.
+// (Part 1: the checker's state, types, constants, and what a program
+// declares. The statements and expressions follow in check_code.cfl.)
+include ir.cfl
+include load.cfl
+include wide.cfl
+include floats.cfl
+
+// "no such variable", where a variable's key is expected
+const NO_VAR := 0x7FFFFFFF
+
+// A value known while compiling.
+enum CVal {
+    // a whole number, and its type (-1: untyped, it adapts to where it's used)
+    IntVal(Wide, int)
+    BoolVal(bool)
+    CharVal(int)
+    StrVal(string)
+    FloatVal(double)
+}
+
+// What working out a constant gave: a value, "this isn't a constant", or
+// a mistake that has been reported.
+enum CR {
+    Is(CVal)
+    NotConst
+    Failed
+}
+
+enum State { Pending, InProgress, Done }
+
+struct PInfo {
+    string name
+    int ty
+    bool is_mut
+    CVal? dflt
+    int.long span
+}
+
+struct FnInfo {
+    string name
+    // a method: `self` (its first parameter) can change the struct's fields
+    bool self_mut
+    int file
+    bool is_async
+    // its name as written (`move`, where name is `Player.move`)
+    string short
+    // where its body is: src.slots[slot], or for a function the checker
+    // wrote itself (hidden) its own made[slot]
+    int slot
+    bool hidden
+    // does its body give back a value anywhere? (known once it's being checked)
+    bool gives
+    int.long name_span
+    PInfo[] params
+    // the type written after -> (-1: none written)
+    int ret_decl
+    State state
+    // the type it gives back, once worked out (-1: not yet)
+    int ret := -1
+}
+
+struct ConstInfo {
+    int file
+    int item
+    int.long span
+    State state
+    CVal? val
+}
+
+// A field's default: none (the type's zero), nothing (a struct an enum's
+// value can carry, in an enum that doesn't hold that value now), a
+// constant, or for a struct or list field a value built from constants
+// (`Point(1, 0)`, `[1, 2]`), made anew each time (the file it's in, and
+// the expression).
+enum FieldDefault {
+    NoDefault
+    Nothing
+    ConstDefault(CVal)
+    Built(int, Expr)
+}
+
+// An enum whose values carry something. It is kept as a struct: which
+// value it is (a number, in the first field) and a field for each thing
+// carried. Values share fields of the same type.
+struct DVariant {
+    string name
+    // each thing it carries: the field's name
+    string[] slots
+}
+
+struct DataEnum {
+    DVariant[] variants
+}
+
+// What's known while one function is checked.
+struct Cx {
+    int file
+    bool is_main
+    string name
+    Var[] locals
+    // the scopes open now: each one's block, and where its names start
+    // in the undo list
+    int[] scope_blocks
+    int[] scope_undo
+    // every name seen now, by name (NO_VAR: none of that name now), and
+    // what each name made in an open scope replaced (undone when its
+    // scope closes)
+    int[string] vis
+    string[] undo_names
+    int[] undo_keys
+    // each variable's version now, by key
+    int[int] cur_ver
+    int loop_depth
+    int ret_decl := -1
+    int[] ret_tys
+    int.long[] ret_spans
+    int top_block
+    // lists being looped over with `for x in list` (they can't change size)
+    int[] walking
+    // in a `mut self` method: self, whose fields may change (has_mut_self)
+    bool has_mut_self
+    int mut_self
+    // variables changed so far (see for_each), and whether a function
+    // was called or the code waits (then globals may change too), and
+    // which functions (-1: something else runs meanwhile)
+    int[] written
+    bool calls
+    int[] callees
+    // the function being checked (its number; -2: the main file's code)
+    int fid := -1
+    // (local, version) -> the `:=` that made it without a written type,
+    // as (file, offset): such a variable can be made wider (see run)
+    int.long[int.long] auto_local
+    // inside `unsafe ...`
+    int unsafe_depth
+}
+
+fn Cx.cur_block(self) -> int {
+    return self.scope_blocks[self.scope_blocks.len - 1]
+}
+
+fn Cx.open_scope(mut self, int block) {
+    self.scope_blocks.add(block)
+    self.scope_undo.add(self.undo_names.len)
+}
+
+// Closes the innermost scope: its names are gone, the ones they hid back.
+fn Cx.pop_scope(mut self) {
+    from := self.scope_undo.pop()
+    self.scope_blocks.pop()
+    while self.undo_names.len > from {
+        self.vis[self.undo_names.pop()] = self.undo_keys.pop()
+    }
+}
+
+// What a name means in the scopes open now (NO_VAR: nothing).
+fn Cx.seen(self, string name) -> int {
+    return self.vis.get(name, NO_VAR)
+}
+
+fn is_builtin(string name) -> bool {
+    return name == "print" or name == "input" or name == "exit"
+}
+
+// Built in too, but the names stay free: a variable can be called `round`,
+// and a function of the program's own with one of these names wins.
+// (a switch: no list is made for each name asked about)
+fn is_soft_builtin(string name) -> bool {
+    switch name {
+        case "wait", "clock", "assert", "sqrt", "abs", "floor", "ceil", "round", "min", "max", "sin", "cos", "tan", "atan", "atan2", "exp", "log", "log2", "log10", "pow", "read_file", "write_file", "append_file", "file_exists", "delete_file", "key", "random", "seed", "clear", "cursor", "color", "hide_cursor", "show_cursor", "cores", "sys", "win", "win_function", "memory", "memory_text", "web", "error", "fail", "float_bits", "bits_float", "embed_file":
+            return true
+        default: return false
+    }
+}
+
+fn is_type_name(string name) -> bool {
+    switch name {
+        case "int", "byte", "bool", "char", "string", "double", "float", "address": return true
+        default: return false
+    }
+}
+
+// A pair of 32-bit numbers as one key (a file and an offset, a variable
+// and its version).
+fn pair_key(int a, int b) -> int.long {
+    return int.long(a) << 32 | int.long(b)
+}
+
+// Which set of map helpers a key type uses (see prelude/lists.cfl); "":
+// it can't be a key.
+fn map_kind(int k) -> string {
+    if k == T_STR {
+        return "s"
+    }
+    if k == T_CHAR or ty_is_enum(k) {
+        return "c"
+    }
+    if ty_is_int(k) {
+        return "i"
+    }
+    return ""
+}
+
+// The type that holds every value of two whole-number types: the wider
+// one, or for signed and unsigned a signed one wider than both (int and
+// unsigned int meet in int.long); -1 for a 64-bit unsigned and a signed
+// number.
+fn unify_ints(int a, int b) -> int {
+    if !ty_is_int(a) or !ty_is_int(b) {
+        return -1
+    }
+    if ty_is_signed(a) == ty_is_signed(b) {
+        if ty_bits(a) >= ty_bits(b) {
+            return a
+        }
+        return b
+    }
+    s := b
+    u := a
+    if ty_is_signed(a) {
+        s = a
+        u = b
+    }
+    if ty_bits(s) > ty_bits(u) {
+        return s
+    }
+    for t in [T_I16, T_I32, T_I64] {
+        if ty_bits(t) > ty_bits(u) {
+            return t
+        }
+    }
+    return -1
+}
+
+// The smallest and the biggest number a type holds.
+fn ty_min(int t) -> Wide {
+    if ty_is_signed(t) {
+        return wide_neg(wide_shl_size(Wide(m0 = 1), ty_bits(t) - 1))
+    }
+    return Wide()
+}
+
+fn ty_max(int t) -> Wide {
+    if ty_is_signed(t) {
+        return wide_sub(wide_shl_size(Wide(m0 = 1), ty_bits(t) - 1), Wide(m0 = 1))
+    }
+    if t == T_CHAR {
+        return Wide(m0 = 0x10FFFF)
+    }
+    return wide_sub(wide_shl_size(Wide(m0 = 1), ty_bits(t)), Wide(m0 = 1))
+}
+
+fn fits(Wide v, int t) -> bool {
+    // (a small number that isn't negative: only a byte-sized type can be
+    // too small for it)
+    if !v.neg and v.m3 == 0 and v.m2 == 0 and v.m1 == 0 and v.m0 < 0x8000 {
+        return v.m0 <= 255 or ty_bits(t) > 8
+    }
+    return wide_cmp(v, ty_min(t)) >= 0 and wide_cmp(v, ty_max(t)) <= 0
+}
+
+// The type a plain number takes on its own (-1: it fits none).
+fn default_int(Wide v) -> int {
+    if fits(v, T_I32) {
+        return T_I32
+    }
+    if fits(v, T_I64) {
+        return T_I64
+    }
+    if fits(v, T_U64) {
+        return T_U64
+    }
+    return -1
+}
+
+fn range_text(int t) -> string {
+    return "{ty_min(t).text()} to {ty_max(t).text()}"
+}
+
+// A whole number's low 64 bits, as int.long.
+fn wide_i64(Wide w) -> int.long {
+    u := w.lo_bits()
+    return wrap_add(wrap_mul(int.long(u >> 1), 2), int.long(u & 1))
+}
+
+// Can a thread give back a value of this type?
+fn thread_result(int t) -> bool {
+    return ty_is_int(t) or ty_is_list(t) or ty_is_struct(t) or ty_is_enum(t) or t == T_BOOL or t == T_CHAR or t == T_STR or t == T_F64
+}
+
+fn printable(int t) -> bool {
+    return ty_is_int(t) or ty_is_list(t) or ty_is_struct(t) or ty_is_enum(t) or t == T_BOOL or t == T_CHAR or t == T_STR or t == T_ADDR or t == T_NEVER or t == T_F64
+}
+
+// Can every value of this whole-number type become a double exactly?
+fn fits_double(int t) -> bool {
+    return ty_is_int(t) and ty_bits(t) <= 32
+}
+
+// How many letters have to change to turn one word into the other.
+fn edit_distance(string x, string y) -> int {
+    a := x.chars()
+    b := y.chars()
+    int[] prev := []
+    for j in 0..b.len + 1 {
+        prev.add(j)
+    }
+    for i in 1..a.len + 1 {
+        cur := [i].repeat(b.len + 1)
+        for j in 1..b.len + 1 {
+            c := 1
+            if a[i - 1] == b[j - 1] {
+                c = 0
+            }
+            cur[j] = min(min(prev[j] + 1, cur[j - 1] + 1), prev[j - 1] + c)
+        }
+        prev = cur
+    }
+    return prev[b.len]
+}
+
+// Names and what they stand for (a list can hold these: one for each file).
+struct NameMap {
+    int[string] ids
+}
+
+// A borrow that only a call in the way stopped: decided once every function
+// is checked, by what the functions called can change (see run_once).
+struct BorrowLater {
+    int fid
+    int key
+    // the global it borrows from (-1: a mut parameter, which any global may be)
+    int global
+    int[] callees
+}
+
+struct Checker {
+    // the program: its files as trees, which files each includes, the
+    // file it starts in, and the files as text
+    // the program: its files, and the blocks of code (see prepare)
+    Loaded src
+    // the bodies of the functions the checker writes itself
+    Block[][] made
+    bool target_windows
+    bool target_web
+    // `arch` ("": x86_64)
+    string target_arch
+    Types types
+    Diag[] diags
+    FnInfo[] fns
+    // the declarations of functions the checker wrote itself
+    int[string] glob_fns
+    // by "file:name"
+    // (the priv ones: a map for each file, and all of them in the order made)
+    NameMap[] priv_fns
+    int[] priv_order
+    ConstInfo[] consts
+    int[string] glob_consts
+    NameMap[] priv_consts
+    // every constant's name, whichever file it's in (const_eval asks this
+    // first: most names aren't constants)
+    bool[string] const_names
+    // visible[f][g]: file f sees what file g declares
+    Var[] globals
+    int[string] global_names
+    // each global's type before its line runs (-1: not known)
+    int[] global_pre
+    bool[] global_in_fns
+    // each function once checked (out_done: it has been)
+    Func[] out
+    bool[] out_done
+    bool unicode
+    int blocks
+    int[string] structs
+    int[string] enums
+    // methods: "struct.name" -> the function, and the same by struct
+    // (method_maps[struct], by name: no key to make for each call)
+    int[string] methods
+    NameMap[] method_maps
+    bool screen
+    // Each struct's field defaults
+    FieldDefault[][] struct_defaults
+    // enums whose values carry something (`Num(int)`), by their struct
+    DataEnum[int] data_enums
+    int unpacks
+    // hidden variables for maps a for loop goes through
+    int map_loops
+    // a value's name -> the enums that have it: variant_at gives a place
+    // in the two lists (their structs, which value in each)
+    int[string] variant_at
+    int[][] variant_structs
+    int[][] variant_which
+    // how deep field defaults are being built (a default that needs itself)
+    int default_depth
+    // Number types that grow: a variable made with := and no written type
+    // takes the type of everything put in it later. `requests` are what
+    // this check found (`total := 0`, then `total += big`: total's `:=`
+    // wants int.long); `hints` are the ones from the check before. Both
+    // by (file, offset).
+    int[int.long] hints
+    int[int.long] requests
+    // (global, version) -> its `:=`, like Cx.auto_local
+    int.long[int.long] auto_global
+    // `timer` on its own: a global timer made when the program starts,
+    // seen from every file (when the timer prelude is in); -1: none
+    int timer_global := -1
+    // types of the hidden functions' parameters (see try_expr)
+    int[] known_tys
+    // the list helpers made so far (see template): name and parameter
+    // types -> the function
+    int[string] templates
+    // borrows decided at the end (see BorrowLater)
+    BorrowLater[] later
+    // a `thread f()` was checked (see threads_check)
+    bool starts_threads
+    // how many threads the passes after checking may use
+    int jobs := 1
+}
+
+// A checker for a loaded program that `prepare` got ready. (Made where
+// the program is a local variable, so it's handed over, not copied.)
+fn Checker.err(mut self, int.long sp, string msg) {
+    d := Diag(msg = msg, has_span = true, span = sp)
+    self.diags.add(d)
+}
+
+// An error with a note under it.
+fn Checker.err_note(mut self, int.long sp, string msg, string note) {
+    d := Diag(msg = msg, has_span = true, span = sp, notes = [note])
+    self.diags.add(d)
+}
+
+// Where a span is, as file:line:column.
+fn Checker.at(self, int.long sp) -> string {
+    line, col := self.src.srcs[span_file(sp)].line_col(span_lo(sp))
+    return "{self.src.srcs[span_file(sp)].display}:{line}:{col}"
+}
+
+fn Checker.new_block(mut self) -> int {
+    self.blocks += 1
+    return self.blocks
+}
+
+// ---------- types ----------
+
+// Can a list of threads give back values of this type (as a list of
+// them: there are no lists of lists)?
+fn Checker.threads_result(mut self, int t) -> bool {
+    return thread_result(t) and !ty_is_list(t) and self.types.list_of(t) >= 0
+}
+
+// One type name, without what's written after it ([], ?): -1 if there's
+// no such type.
+fn Checker.resolve_one(self, TypeSyn t) -> int {
+    if t.name.starts_with("\x01") {
+        // a type the checker itself wrote down (see try_expr)
+        i := (try int(t.name.slice(1, t.name.len))).or(-1)
+        if i < 0 or i >= self.known_tys.len {
+            return -1
+        }
+        return self.known_tys[i]
+    }
+    if !t.is_unsigned and t.sub == "" {
+        if t.name in self.structs {
+            return ty_struct(self.structs[t.name])
+        }
+        if t.name in self.enums {
+            return ty_enum(self.enums[t.name])
+        }
+    }
+    if t.name == "int" {
+        if !t.is_unsigned {
+            if t.sub == "" {
+                return T_I32
+            }
+            if t.sub == "short" {
+                return T_I16
+            }
+            if t.sub == "long" {
+                return T_I64
+            }
+            return -1
+        }
+        if t.sub == "" {
+            return T_U32
+        }
+        if t.sub == "short" {
+            return T_U16
+        }
+        if t.sub == "long" {
+            return T_U64
+        }
+        return -1
+    }
+    if t.is_unsigned or t.sub != "" {
+        return -1
+    }
+    switch t.name {
+        case "byte": return T_U8
+        case "bool": return T_BOOL
+        case "char": return T_CHAR
+        case "string": return T_STR
+        case "double": return T_F64
+        default: return -1
+    }
+}
+
+// The type a written type means (-1: none), saying nothing if there's none.
+fn Checker.resolve_type_quiet(mut self, TypeSyn t) -> int {
+    if t.tuple.len > 0 {
+        int[] tys := []
+        for part in t.tuple {
+            one := self.resolve_type_quiet(part)
+            if one < 0 {
+                return -1
+            }
+            tys.add(one)
+        }
+        return self.types.tuple_of(tys)
+    }
+    if t.name == "thread" and t.lists == 1 and !t.thread and !t.is_unsigned and t.sub == "" {
+        // thread[]: threads that give back nothing
+        return threads_of(T_VOID)
+    }
+    one := self.resolve_one(t)
+    if one < 0 {
+        return -1
+    }
+    if t.thread {
+        if t.lists == 1 and self.threads_result(one) {
+            return threads_of(one)
+        }
+        return -1
+    }
+    // int[][]: a list of int[]; int?[]: of int?; int[]?: a list or none
+    ty := one
+    if t.item_optional {
+        ty = self.types.opt_of(ty)
+        if ty < 0 {
+            return -1
+        }
+    }
+    for k in 0..t.lists {
+        ty = self.types.list_of(ty)
+        if ty < 0 {
+            return -1
+        }
+    }
+    if t.key != none {
+        k := self.resolve_type_quiet(t.key.value)
+        if k < 0 or map_kind(k) == "" {
+            return -1
+        }
+        ty = self.types.map_of(k, ty)
+        if ty < 0 {
+            return -1
+        }
+    }
+    if t.optional {
+        ty = self.types.opt_of(ty)
+    }
+    return ty
+}
+
+// The type a written type means, or -1 after saying what's wrong with it.
+fn Checker.resolve_type(mut self, TypeSyn t) -> int {
+    found := self.resolve_type_quiet(t)
+    if found >= 0 {
+        return found
+    }
+    if t.tuple.len > 0 {
+        for part in t.tuple {
+            if self.resolve_type(part) < 0 {
+                return -1
+            }
+        }
+        self.err(t.span, "these can't go together: `{t.text()}`")
+        return -1
+    }
+    if t.key != none {
+        val := t
+        TypeSyn? no_key := none
+        val.key = no_key
+        val.optional = false
+        if self.resolve_type(val) < 0 {
+            return -1
+        }
+        k := self.resolve_type(t.key.value)
+        if k >= 0 {
+            if map_kind(k) == "" {
+                self.err(t.key.value.span, "a map's keys can be whole numbers, chars, strings or enums, not {self.types.name(k)}")
+            } else {
+                self.err(t.span, "there can't be a map of these: `{t.text()}`")
+            }
+        }
+        return -1
+    }
+    if t.thread {
+        one := self.resolve_one(t)
+        msg := "unknown type `{t.text()}`"
+        if one >= 0 {
+            if t.lists == 0 {
+                msg = "a thread type is a list of threads, like: thread int[] parts := []"
+            } else {
+                msg = "a thread can't give back {self.types.name(one)} yet"
+            }
+        }
+        self.err_note(t.span, msg, "one thread needs no type: t := thread work(...)")
+        return -1
+    }
+    if t.lists > 0 {
+        one := self.resolve_one(t)
+        if one >= 0 {
+            self.err(t.span, "a list can't hold {self.types.name(one)}")
+            return -1
+        }
+    }
+    msg := "unknown type `{t.text()}`"
+    if t.name == "float" {
+        msg = "float (32 bits) isn't in Corfli yet; use double"
+    } else if t.name == "int" and t.sub != "" {
+        msg = "`int.{t.sub}` isn't a type; use int.short, int or int.long"
+    } else if t.is_unsigned {
+        msg = "only int types can be unsigned"
+    }
+    self.err(t.span, msg)
+    return -1
+}
+
+// Type of a plain literal (for globals used before their line runs); -1:
+// it isn't one.
+fn Checker.literal_type(self, Expr e) -> int {
+    switch e.kind {
+        case Int(v): return default_int(wide_u(v))
+        case Unary(op, inner):
+            if op == UnOp.Neg {
+                switch inner.kind {
+                    case Int(v): return default_int(wide_neg(wide_u(v)))
+                    default: return -1
+                }
+            }
+            return -1
+        case Char(c): return T_CHAR
+        case Bool(b): return T_BOOL
+        case Str(parts): return T_STR
+        case Float(text): return T_F64
+        default: return -1
+    }
+}
+
+// ---------- constants ----------
+
+fn Checker.cval_ty(self, CVal c) -> int {
+    switch c {
+        case IntVal(v, t):
+            if t >= 0 {
+                return t
+            }
+            d := default_int(v)
+            if d >= 0 {
+                return d
+            }
+            return T_U64
+        case BoolVal(b): return T_BOOL
+        case CharVal(ch): return T_CHAR
+        case StrVal(s): return T_STR
+        case FloatVal(f): return T_F64
+    }
+}
+
+// Gives a constant a concrete type (or reports that it doesn't fit).
+fn Checker.fit_const(mut self, CVal c, int ty, int.long sp) -> CVal {
+    if ty == T_NEVER {
+        return c
+    }
+    switch c {
+        case IntVal(v, from):
+            if ty_is_int(ty) and (from < 0 or (from != ty and !ty_is_enum(from))) {
+                if !fits(v, ty) {
+                    self.err(sp, "{v.text()} doesn't fit in {self.types.name(ty)} ({range_text(ty)})")
+                }
+                return IntVal(v, ty)
+            }
+            if from == ty {
+                return c
+            }
+            if ty == T_F64 {
+                return FloatVal(v.to_double())
+            }
+        case BoolVal(b):
+            if ty == T_BOOL {
+                return c
+            }
+        case CharVal(ch):
+            if ty == T_CHAR {
+                return c
+            }
+        case StrVal(s):
+            if ty == T_STR {
+                return c
+            }
+        case FloatVal(f):
+            if ty == T_F64 {
+                return c
+            }
+    }
+    self.err(sp, "expected {self.types.name(ty)}, got {self.types.name(self.cval_ty(c))}")
+    return c
+}
+
+// The text of a string literal with nothing put in it (found: false if
+// something is).
+fn plain_literal(Expr e) -> (string, bool) {
+    switch e.kind {
+        case Str(parts):
+            s := ""
+            for p in parts {
+                switch p {
+                    case Lit(t): s += t
+                    case Val(x, fmt): return "", false
+                }
+            }
+            return s, true
+        default: return "", false
+    }
+}
+
+// `embed_file("name.txt")`: a file's text, read while compiling (from the
+// folder the source file is in) and built into the program. Not found:
+// false, after saying so.
+fn Checker.embedded(mut self, int file, Arg[] args, int.long sp) -> (string, bool) {
+    name := ""
+    ok := false
+    if args.len == 1 and !args[0].named {
+        name, ok := plain_literal(args[0].value)
+    }
+    if !ok {
+        self.err_note(sp, "embed_file takes the file's name, written out", "like: embed_file(\"words.txt\")")
+        return "", false
+    }
+    path := path_join(self.src.srcs[file].dir, name)
+    bytes := try read_source(path)
+    if bytes == none {
+        self.err_note(sp, "can't read {name} as text", "looked for {path}")
+        return "", false
+    }
+    return from_bytes(bytes.value), true
+}
+
+// `Dir.up`: the enum value, if `name` is an enum (and not a variable).
+fn Checker.enum_value(mut self, Cx cx, bool scoped, string name, string member, int.long msp) -> CR {
+    if !(name in self.enums) {
+        return CR.NotConst
+    }
+    id := self.enums[name]
+    if scoped {
+        if cx.seen(name) != NO_VAR {
+            return CR.NotConst
+        }
+    }
+    for i in 0..self.types.enums[id].members.len {
+        if self.types.enums[id].members[i] == member {
+            return Is(IntVal(Wide(m0 = int.long(i)), ty_enum(id)))
+        }
+    }
+    members := self.types.enums[id].members
+    best := ""
+    best_d := 3
+    for m in members {
+        d := edit_distance(m, member)
+        if d <= 2 and (d < best_d or (d == best_d and m < best)) {
+            best = m
+            best_d = d
+        }
+    }
+    note := "its values: {members.join(", ")}"
+    if best_d <= 2 {
+        note = "did you mean `{best}`?"
+    }
+    self.err_note(msp, "{name} has no value `{member}`", note)
+    return CR.Failed
+}
+
+fn Checker.lookup_const(self, int file, string name) -> int {
+    if file < self.priv_consts.len and name in self.priv_consts[file].ids {
+        return self.priv_consts[file].ids[name]
+    }
+    if name in self.glob_consts {
+        c := self.glob_consts[name]
+        if self.src.visible[file][self.consts[c].file] {
+            return c
+        }
+    }
+    return -1
+}
+
+// A constant's declaration.
+fn Checker.const_decl(self, int id) -> ConstDecl {
+    switch self.src.files[self.consts[id].file].items[self.consts[id].item] {
+        case Const(d): return d
+        default: return ConstDecl()
+    }
+}
+
+// The value of constant `id` (none: it has none, and why has been said).
+fn Checker.const_value(mut self, int id) -> CVal? {
+    if self.consts[id].state == State.Done {
+        return self.consts[id].val
+    }
+    if self.consts[id].state == State.InProgress {
+        self.err(self.consts[id].span, "this constant depends on itself")
+        return none
+    }
+    self.consts[id].state = State.InProgress
+    decl := self.const_decl(id)
+    file := self.consts[id].file
+    CVal? v := none
+    blank := Cx()
+    switch self.const_eval(blank, false, file, decl.value) {
+        case Is(got):
+            v = got
+            if decl.ty != none {
+                ty := self.resolve_type(decl.ty.value)
+                if ty >= 0 {
+                    v = self.fit_const(got, ty, decl.value.span)
+                }
+            }
+        case NotConst:
+            self.err(decl.value.span, "a constant's value has to be known when compiling, like 100 or \"hi\"")
+        case Failed:
+    }
+    self.consts[id].state = State.Done
+    self.consts[id].val = v
+    return v
+}
+
+// A whole-number constant's type after an operation on two: the typed
+// one's, or both when they agree (ok: false when they don't).
+fn const_int_ty(int tx, int ty) -> (int, bool) {
+    if tx < 0 {
+        return ty, true
+    }
+    if ty < 0 or tx == ty {
+        return tx, true
+    }
+    return -1, false
+}
+
+fn Checker.const_floats(mut self, BinOp op, double x, double y) -> CR {
+    switch op {
+        case BinOp.Add: return Is(FloatVal(x + y))
+        case BinOp.Sub: return Is(FloatVal(x - y))
+        case BinOp.Mul: return Is(FloatVal(x * y))
+        case BinOp.Div: return Is(FloatVal(x / y))
+        case BinOp.Rem: return Is(FloatVal(x % y))
+        case BinOp.Eq: return Is(BoolVal(x == y))
+        case BinOp.Ne: return Is(BoolVal(x != y))
+        case BinOp.Lt: return Is(BoolVal(x < y))
+        case BinOp.Le: return Is(BoolVal(x <= y))
+        case BinOp.Gt: return Is(BoolVal(x > y))
+        case BinOp.Ge: return Is(BoolVal(x >= y))
+        default: return CR.NotConst
+    }
+}
+
+fn Checker.const_ints(mut self, BinOp op, Wide x, int tx, Wide y, int ty, int.long whole, int.long right) -> CR {
+    t, same := const_int_ty(tx, ty)
+    if !same {
+        return CR.NotConst
+    }
+    v := Wide()
+    switch op {
+        case BinOp.Add: v = wide_add(x, y)
+        case BinOp.Sub: v = wide_sub(x, y)
+        case BinOp.Mul: v = wide_mul(x, y)
+        case BinOp.Div, BinOp.Rem:
+            if y.is_zero() {
+                self.err(right, "dividing by zero")
+                return CR.Failed
+            }
+            if op == BinOp.Div {
+                v = wide_div(x, y)
+            } else {
+                v = wide_rem(x, y)
+            }
+        case BinOp.Shl:
+            if y.neg or y.bit_len() > 6 {
+                return CR.NotConst
+            }
+            v = wide_shl(x, int(y.m0))
+        case BinOp.Shr:
+            if y.neg or y.bit_len() > 6 {
+                return CR.NotConst
+            }
+            v = wide_shr(x, int(y.m0))
+        case BinOp.BitAnd: v = wide_bits(x, y, 0)
+        case BinOp.BitOr: v = wide_bits(x, y, 1)
+        case BinOp.BitXor: v = wide_bits(x, y, 2)
+        case BinOp.Eq: return Is(BoolVal(wide_cmp(x, y) == 0))
+        case BinOp.Ne: return Is(BoolVal(wide_cmp(x, y) != 0))
+        case BinOp.Lt: return Is(BoolVal(wide_cmp(x, y) < 0))
+        case BinOp.Le: return Is(BoolVal(wide_cmp(x, y) <= 0))
+        case BinOp.Gt: return Is(BoolVal(wide_cmp(x, y) > 0))
+        case BinOp.Ge: return Is(BoolVal(wide_cmp(x, y) >= 0))
+        default: return CR.NotConst
+    }
+    // past what an unsigned int.long holds, either way: too big
+    if v.bit_len() > 64 {
+        self.err(whole, "this number is too big")
+        return CR.Failed
+    }
+    if t >= 0 and !fits(v, t) {
+        // let the running program report or handle the wrapping
+        return CR.NotConst
+    }
+    return Is(IntVal(v, t))
+}
+
+// A constant's value: Is(value), NotConst (it isn't one), or Failed (a
+// mistake, reported). `scoped`: cx says which names are variables.
+fn Checker.const_eval(mut self, Cx cx, bool scoped, int file, Expr e) -> CR {
+    switch e.kind {
+        case Int(v): return Is(IntVal(wide_u(v), -1))
+        case Float(text): return Is(FloatVal(bits_float(float_bits_of(text))))
+        case Char(c): return Is(CharVal(c))
+        case Bool(b): return Is(BoolVal(b))
+        case Str(parts):
+            s, plain := plain_literal(e)
+            if !plain {
+                return CR.NotConst
+            }
+            return Is(StrVal(s))
+        case Field(b, m, msp):
+            switch b.kind {
+                case Ident(n):
+                    if n in self.enums {
+                        return self.enum_value(cx, scoped, n, m, msp)
+                    }
+                default:
+            }
+            return CR.NotConst
+        case Ident(name):
+            if !(name in self.const_names) {
+                return CR.NotConst
+            }
+            if scoped {
+                if cx.seen(name) != NO_VAR {
+                    return CR.NotConst
+                }
+                if !cx.is_main and name in self.global_names and self.src.visible[cx.file][self.src.entry] {
+                    return CR.NotConst
+                }
+            }
+            id := self.lookup_const(file, name)
+            if id < 0 {
+                return CR.NotConst
+            }
+            v := self.const_value(id)
+            if v == none {
+                return CR.Failed
+            }
+            return Is(v.value)
+        case Call(callee, args):
+            switch callee.kind {
+                case Ident(n):
+                    if n == "embed_file" and !self.user_fn(file, "embed_file") {
+                        text, ok := self.embedded(file, args, e.span)
+                        if !ok {
+                            return CR.Failed
+                        }
+                        return Is(StrVal(text))
+                    }
+                default:
+            }
+            return CR.NotConst
+        case Unary(op, inner):
+            switch self.const_eval(cx, scoped, file, inner) {
+                case Is(v):
+                    switch v {
+                        case IntVal(n, t):
+                            if op == UnOp.Neg {
+                                if t >= 0 and !ty_is_signed(t) {
+                                    return CR.NotConst
+                                }
+                                return Is(IntVal(wide_neg(n), t))
+                            }
+                            if t < 0 or ty_is_enum(t) {
+                                return CR.NotConst
+                            }
+                            if op == UnOp.BitNot {
+                                r := wide_not(n)
+                                if !ty_is_signed(t) {
+                                    r = wide_bits(r, ty_max(t), 0)
+                                }
+                                return Is(IntVal(r, t))
+                            }
+                            return CR.NotConst
+                        case BoolVal(b):
+                            if op == UnOp.Not {
+                                return Is(BoolVal(!b))
+                            }
+                            return CR.NotConst
+                        case FloatVal(f):
+                            if op == UnOp.Neg {
+                                return Is(FloatVal(-f))
+                            }
+                            return CR.NotConst
+                        default: return CR.NotConst
+                    }
+                case NotConst: return CR.NotConst
+                case Failed: return CR.Failed
+            }
+        case Binary(op, l, r):
+            a := CVal.BoolVal(false)
+            switch self.const_eval(cx, scoped, file, l) {
+                case Is(v): a = v
+                case NotConst: return CR.NotConst
+                case Failed: return CR.Failed
+            }
+            b := CVal.BoolVal(false)
+            switch self.const_eval(cx, scoped, file, r) {
+                case Is(v): b = v
+                case NotConst: return CR.NotConst
+                case Failed: return CR.Failed
+            }
+            return self.const_binary(op, a, b, e.span, r.span)
+        default: return CR.NotConst
+    }
+}
+
+// An operator on two constants.
+fn Checker.const_binary(mut self, BinOp op, CVal a, CVal b, int.long whole, int.long right) -> CR {
+    switch a {
+        case IntVal(x, tx):
+            // enums aren't numbers: what works on them is checked as code
+            if tx >= 0 and ty_is_enum(tx) {
+                return CR.NotConst
+            }
+            switch b {
+                case IntVal(y, ty):
+                    if ty >= 0 and ty_is_enum(ty) {
+                        return CR.NotConst
+                    }
+                    return self.const_ints(op, x, tx, y, ty, whole, right)
+                case FloatVal(y):
+                    // an untyped whole number next to a double
+                    if tx < 0 {
+                        return self.const_floats(op, x.to_double(), y)
+                    }
+                    return CR.NotConst
+                default: return CR.NotConst
+            }
+        case FloatVal(x):
+            switch b {
+                case FloatVal(y): return self.const_floats(op, x, y)
+                case IntVal(y, ty):
+                    if ty >= 0 and ty_is_enum(ty) {
+                        return CR.NotConst
+                    }
+                    if ty < 0 {
+                        return self.const_floats(op, x, y.to_double())
+                    }
+                    return CR.NotConst
+                default: return CR.NotConst
+            }
+        case BoolVal(x):
+            switch b {
+                case BoolVal(y):
+                    switch op {
+                        case BinOp.And: return Is(BoolVal(x and y))
+                        case BinOp.Or: return Is(BoolVal(x or y))
+                        case BinOp.Eq: return Is(BoolVal(x == y))
+                        case BinOp.Ne: return Is(BoolVal(x != y))
+                        default: return CR.NotConst
+                    }
+                case IntVal(y, ty): return CR.NotConst
+                default: return CR.NotConst
+            }
+        case CharVal(x):
+            switch b {
+                case CharVal(y):
+                    switch op {
+                        case BinOp.Eq: return Is(BoolVal(x == y))
+                        case BinOp.Ne: return Is(BoolVal(x != y))
+                        case BinOp.Lt: return Is(BoolVal(x < y))
+                        case BinOp.Le: return Is(BoolVal(x <= y))
+                        case BinOp.Gt: return Is(BoolVal(x > y))
+                        case BinOp.Ge: return Is(BoolVal(x >= y))
+                        default: return CR.NotConst
+                    }
+                default: return CR.NotConst
+            }
+        case StrVal(x):
+            switch b {
+                case StrVal(y):
+                    switch op {
+                        case BinOp.Add: return Is(StrVal(x + y))
+                        case BinOp.Eq: return Is(BoolVal(x == y))
+                        case BinOp.Ne: return Is(BoolVal(x != y))
+                        default: return CR.NotConst
+                    }
+                default: return CR.NotConst
+            }
+    }
+}
+
+// Does the program define a function with this name (seen from file)?
+fn Checker.user_fn(self, int file, string name) -> bool {
+    return name in self.priv_fns[file].ids or name in self.glob_fns
+}
+
+// ---------- what a program declares ----------
+
+// Enums: names and their values, before the structs (fields may be enums).
+fn Checker.collect_enums(mut self) {
+    int.long[string] first := {}
+    for fi in 0..self.src.files.len {
+        for ii in 0..self.src.files[fi].items.len {
+            switch self.src.files[fi].items[ii] {
+                case Enum(d):
+                    carries := false
+                    for m in d.members {
+                        if m.carried.len > 0 {
+                            carries = true
+                        }
+                    }
+                    if carries {
+                        continue
+                    }
+                    if is_builtin(d.name) or is_type_name(d.name) or is_soft_builtin(d.name) {
+                        self.err(d.span, "`{d.name}` is built into Corfli; pick another name")
+                        continue
+                    }
+                    if d.name in first {
+                        self.err_note(d.span, "`{d.name}` is defined twice", "first one: {self.at(first[d.name])}")
+                        continue
+                    }
+                    first[d.name] = d.span
+                    string[] members := []
+                    for m in d.members {
+                        if m.name in members {
+                            self.err(m.span, "{d.name} has `{m.name}` twice")
+                        } else {
+                            members.add(m.name)
+                        }
+                    }
+                    if members.len == 0 {
+                        self.err(d.span, "{d.name} needs at least one value, like: enum {d.name} \{ a, b \}")
+                    }
+                    if members.len > 256 {
+                        self.err(d.span, "an enum can have at most 256 values")
+                    }
+                    self.enums[d.name] = self.types.enums.len
+                    self.types.enums.add(EnumDef(name = d.name, members = members))
+                default:
+            }
+        }
+    }
+}
+
+// The struct behind an enum that carries values, and which fields each
+// of its values uses.
+fn Checker.enum_struct(mut self, EnumDecl e) -> (StructDecl, DataEnum) {
+    int_ty := TypeSyn(name = "int", span = e.span)
+    fields := [FieldDecl(name = "\x01tag", span = e.span, ty = int_ty)]
+    string[] kinds := []
+    DVariant[] variants := []
+    for k, m in e.members {
+        for j in 0..k {
+            if e.members[j].name == m.name {
+                self.err(m.span, "{e.name} has `{m.name}` twice")
+                break
+            }
+        }
+        int[string] used := {}
+        string[] slots := []
+        for t in m.carried {
+            kind := t.text()
+            nth := used.get(kind, 0)
+            // the nth field of this type: made when no earlier value needed it
+            at := -1
+            seen := 0
+            for i, x in kinds {
+                if x == kind {
+                    if seen == nth {
+                        at = i
+                        break
+                    }
+                    seen += 1
+                }
+            }
+            if at < 0 {
+                kinds.add(kind)
+                at = kinds.len - 1
+                fields.add(FieldDecl(name = "\x01{at}", span = t.span, ty = t))
+            }
+            used[kind] = nth + 1
+            slots.add("\x01{at}")
+        }
+        variants.add(DVariant(name = m.name, slots = slots))
+    }
+    return StructDecl(name = e.name, span = e.span, fields = fields), DataEnum(variants = variants)
+}
+
+// Struct types: names first (fields may name other structs), then
+// fields, laid out biggest first so the block has no gaps.
+fn Checker.collect_structs(mut self) {
+    StructDecl[] decls := []
+    int[] decl_files := []
+    for fi in 0..self.src.files.len {
+        for ii in 0..self.src.files[fi].items.len {
+            d := StructDecl()
+            data := DataEnum()
+            is_data := false
+            found := false
+            switch self.src.files[fi].items[ii] {
+                case Struct(sd):
+                    d = sd
+                    found = true
+                case Enum(e):
+                    carries := false
+                    for m in e.members {
+                        if m.carried.len > 0 {
+                            carries = true
+                        }
+                    }
+                    if carries {
+                        d, data := self.enum_struct(e)
+                        is_data = true
+                        found = true
+                    }
+                default:
+            }
+            if !found {
+                continue
+            }
+            if is_builtin(d.name) or is_type_name(d.name) or is_soft_builtin(d.name) {
+                self.err(d.span, "`{d.name}` is built into Corfli; pick another name")
+                continue
+            }
+            if d.name in self.structs {
+                self.err_note(d.span, "struct `{d.name}` is defined twice", "first one: {self.at(decls[self.structs[d.name]].span)}")
+                continue
+            }
+            id := decls.len
+            self.structs[d.name] = id
+            if is_data {
+                for vi, v in data.variants {
+                    if !(v.name in self.variant_at) {
+                        self.variant_at[v.name] = self.variant_structs.len
+                        int[] nothing := []
+                        self.variant_structs.add(nothing)
+                        self.variant_which.add(nothing)
+                    }
+                    at := self.variant_at[v.name]
+                    self.variant_structs[at].add(id)
+                    self.variant_which[at].add(vi)
+                }
+                self.data_enums[id] = data
+            }
+            decls.add(d)
+            decl_files.add(fi)
+        }
+    }
+    for d in decls {
+        self.types.structs.add(StructDef(name = d.name, size = 8))
+    }
+    blank := Cx()
+    for k in 0..decls.len {
+        d := decls[k]
+        fi := decl_files[k]
+        FieldDef[] fields := []
+        FieldDefault[] defaults := []
+        for f in d.fields {
+            twice := false
+            for x in fields {
+                if x.name == f.name {
+                    twice = true
+                }
+            }
+            if twice {
+                self.err(f.span, "two fields are named `{f.name}`")
+                continue
+            }
+            if f.name == "address" or f.name == "destroy" {
+                self.err(f.span, "`.{f.name}` means something for every value; pick another field name")
+                continue
+            }
+            ty := self.resolve_type(f.ty)
+            if ty < 0 {
+                continue
+            }
+            if ty_is_task(ty) {
+                self.err(f.ty.span, "a struct can't hold threads; keep them in a variable")
+                continue
+            }
+            dflt := FieldDefault.NoDefault
+            if f.dflt != none {
+                e := f.dflt.value
+                if ty_is_list(ty) or ty_is_struct(ty) {
+                    dflt = Built(fi, e)
+                } else {
+                    switch self.const_eval(blank, false, fi, e) {
+                        case Is(c): dflt = ConstDefault(self.fit_const(c, ty, e.span))
+                        case NotConst: self.err(e.span, "a default value has to be a constant, like 100 or \"hi\"")
+                        case Failed:
+                    }
+                }
+            } else if ty_is_struct(ty) and k in self.data_enums {
+                dflt = FieldDefault.Nothing
+            }
+            fields.add(FieldDef(name = f.name, ty = ty))
+            defaults.add(dflt)
+        }
+        size := place_fields(fields)
+        VariantDef[] variants := []
+        if k in self.data_enums {
+            for v in self.data_enums[k].variants {
+                int[] uses := []
+                for slot in v.slots {
+                    for i, f in fields {
+                        if f.name == slot {
+                            uses.add(i)
+                        }
+                    }
+                }
+                variants.add(VariantDef(name = v.name, fields = uses))
+            }
+        }
+        self.types.structs[k].fields = fields
+        self.types.structs[k].size = size
+        self.types.structs[k].variants = variants
+        self.struct_defaults.add(defaults)
+    }
+    // a struct can't hold itself: its value would never end
+    for start in 0..decls.len {
+        stack := [start]
+        seen := [false].repeat(decls.len)
+        while stack.len > 0 {
+            s := stack.pop()
+            // (an enum's value that carries a struct only points to it,
+            // and holds nothing until it's that value)
+            if s in self.data_enums {
+                continue
+            }
+            for f in self.types.structs[s].fields {
+                if ty_is_struct(f.ty) {
+                    t := ty_num(f.ty)
+                    if t == start {
+                        self.err_note(decls[start].span, "`{decls[start].name}` holds itself (through `{f.name}`)", "a struct value always holds its fields, so this would never end")
+                        stack.clear()
+                        break
+                    }
+                    if t < seen.len and !seen[t] {
+                        seen[t] = true
+                        stack.add(t)
+                    }
+                }
+            }
+        }
+    }
+    // built defaults are checked once here (and dropped if wrong)
+    for id in 0..self.struct_defaults.len {
+        for i in 0..self.struct_defaults[id].len {
+            built := false
+            switch self.struct_defaults[id][i] {
+                case Built(file, e): built = true
+                default:
+            }
+            if built {
+                n := self.diags.len
+                self.field_default(id, i, decls[id].span)
+                if self.diags.len > n {
+                    self.struct_defaults[id][i] = FieldDefault.NoDefault
+                }
+            }
+        }
+    }
+}
+
+// Functions and constants: their names, and what each function takes
+// and gives back (their bodies are checked later).
+fn Checker.collect(mut self) {
+    for fi in 0..self.src.files.len {
+        self.priv_fns.add(NameMap())
+        self.priv_consts.add(NameMap())
+    }
+    self.collect_enums()
+    self.collect_structs()
+    blank := Cx()
+    for fi in 0..self.src.files.len {
+        for ii in 0..self.src.files[fi].items.len {
+            switch self.src.files[fi].items[ii] {
+                case Fn(d):
+                    if self.src.srcs[fi].display == "<lists>" {
+                        continue
+                    }
+                    method := -1
+                    if d.recv != none {
+                        r := d.recv.value
+                        if !(r.name in self.structs) {
+                            self.err(r.span, "there's no struct named `{r.name}`")
+                            continue
+                        }
+                        sid := self.structs[r.name]
+                        mkey := "{sid}.{d.name}"
+                        if mkey in self.methods {
+                            self.err_note(d.name_span, "{r.name} has two methods named `{d.name}`", "first one: {self.at(self.fns[self.methods[mkey]].name_span)}")
+                            continue
+                        }
+                        has_field := false
+                        for f in self.types.structs[sid].fields {
+                            if f.name == d.name {
+                                has_field = true
+                            }
+                        }
+                        if has_field {
+                            self.err(d.name_span, "{r.name} has a field named `{d.name}`; pick another name for the method")
+                            continue
+                        }
+                        method = sid
+                    }
+                    if method < 0 and (is_builtin(d.name) or is_type_name(d.name)) {
+                        self.err(d.name_span, "`{d.name}` is built into Corfli; pick another name")
+                        continue
+                    }
+                    if method < 0 and d.name in self.structs {
+                        self.err(d.name_span, "`{d.name}` is a struct; pick another name for the function")
+                        continue
+                    }
+                    dup := -1
+                    if method < 0 {
+                        if d.vis == Vis.Glob {
+                            if d.name in self.glob_fns {
+                                dup = self.glob_fns[d.name]
+                            }
+                        } else if d.name in self.priv_fns[fi].ids {
+                            dup = self.priv_fns[fi].ids[d.name]
+                        }
+                    }
+                    if dup >= 0 {
+                        self.err_note(d.name_span, "function `{d.name}` is defined twice", "first one: {self.at(self.fns[dup].name_span)}")
+                        continue
+                    }
+                    PInfo[] params := []
+                    string[] names := []
+                    for p in d.params {
+                        if p.name in names {
+                            self.err(p.span, "two parameters are named `{p.name}`")
+                        } else {
+                            names.add(p.name)
+                        }
+                        ty := self.resolve_type(p.ty)
+                        if ty < 0 {
+                            ty = T_NEVER
+                        }
+                        if ty_is_task(ty) {
+                            self.err(p.ty.span, "a function can't take threads; await them and pass what they gave back")
+                            ty = T_NEVER
+                        }
+                        info := PInfo(name = p.name, ty = ty, is_mut = p.is_mut, span = p.span)
+                        if p.dflt != none {
+                            e := p.dflt.value
+                            if p.is_mut {
+                                self.err(e.span, "a mut parameter can't have a default value")
+                            }
+                            switch self.const_eval(blank, false, fi, e) {
+                                case Is(c): info.dflt = self.fit_const(c, ty, e.span)
+                                case NotConst: self.err(e.span, "a default value has to be a constant, like 100 or \"hi\"")
+                                case Failed:
+                            }
+                        }
+                        params.add(info)
+                    }
+                    ret_decl := -1
+                    if d.ret != none {
+                        ret_decl = self.resolve_type(d.ret.value)
+                        if ret_decl < 0 {
+                            ret_decl = T_NEVER
+                        } else if ty_is_task(ret_decl) {
+                            self.err(d.ret.value.span, "a function can't give back threads; await them and return what they gave back")
+                            ret_decl = T_NEVER
+                        }
+                    }
+                    if d.is_async {
+                        words := 0
+                        for k, info in params {
+                            if info.is_mut {
+                                self.err_note(d.params[k].span, "an async fn can't have mut parameters", "the task can keep running after the caller's variable is gone; return the new value instead")
+                                words += 1
+                            } else {
+                                words += ty_slots(info.ty)
+                            }
+                        }
+                        if words > 50 {
+                            self.err(d.name_span, "an async fn can take at most 50 values (a string counts as 2)")
+                        }
+                    }
+                    id := self.fns.len
+                    name := d.name
+                    self_mut := false
+                    if method >= 0 {
+                        name = "{d.recv.value.name}.{d.name}"
+                        self_mut = d.recv.value.is_mut
+                    }
+                    if d.is_async and self_mut {
+                        self.err_note(d.name_span, "an async method can't change its struct (mut self)", "the task runs on while the caller goes on: give back the new value instead")
+                    }
+                    self.fns.add(FnInfo(name = name, self_mut = self_mut, file = fi, is_async = d.is_async, short = d.name, slot = self.src.slot_base[fi] + d.body_at, name_span = d.name_span, params = params, ret_decl = ret_decl))
+                    if method >= 0 {
+                        self.methods["{method}.{d.name}"] = id
+                        while self.method_maps.len <= method {
+                            self.method_maps.add(NameMap())
+                        }
+                        self.method_maps[method].ids[d.name] = id
+                    } else if d.vis == Vis.Glob {
+                        self.glob_fns[d.name] = id
+                    } else {
+                        self.priv_fns[fi].ids[d.name] = id
+                        self.priv_order.add(id)
+                    }
+                case Const(c):
+                    dup := -1
+                    if c.vis == Vis.Glob {
+                        if c.name in self.glob_consts {
+                            dup = self.glob_consts[c.name]
+                        }
+                    } else if c.name in self.priv_consts[fi].ids {
+                        dup = self.priv_consts[fi].ids[c.name]
+                    }
+                    if dup >= 0 {
+                        self.err_note(c.span, "constant `{c.name}` is defined twice", "first one: {self.at(self.consts[dup].span)}")
+                        continue
+                    }
+                    id := self.consts.len
+                    self.consts.add(ConstInfo(file = fi, item = ii, span = c.span))
+                    if c.vis == Vis.Glob {
+                        self.glob_consts[c.name] = id
+                        self.const_names[c.name] = true
+                    } else {
+                        self.priv_consts[fi].ids[c.name] = id
+                        self.const_names[c.name] = true
+                    }
+                default:
+            }
+        }
+    }
+    // a priv fn can't share a name with a glob fn that its file can see
+    for id in self.priv_order {
+        name := self.fns[id].name
+        if name in self.glob_fns {
+            g := self.glob_fns[name]
+            if self.src.visible[self.fns[id].file][self.fns[g].file] {
+                self.err_note(self.fns[id].name_span, "function `{name}` is defined twice", "there's also a glob `{name}` at {self.at(self.fns[g].name_span)}")
+            }
+        }
+    }
+}
+
+// ---------- lookups ----------
+
+fn Checker.include_hint(self, int target) -> string {
+    return "add this at the top of the file: include {self.src.srcs[target].display}"
+}
+
+// The function a name means in a file (-1, after saying why, if none).
+fn Checker.lookup_fn(mut self, int file, string name, int.long sp) -> int {
+    if name in self.priv_fns[file].ids {
+        return self.priv_fns[file].ids[name]
+    }
+    if name in self.glob_fns {
+        f := self.glob_fns[name]
+        tf := self.fns[f].file
+        if self.src.visible[file][tf] {
+            return f
+        }
+        self.err_note(sp, "`{name}` is in another file that this file doesn't include", self.include_hint(tf))
+        return -1
+    }
+    // a priv fn in another file?
+    for id in self.priv_order {
+        if self.fns[id].name == name {
+            self.err(sp, "`{name}` is private to {self.src.srcs[self.fns[id].file].display}")
+            return -1
+        }
+    }
+    best := ""
+    best_d := 3
+    for n, id in self.glob_fns {
+        d := edit_distance(n, name)
+        if d <= 2 and (d < best_d or (d == best_d and n < best)) {
+            best = n
+            best_d = d
+        }
+    }
+    for id in self.priv_order {
+        if self.fns[id].file == file {
+            d := edit_distance(self.fns[id].name, name)
+            if d <= 2 and (d < best_d or (d == best_d and self.fns[id].name < best)) {
+                best = self.fns[id].name
+                best_d = d
+            }
+        }
+    }
+    if best_d <= 2 {
+        self.err_note(sp, "there's no function named `{name}`", "did you mean `{best}`?")
+    } else {
+        self.err(sp, "there's no function named `{name}`")
+    }
+    return -1
+}

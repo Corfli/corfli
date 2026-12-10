@@ -1,0 +1,123 @@
+// Breakout: clear the bricks. The arrow keys (or A and D, or the mouse)
+// move the paddle; space launches the ball and starts over.
+include modules/corgame
+
+g := game_open(320, 200, "Breakout", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+colors := [rgb(240, 90, 90), rgb(245, 160, 70), rgb(240, 215, 80), rgb(110, 200, 110), rgb(90, 160, 240)]
+bool[] bricks := []
+paddle := 140.0
+bx := 160.0
+by := 170.0
+vx := 0.0
+vy := 0.0
+stuck := true
+lives := 3
+score := 0
+left := 0
+last_mouse := -1
+
+fn reset() {
+    bricks := [true].repeat(60)
+    left = 60
+    lives = 3
+    score = 0
+    stuck = true
+}
+reset()
+
+while g.running() {
+    if g.key("left") or g.key("a") {
+        paddle -= 220 * g.dt
+    }
+    if g.key("right") or g.key("d") {
+        paddle += 220 * g.dt
+    }
+    if g.mouse_x != last_mouse {
+        // the mouse moved: the paddle goes where it is
+        last_mouse = g.mouse_x
+        paddle = double(g.mouse_x - 22)
+    }
+    paddle = max(0.0, min(paddle, 276.0))
+    over := lives <= 0 or left == 0
+    if g.pressed("space") or g.clicked {
+        if over {
+            reset()
+        } else if stuck {
+            stuck = false
+            vx = 70.0
+            vy = -150.0
+        }
+    }
+
+    if stuck {
+        bx = paddle + 20
+        by = 178.0
+    } else if !over {
+        bx += vx * g.dt
+        by += vy * g.dt
+        if bx < 0 {
+            bx = 0.0
+            vx = -vx
+        }
+        if bx > 316 {
+            bx = 316.0
+            vx = -vx
+        }
+        if by < 12 {
+            by = 12.0
+            vy = -vy
+        }
+        if vy > 0 and by > 180 and by < 187 and bx + 4 > paddle and bx < paddle + 44 {
+            vy = -vy
+            vx = (bx + 2 - (paddle + 22)) * 8
+            by = 180.0
+        }
+        if by > 200 {
+            lives--
+            stuck = true
+        }
+        // a brick under the ball's middle breaks, and the ball turns back
+        col := int(bx + 2) / 32
+        row := (int(by + 2) - 24) / 10
+        if by >= 24 and row >= 0 and row < 6 and col >= 0 and col < 10 and bricks[row * 10 + col] {
+            bricks[row * 10 + col] = false
+            left--
+            score += 10 * (6 - row)
+            vy = -vy
+            if left % 12 == 0 {
+                vy *= 1.12
+            }
+        }
+    }
+
+    g.fill(rgb(16, 18, 30))
+    g.rect(0, 10, 320, 1, rgb(60, 66, 90))
+    g.text("score {score}", 4, 0, rgb(230, 230, 240))
+    g.text("lives {lives}", 266, 0, rgb(230, 230, 240))
+    for row in 0..6 {
+        for col in 0..10 {
+            if bricks[row * 10 + col] {
+                g.rect(col * 32 + 1, 24 + row * 10 + 1, 30, 8, colors[row % colors.len])
+            }
+        }
+    }
+    g.rect(int(paddle), 184, 44, 5, rgb(200, 205, 225))
+    g.circle(int(bx) + 2, int(by) + 2, 2, rgb(255, 255, 255))
+    if over {
+        msg := "cleared!"
+        if lives <= 0 {
+            msg = "game over"
+        }
+        g.text(msg, 160 - text_width(msg, 2) / 2, 100, rgb(255, 255, 255), 2)
+        g.text("space: again", 124, 128, rgb(150, 155, 180))
+    } else if stuck {
+        g.text("space: launch", 121, 128, rgb(150, 155, 180))
+    }
+    g.show()
+    g.tick(60)
+}

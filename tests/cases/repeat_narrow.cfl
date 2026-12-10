@@ -1,0 +1,23 @@
+fn show(int n) {
+    a := [true].repeat(n)
+    b := [byte(7)].repeat(n)
+    c := [int.short(-3)].repeat(n)
+    d := [-5].repeat(n)
+    e := [false].repeat(n)
+    f := [int.long(9)].repeat(n)
+    g := [1.5].repeat(n)
+    s := 0
+    for k in 0..n {
+        if a[k] { s += 1 }
+        s += int(b[k]) + int(c[k]) + d[k]
+        if e[k] { s += 100 }
+        s += int(f[k])
+    }
+    print("{n} {a.len} {b.len} {c.len} {d.len} {s} {g.len}")
+    if n > 0 and n < 12 {
+        print("{a} {b} {c} {d} {e}")
+    }
+}
+for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 100, 1000, 1025, 5000, 70000] {
+    show(n)
+}

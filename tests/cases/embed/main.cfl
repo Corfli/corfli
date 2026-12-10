@@ -1,0 +1,7 @@
+// embed_file reads a file while compiling; float_bits shows a double's bits
+const WORDS := embed_file("words.txt")
+print(WORDS.lines().len, WORDS.lines()[1])
+print(embed_file("words.txt").len)
+x := 1.5
+print(float_bits(x), bits_float(float_bits(x)), float_bits(0.1) == 4591870180066957722)
+print(bits_float(9218868437227405312), float_bits(-0.0 * 1.0) >> 63)

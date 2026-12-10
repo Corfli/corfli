@@ -1,0 +1,23 @@
+// An installer for a tiny program. Run it as it is (corfli run
+// modules/corinst/example.cfl) to install from the terminal, or build it
+// for Windows (corfli build -w modules/corinst/example.cfl) for the classic
+// setup wizard. It leaves an uninstaller next to the program.
+//
+// example.pak was made from a hello program built for both systems:
+//   corfli run modules/corinst/pack.cfl -- -o example.pak --version 1.0 hello hello.exe readme.txt
+include corinst.cfl
+
+s := Installer(name = "Corinst Example", publisher = "Corfli")
+s.files(embed_file("example.pak"))
+if os == "windows" {
+    s.program = "hello.exe"
+} else {
+    s.program = "hello"
+    // (it's a terminal program: its menu entry opens a terminal)
+    s.terminal = true
+}
+// the options page: a desktop shortcut (unticked), the PATH (ticked)
+s.offer("desktop", on = false)
+s.offer("path")
+s.finish_text = "readme.txt in its folder says what it is."
+s.run()

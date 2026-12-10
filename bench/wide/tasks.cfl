@@ -1,0 +1,14 @@
+async fn job(int n) -> int {
+    s := 0
+    for i in 0..n {
+        s += i % 5
+    }
+    return s
+}
+total := 0
+for r in 0..2000 {
+    a := job(500)
+    b := job(700)
+    total += await a + await b
+}
+print(total)

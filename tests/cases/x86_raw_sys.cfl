@@ -1,0 +1,27 @@
+// linux only
+// raw system calls, with the call number fixed and known only at run time
+fn le(byte[] b, int at) -> int.long {
+    int.long v := 0
+    for k in 0..8 {
+        v = v | (int.long(b[at + 7 - k]) << (8 * (7 - k)))
+    }
+    return v
+}
+msg := to_bytes("hello from write\n")
+n := unsafe sys(1, 1, unsafe memory(msg), msg.len, 0, 0)
+print(n)
+int.long[] nums := [1, 39, 110, 102]
+int.long wn := nums[0]
+n2 := unsafe sys(wn, 1, unsafe memory(msg), 6, 0, 0)
+print("", n2)
+p1 := unsafe sys(39, 0, 0, 0, 0, 0)
+p2 := unsafe sys(nums[1], 0, 0, 0, 0, 0)
+print(p1 == p2, p1 > 0, unsafe sys(nums[2], 0, 0, 0, 0, 0) > 0)
+byte[] ts := [0].repeat(16)
+r := unsafe sys(228, 1, unsafe memory(ts), 0, 0, 0)
+print(r, le(ts, 0) > 1000, le(ts, 8) < 1000000000)
+print(unsafe sys(3, 999999, 0, 0, 0, 0), unsafe sys(12345, 0, 0, 0, 0, 0))
+int.long bad := 12345
+print(unsafe sys(bad, 0, 0, 0, 0, 0))
+byte[] un := [0].repeat(390)
+print(unsafe sys(63, unsafe memory(un), 0, 0, 0, 0), from_bytes(un.slice(0, 5)))

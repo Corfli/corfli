@@ -1,0 +1,256 @@
+// A string's bytes (UTF-8).
+fn to_bytes(string s) -> byte[] {
+    byte[] out := []
+    for c in s {
+        v := int(c)
+        if v < 0x80 {
+            out.add(byte(v))
+        } else if v < 0x800 {
+            out.add(byte(0xC0 | v >> 6))
+            out.add(byte(0x80 | v & 63))
+        } else if v < 0x10000 {
+            out.add(byte(0xE0 | v >> 12))
+            out.add(byte(0x80 | v >> 6 & 63))
+            out.add(byte(0x80 | v & 63))
+        } else {
+            out.add(byte(0xF0 | v >> 18))
+            out.add(byte(0x80 | v >> 12 & 63))
+            out.add(byte(0x80 | v >> 6 & 63))
+            out.add(byte(0x80 | v & 63))
+        }
+    }
+    return out
+}
+
+// The string that bytes (UTF-8) spell; a byte that isn't part of a
+// letter becomes the replacement mark. With `from` and `upto`: only
+// those bytes (from the first, up to but not the second).
+fn from_bytes(byte[] b, int from := 0, int upto := -1) -> string {
+    end := upto
+    if end < 0 or end > b.len {
+        end = b.len
+    }
+    start := max(from, 0)
+    if start >= end {
+        return ""
+    }
+    if os != "web" {
+        // plain English letters, digits and signs need no working out:
+        // the bytes are the string
+        plain := true
+        for k in start..end {
+            if b[k] >= 128 {
+                plain = false
+                break
+            }
+        }
+        if plain {
+            return unsafe memory_text(unsafe memory(b) + start, end - start)
+        }
+    }
+    out := ""
+    i := start
+    while i < end {
+        v := int(b[i])
+        more := 0
+        if v < 0x80 {
+            more = 0
+        } else if v >= 0xC2 and v < 0xE0 {
+            v = v & 31
+            more = 1
+        } else if v >= 0xE0 and v < 0xF0 {
+            v = v & 15
+            more = 2
+        } else if v >= 0xF0 and v < 0xF5 {
+            v = v & 7
+            more = 3
+        } else {
+            v = 0xFFFD
+        }
+        i += 1
+        k := 0
+        while k < more {
+            if i >= end or int(b[i]) & 0xC0 != 0x80 {
+                v = 0xFFFD
+                break
+            }
+            v = v << 6 | int(b[i]) & 63
+            i += 1
+            k += 1
+        }
+        out += "{char(v)}"
+    }
+    return out
+}
+
+priv fn __bytes_path(string path) -> byte[] {
+    byte[] out := []
+    if os == "windows" {
+        for c in path {
+            v := int(c)
+            if v >= 0x10000 {
+                v -= 0x10000
+                hi := 0xD800 + (v >> 10)
+                lo := 0xDC00 + (v & 0x3FF)
+                out.add(byte(hi & 255))
+                out.add(byte(hi >> 8))
+                out.add(byte(lo & 255))
+                out.add(byte(lo >> 8))
+            } else {
+                out.add(byte(v & 255))
+                out.add(byte(v >> 8))
+            }
+        }
+        out.add(0)
+        out.add(0)
+        return out
+    }
+    out := to_bytes(path)
+    out.add(0)
+    return out
+}
+
+// A file's bytes as they are (read_file is for text). Stops with an
+// error if the file can't be read.
+fn read_bytes(string path) -> byte[] {
+    byte[] out := []
+    name := __bytes_path(path)
+    byte[] buf := [0].repeat(65536)
+    if os == "windows" {
+        h := unsafe win("CreateFileW", unsafe memory(name), 0x80000000, 1, 0, 3, 0x80, 0)
+        if h == -1 {
+            fail("can't read {path}")
+        }
+        while true {
+            byte[] got := [0].repeat(8)
+            r := unsafe win("ReadFile", h, unsafe memory(buf), buf.len, unsafe memory(got), 0) & 0xFFFFFFFF
+            n := int(got[0]) | int(got[1]) << 8 | int(got[2]) << 16
+            if r == 0 or n <= 0 {
+                break
+            }
+            out.extend(buf.slice(0, n))
+        }
+        unsafe win("CloseHandle", h)
+        return out
+    }
+    fd := unsafe sys(2, unsafe memory(name), 0, 0)
+    if fd < 0 {
+        fail("can't read {path}")
+    }
+    while true {
+        r := unsafe sys(0, fd, unsafe memory(buf), buf.len)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            break
+        }
+        out.extend(buf.slice(0, int(r)))
+    }
+    unsafe sys(3, fd)
+    return out
+}
+
+// Writes bytes to a file as they are (write_file is for text); runnable:
+// the file can be run as a program (Linux). Stops with an error if the
+// file can't be written.
+fn write_bytes(string path, byte[] data, bool runnable := false) {
+    name := __bytes_path(path)
+    done := 0
+    if os == "windows" {
+        h := unsafe win("CreateFileW", unsafe memory(name), 0x40000000, 0, 0, 2, 0x80, 0)
+        if h == -1 {
+            fail("can't write {path}")
+        }
+        while done < data.len {
+            byte[] wrote := [0].repeat(8)
+            r := unsafe win("WriteFile", h, unsafe memory(data) + done, data.len - done, unsafe memory(wrote), 0) & 0xFFFFFFFF
+            n := int(wrote[0]) | int(wrote[1]) << 8 | int(wrote[2]) << 16 | int(wrote[3]) << 24
+            if r == 0 or n <= 0 {
+                unsafe win("CloseHandle", h)
+                fail("can't write {path}")
+            }
+            done += n
+        }
+        unsafe win("CloseHandle", h)
+        return
+    }
+    mode := 0x1a4
+    if runnable {
+        mode = 0x1ed
+    }
+    fd := unsafe sys(2, unsafe memory(name), 0x241, mode)
+    if fd < 0 {
+        fail("can't write {path}")
+    }
+    while done < data.len {
+        r := unsafe sys(1, fd, unsafe memory(data) + done, data.len - done)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            unsafe sys(3, fd)
+            fail("can't write {path}")
+        }
+        done += int(r)
+    }
+    unsafe sys(3, fd)
+    if runnable {
+        unsafe sys(90, unsafe memory(name), 0x1ed)
+    }
+}
+
+// An environment variable's value ("" if there's none by that name).
+fn env(string name) -> string {
+    if os == "windows" {
+        wide := __bytes_path(name)
+        byte[] buf := [0].repeat(65536)
+        n := int(unsafe win("GetEnvironmentVariableW", unsafe memory(wide), unsafe memory(buf), 32768) & 0xFFFFFFFF)
+        out := ""
+        if n > 0 and n < 32768 {
+            k := 0
+            while k < n {
+                v := int(buf[2 * k]) | int(buf[2 * k + 1]) << 8
+                if v >= 0xD800 and v < 0xDC00 and k + 1 < n {
+                    lo := int(buf[2 * k + 2]) | int(buf[2 * k + 3]) << 8
+                    v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
+                    k += 1
+                }
+                out += "{char(v)}"
+                k += 1
+            }
+        }
+        return out
+    }
+    text := try read_bytes("/proc/self/environ")
+    if text == none {
+        return ""
+    }
+    for entry in from_bytes(text.value).split("\0") {
+        if entry.starts_with("{name}=") {
+            return entry.slice(name.len + 1, entry.len)
+        }
+    }
+    return ""
+}
+
+// What kind of letter a char is (English letters and digits).
+fn is_digit(char c) -> bool {
+    return c >= '0' and c <= '9'
+}
+
+fn is_upper(char c) -> bool {
+    return c >= 'A' and c <= 'Z'
+}
+
+fn is_lower(char c) -> bool {
+    return c >= 'a' and c <= 'z'
+}
+
+fn is_letter(char c) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+}
+
+fn is_space(char c) -> bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r'
+}

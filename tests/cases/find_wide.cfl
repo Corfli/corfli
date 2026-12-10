@@ -1,0 +1,58 @@
+// s.find(t) against a search written out, on many strings: short and
+// long, matches at every place, near misses of the first and last byte
+fn slow_find(string s, string t) -> int {
+    a := to_bytes(s)
+    b := to_bytes(t)
+    if b.len == 0 { return 0 }
+    i := 0
+    while i + b.len <= a.len {
+        k := 0
+        while k < b.len and a[i + k] == b[k] {
+            k++
+        }
+        if k == b.len {
+            // (find counts letters; these strings are all one byte each)
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+int.long seed := 99
+fn next(mut int.long seed, int n) -> int {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return int((seed / 65536) % n)
+}
+
+letters := "abcab"
+bad := 0
+checked := 0
+for round in 0..6000 {
+    slen := next(seed, 90)
+    tlen := next(seed, 7)
+    s := ""
+    for i in 0..slen {
+        s += "{letters[next(seed, 3 + round % 3)]}"
+    }
+    t := ""
+    for i in 0..tlen {
+        t += "{letters[next(seed, 3 + round % 3)]}"
+    }
+    // sometimes a piece of s itself, so it's surely there
+    if round % 4 == 0 and slen > 8 {
+        from := next(seed, slen - 6)
+        t = s.slice(from, from + 1 + next(seed, 5))
+    }
+    want := slow_find(s, t)
+    if s.find(t) != want or s.contains(t) != (want >= 0) {
+        bad++
+        if bad < 4 {
+            print("differs:", s, "|", t, "|", s.find(t), want)
+        }
+    }
+    checked++
+}
+print(checked, "checked,", bad, "differ")
+long := "xy".repeat(5000) + "needle" + "z".repeat(40)
+print(long.find("needle"), long.find("zzzz"), long.find("nope"), long.contains("yz"), long.replace("needle", "N").len, long.split("needle").len)

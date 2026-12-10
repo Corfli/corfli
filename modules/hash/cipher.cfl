@@ -1,0 +1,923 @@
+// cipher: AES (CTR and GCM), ChaCha20-Poly1305 and X25519, for the hash
+// module (see the top of hash.cfl for the list).
+//
+// A cipher turns data into bytes only someone with the key can turn back.
+// The "seal" ones also add a 16-byte tag, so a single changed bit is
+// caught when it's opened. Never use the same key and nonce (iv) twice:
+// make a new nonce for every message (12 random bytes, or a counter).
+
+// the tag at the end of sealed (from n) is tag, compared in the same
+// time however much of it matches
+priv fn tag_ok(byte[] tag, byte[] sealed, int n) -> bool {
+    diff := 0
+    for i in 0..16 {
+        diff = diff | int(tag[i] ^ sealed[n + i])
+    }
+    return diff == 0
+}
+
+// ---------- AES ----------
+
+// An AES key, ready to encrypt with: a.ctr(iv, data), a.gcm_seal(...),
+// a.gcm_open(...). Making one takes a moment; keep it for many messages.
+struct Aes {
+    // the round keys, 4 words each
+    unsigned int[] rk
+    int rounds
+    byte[] sbox
+    // each byte through the box and mixed, turned four ways
+    unsigned int[] t0
+    unsigned int[] t1
+    unsigned int[] t2
+    unsigned int[] t3
+}
+
+// multiply by x in AES's field
+priv fn aes_x(int v) -> int {
+    r := v << 1
+    if r & 0x100 != 0 {
+        r = r ^ 0x11b
+    }
+    return r & 255
+}
+
+priv fn aes_sbox() -> byte[] {
+    // powers of 3 and their logs give every inverse
+    int[] exp := [0].repeat(256)
+    int[] log := [0].repeat(256)
+    v := 1
+    for i in 0..255 {
+        exp[i] = v
+        log[v] = i
+        v = v ^ aes_x(v)
+    }
+    byte[] box := [0].repeat(256)
+    for i in 0..256 {
+        inv := 0
+        if i != 0 {
+            inv = exp[(255 - log[i]) % 255]
+        }
+        s := inv
+        for k in 0..4 {
+            inv = (inv << 1 | inv >> 7) & 255
+            s = s ^ inv
+        }
+        box[i] = byte(s ^ 0x63)
+    }
+    return box
+}
+
+priv fn be32(byte[] b, int at) -> unsigned int {
+    return unsigned int(b[at]) << 24 | unsigned int(b[at + 1]) << 16 | unsigned int(b[at + 2]) << 8 | unsigned int(b[at + 3])
+}
+
+priv fn Aes.sub_word(self, unsigned int w) -> unsigned int {
+    s := self.sbox
+    return unsigned int(s[int(w >> 24)]) << 24 | unsigned int(s[int(w >> 16 & 255)]) << 16 | unsigned int(s[int(w >> 8 & 255)]) << 8 | unsigned int(s[int(w & 255)])
+}
+
+// key: 16, 24 or 32 bytes (AES-128, AES-192, AES-256).
+fn aes_new(byte[] key) -> Aes {
+    if key.len != 16 and key.len != 24 and key.len != 32 {
+        fail("an AES key is 16, 24 or 32 bytes, not {key.len}")
+    }
+    a := Aes(sbox = aes_sbox())
+    nk := key.len / 4
+    a.rounds = nk + 6
+    unsigned int[] w := []
+    for i in 0..nk {
+        w.add(be32(key, 4 * i))
+    }
+    rcon := 1
+    for i in nk..4 * (a.rounds + 1) {
+        t := w[i - 1]
+        if i % nk == 0 {
+            t = a.sub_word(t << 8 | t >> 24) ^ unsigned int(rcon) << 24
+            rcon = aes_x(rcon)
+        } else if nk > 6 and i % nk == 4 {
+            t = a.sub_word(t)
+        }
+        w.add(w[i - nk] ^ t)
+    }
+    a.rk = w
+    unsigned int[] t0 := [0].repeat(256)
+    unsigned int[] t1 := [0].repeat(256)
+    unsigned int[] t2 := [0].repeat(256)
+    unsigned int[] t3 := [0].repeat(256)
+    for x in 0..256 {
+        s := unsigned int(a.sbox[x])
+        s2 := unsigned int(aes_x(int(s)))
+        s3 := s2 ^ s
+        t0[x] = s2 << 24 | s << 16 | s << 8 | s3
+        t1[x] = s3 << 24 | s2 << 16 | s << 8 | s
+        t2[x] = s << 24 | s3 << 16 | s2 << 8 | s
+        t3[x] = s << 24 | s << 16 | s3 << 8 | s2
+    }
+    a.t0 = t0
+    a.t1 = t1
+    a.t2 = t2
+    a.t3 = t3
+    return a
+}
+
+// One block (four big-endian words) encrypted, into out.
+fn Aes.encrypt_words(self, unsigned int w0, unsigned int w1, unsigned int w2, unsigned int w3, mut unsigned int[] out) {
+    rk := self.rk
+    t0 := self.t0
+    t1 := self.t1
+    t2 := self.t2
+    t3 := self.t3
+    s0 := w0 ^ rk[0]
+    s1 := w1 ^ rk[1]
+    s2 := w2 ^ rk[2]
+    s3 := w3 ^ rk[3]
+    at := 4
+    for r in 1..self.rounds {
+        n0 := t0[int(s0 >> 24)] ^ t1[int(s1 >> 16 & 255)] ^ t2[int(s2 >> 8 & 255)] ^ t3[int(s3 & 255)] ^ rk[at]
+        n1 := t0[int(s1 >> 24)] ^ t1[int(s2 >> 16 & 255)] ^ t2[int(s3 >> 8 & 255)] ^ t3[int(s0 & 255)] ^ rk[at + 1]
+        n2 := t0[int(s2 >> 24)] ^ t1[int(s3 >> 16 & 255)] ^ t2[int(s0 >> 8 & 255)] ^ t3[int(s1 & 255)] ^ rk[at + 2]
+        n3 := t0[int(s3 >> 24)] ^ t1[int(s0 >> 16 & 255)] ^ t2[int(s1 >> 8 & 255)] ^ t3[int(s2 & 255)] ^ rk[at + 3]
+        s0 = n0
+        s1 = n1
+        s2 = n2
+        s3 = n3
+        at += 4
+    }
+    b := self.sbox
+    out[0] = (unsigned int(b[int(s0 >> 24)]) << 24 | unsigned int(b[int(s1 >> 16 & 255)]) << 16 | unsigned int(b[int(s2 >> 8 & 255)]) << 8 | unsigned int(b[int(s3 & 255)])) ^ rk[at]
+    out[1] = (unsigned int(b[int(s1 >> 24)]) << 24 | unsigned int(b[int(s2 >> 16 & 255)]) << 16 | unsigned int(b[int(s3 >> 8 & 255)]) << 8 | unsigned int(b[int(s0 & 255)])) ^ rk[at + 1]
+    out[2] = (unsigned int(b[int(s2 >> 24)]) << 24 | unsigned int(b[int(s3 >> 16 & 255)]) << 16 | unsigned int(b[int(s0 >> 8 & 255)]) << 8 | unsigned int(b[int(s1 & 255)])) ^ rk[at + 2]
+    out[3] = (unsigned int(b[int(s3 >> 24)]) << 24 | unsigned int(b[int(s0 >> 16 & 255)]) << 16 | unsigned int(b[int(s1 >> 8 & 255)]) << 8 | unsigned int(b[int(s2 & 255)])) ^ rk[at + 3]
+}
+
+// One 16-byte block, encrypted (AES on its own: for building other modes).
+fn Aes.encrypt_block(self, byte[] block) -> byte[] {
+    unsigned int[] o := [0].repeat(4)
+    self.encrypt_words(be32(block, 0), be32(block, 4), be32(block, 8), be32(block, 12), o)
+    byte[] out := []
+    for v in o {
+        out.add(byte(v >> 24))
+        out.add(byte(v >> 16 & 255))
+        out.add(byte(v >> 8 & 255))
+        out.add(byte(v & 255))
+    }
+    return out
+}
+
+// data with the key stream of counter blocks mixed in, from the 16-byte
+// block (c0, c1, c2, c3); every32: only the last word counts up (GCM),
+// else all 128 bits do (plain CTR)
+priv fn Aes.stream(self, unsigned int c0, unsigned int c1, unsigned int c2, unsigned int c3, bool every32, byte[] data) -> byte[] {
+    out := data
+    unsigned int[] k := [0].repeat(4)
+    w0 := c0
+    w1 := c1
+    w2 := c2
+    w3 := c3
+    at := 0
+    n := out.len
+    while at < n {
+        self.encrypt_words(w0, w1, w2, w3, k)
+        if at + 16 <= n {
+            for q in 0..4 {
+                v := k[q]
+                j := at + 4 * q
+                out[j] = out[j] ^ byte(v >> 24)
+                out[j + 1] = out[j + 1] ^ byte(v >> 16 & 255)
+                out[j + 2] = out[j + 2] ^ byte(v >> 8 & 255)
+                out[j + 3] = out[j + 3] ^ byte(v & 255)
+            }
+        } else {
+            for j in at..n {
+                q := j - at
+                out[j] = out[j] ^ byte(k[q >> 2] >> (24 - 8 * (q & 3)) & 255)
+            }
+        }
+        w3 = wrap_add(w3, 1)
+        if w3 == 0 and !every32 {
+            w2 = wrap_add(w2, 1)
+            if w2 == 0 {
+                w1 = wrap_add(w1, 1)
+                if w1 == 0 {
+                    w0 = wrap_add(w0, 1)
+                }
+            }
+        }
+        at += 16
+    }
+    return out
+}
+
+// AES in counter mode: data with a key stream mixed in, so the same call
+// encrypts and decrypts. iv: 16 bytes, counted up as one 128-bit number
+// (like openssl's aes-256-ctr).
+fn Aes.ctr(self, byte[] iv, byte[] data) -> byte[] {
+    if iv.len != 16 {
+        fail("AES-CTR takes a 16-byte iv, not {iv.len}")
+    }
+    return self.stream(be32(iv, 0), be32(iv, 4), be32(iv, 8), be32(iv, 12), false, data)
+}
+
+fn aes_ctr(byte[] key, byte[] iv, byte[] data) -> byte[] {
+    return aes_new(key).ctr(iv, data)
+}
+
+// ---------- GCM ----------
+
+// GCM's check: y = (y xor block) * h in its field, block after block,
+// with h's multiples by every 4-bit number worked out first.
+struct Ghash {
+    unsigned int.long[] hh
+    unsigned int.long[] hl
+    unsigned int.long yh
+    unsigned int.long yl
+}
+
+priv fn ghash_new(unsigned int.long vh0, unsigned int.long vl0) -> Ghash {
+    unsigned int.long[] hh := [0].repeat(16)
+    unsigned int.long[] hl := [0].repeat(16)
+    vh := vh0
+    vl := vl0
+    hh[8] = vh
+    hl[8] = vl
+    i := 4
+    while i > 0 {
+        unsigned int.long t := 0
+        if vl & 1 != 0 {
+            t = 0xe1000000
+        }
+        vl = vh << 63 | vl >> 1
+        vh = vh >> 1 ^ t << 32
+        hh[i] = vh
+        hl[i] = vl
+        i = i >> 1
+    }
+    i = 2
+    while i <= 8 {
+        for j in 1..i {
+            hh[i + j] = hh[i] ^ hh[j]
+            hl[i + j] = hl[i] ^ hl[j]
+        }
+        i = i * 2
+    }
+    return Ghash(hh = hh, hl = hl)
+}
+
+priv fn gcm_last4() -> unsigned int.long[] {
+    unsigned int.long[] r := [0x0000, 0x1c20, 0x3840, 0x2460, 0x7080, 0x6ca0, 0x48c0, 0x54e0, 0xe100, 0xfd20, 0xd940, 0xc560, 0x9180, 0x8da0, 0xa9c0, 0xb5e0]
+    return r
+}
+
+// y = y * h
+priv fn Ghash.mult(mut self, unsigned int.long[] last4) {
+    hh := self.hh
+    hl := self.hl
+    x := self.yl
+    unsigned int.long zh := 0
+    unsigned int.long zl := 0
+    first := true
+    for half in 0..2 {
+        for q in 0..8 {
+            b := int(x & 255)
+            x = x >> 8
+            lo := b & 15
+            if first {
+                zh = hh[lo]
+                zl = hl[lo]
+                first = false
+            } else {
+                rem := int(zl & 15)
+                zl = zh << 60 | zl >> 4
+                zh = zh >> 4 ^ last4[rem] << 48
+                zh = zh ^ hh[lo]
+                zl = zl ^ hl[lo]
+            }
+            hi := b >> 4
+            rem := int(zl & 15)
+            zl = zh << 60 | zl >> 4
+            zh = zh >> 4 ^ last4[rem] << 48
+            zh = zh ^ hh[hi]
+            zl = zl ^ hl[hi]
+        }
+        x = self.yh
+    }
+    self.yh = zh
+    self.yl = zl
+}
+
+// More data for the check, padded with zeros to whole 16-byte blocks.
+priv fn Ghash.add(mut self, byte[] data, unsigned int.long[] last4) {
+    at := 0
+    n := data.len
+    while at < n {
+        if at + 16 <= n {
+            unsigned int.long h := 0
+            unsigned int.long l := 0
+            for q in 0..8 {
+                h = h << 8 | data[at + q]
+                l = l << 8 | data[at + 8 + q]
+            }
+            self.yh = self.yh ^ h
+            self.yl = self.yl ^ l
+        } else {
+            for q in 0..n - at {
+                v := unsigned int.long(data[at + q])
+                if q < 8 {
+                    self.yh = self.yh ^ v << (56 - 8 * q)
+                } else {
+                    self.yl = self.yl ^ v << (56 - 8 * (q - 8))
+                }
+            }
+        }
+        self.mult(last4)
+        at += 16
+    }
+}
+
+// Encrypts or decrypts and works out the 16-byte tag. sealed: data is
+// already encrypted (opening), so the check is over data, not the result.
+priv fn Aes.gcm(self, byte[] iv, byte[] aad, byte[] data, bool sealed, mut byte[] tag) -> byte[] {
+    unsigned int[] k := [0].repeat(4)
+    self.encrypt_words(0, 0, 0, 0, k)
+    g := ghash_new(unsigned int.long(k[0]) << 32 | k[1], unsigned int.long(k[2]) << 32 | k[3])
+    last4 := gcm_last4()
+    // the first counter block: iv then 1, or for an iv that isn't 12
+    // bytes, the check of it
+    unsigned int j0 := 0
+    unsigned int j1 := 0
+    unsigned int j2 := 0
+    unsigned int j3 := 1
+    if iv.len == 12 {
+        j0 = be32(iv, 0)
+        j1 = be32(iv, 4)
+        j2 = be32(iv, 8)
+    } else {
+        g.add(iv, last4)
+        g.yl = g.yl ^ unsigned int.long(iv.len) * 8
+        g.mult(last4)
+        j0 = unsigned int(g.yh >> 32)
+        j1 = unsigned int(g.yh & 0xFFFFFFFF)
+        j2 = unsigned int(g.yl >> 32)
+        j3 = unsigned int(g.yl & 0xFFFFFFFF)
+        g.yh = 0
+        g.yl = 0
+    }
+    out := self.stream(j0, j1, j2, wrap_add(j3, 1), true, data)
+    g.add(aad, last4)
+    if sealed {
+        g.add(data, last4)
+    } else {
+        g.add(out, last4)
+    }
+    g.yh = g.yh ^ unsigned int.long(aad.len) * 8
+    g.yl = g.yl ^ unsigned int.long(data.len) * 8
+    g.mult(last4)
+    self.encrypt_words(j0, j1, j2, j3, k)
+    for q in 0..8 {
+        tag[q] = byte(g.yh >> (56 - 8 * q) & 255) ^ byte(k[q >> 2] >> (24 - 8 * (q & 3)) & 255)
+        tag[8 + q] = byte(g.yl >> (56 - 8 * q) & 255) ^ byte(k[2 + (q >> 2)] >> (24 - 8 * (q & 3)) & 255)
+    }
+    return out
+}
+
+// AES-GCM: the encrypted bytes, then 16 that prove nothing was changed
+// (aad too, which isn't encrypted). iv: 12 bytes, new for every message.
+fn Aes.gcm_seal(self, byte[] iv, byte[] aad, byte[] plain) -> byte[] {
+    byte[] tag := [0].repeat(16)
+    out := self.gcm(iv, aad, plain, false, tag)
+    out.extend(tag)
+    return out
+}
+
+// Decrypts what gcm_seal made; ok is false (and nothing comes back) if
+// anything was changed.
+fn Aes.gcm_open(self, byte[] iv, byte[] aad, byte[] sealed, mut bool ok) -> byte[] {
+    byte[] none := []
+    ok = false
+    if sealed.len < 16 {
+        return none
+    }
+    n := sealed.len - 16
+    byte[] tag := [0].repeat(16)
+    out := self.gcm(iv, aad, sealed.slice(0, n), true, tag)
+    if !tag_ok(tag, sealed, n) {
+        return none
+    }
+    ok = true
+    return out
+}
+
+fn aes_gcm_seal(byte[] key, byte[] iv, byte[] aad, byte[] plain) -> byte[] {
+    return aes_new(key).gcm_seal(iv, aad, plain)
+}
+
+fn aes_gcm_open(byte[] key, byte[] iv, byte[] aad, byte[] sealed, mut bool ok) -> byte[] {
+    return aes_new(key).gcm_open(iv, aad, sealed, ok)
+}
+
+// ---------- ChaCha20 ----------
+
+priv fn cha_le32(byte[] b, int at) -> int.long {
+    return int.long(b[at]) | int.long(b[at + 1]) << 8 | int.long(b[at + 2]) << 16 | int.long(b[at + 3]) << 24
+}
+
+// 64 bytes of key stream (as 16 words) for the state s.
+priv fn cha_block(unsigned int[] s, mut unsigned int[] ks) {
+    x0 := s[0]
+    x1 := s[1]
+    x2 := s[2]
+    x3 := s[3]
+    x4 := s[4]
+    x5 := s[5]
+    x6 := s[6]
+    x7 := s[7]
+    x8 := s[8]
+    x9 := s[9]
+    x10 := s[10]
+    x11 := s[11]
+    x12 := s[12]
+    x13 := s[13]
+    x14 := s[14]
+    x15 := s[15]
+    for round in 0..10 {
+        x0 = wrap_add(x0, x4)
+        x12 = x12 ^ x0
+        x12 = x12 << 16 | x12 >> 16
+        x8 = wrap_add(x8, x12)
+        x4 = x4 ^ x8
+        x4 = x4 << 12 | x4 >> 20
+        x0 = wrap_add(x0, x4)
+        x12 = x12 ^ x0
+        x12 = x12 << 8 | x12 >> 24
+        x8 = wrap_add(x8, x12)
+        x4 = x4 ^ x8
+        x4 = x4 << 7 | x4 >> 25
+        x1 = wrap_add(x1, x5)
+        x13 = x13 ^ x1
+        x13 = x13 << 16 | x13 >> 16
+        x9 = wrap_add(x9, x13)
+        x5 = x5 ^ x9
+        x5 = x5 << 12 | x5 >> 20
+        x1 = wrap_add(x1, x5)
+        x13 = x13 ^ x1
+        x13 = x13 << 8 | x13 >> 24
+        x9 = wrap_add(x9, x13)
+        x5 = x5 ^ x9
+        x5 = x5 << 7 | x5 >> 25
+        x2 = wrap_add(x2, x6)
+        x14 = x14 ^ x2
+        x14 = x14 << 16 | x14 >> 16
+        x10 = wrap_add(x10, x14)
+        x6 = x6 ^ x10
+        x6 = x6 << 12 | x6 >> 20
+        x2 = wrap_add(x2, x6)
+        x14 = x14 ^ x2
+        x14 = x14 << 8 | x14 >> 24
+        x10 = wrap_add(x10, x14)
+        x6 = x6 ^ x10
+        x6 = x6 << 7 | x6 >> 25
+        x3 = wrap_add(x3, x7)
+        x15 = x15 ^ x3
+        x15 = x15 << 16 | x15 >> 16
+        x11 = wrap_add(x11, x15)
+        x7 = x7 ^ x11
+        x7 = x7 << 12 | x7 >> 20
+        x3 = wrap_add(x3, x7)
+        x15 = x15 ^ x3
+        x15 = x15 << 8 | x15 >> 24
+        x11 = wrap_add(x11, x15)
+        x7 = x7 ^ x11
+        x7 = x7 << 7 | x7 >> 25
+        x0 = wrap_add(x0, x5)
+        x15 = x15 ^ x0
+        x15 = x15 << 16 | x15 >> 16
+        x10 = wrap_add(x10, x15)
+        x5 = x5 ^ x10
+        x5 = x5 << 12 | x5 >> 20
+        x0 = wrap_add(x0, x5)
+        x15 = x15 ^ x0
+        x15 = x15 << 8 | x15 >> 24
+        x10 = wrap_add(x10, x15)
+        x5 = x5 ^ x10
+        x5 = x5 << 7 | x5 >> 25
+        x1 = wrap_add(x1, x6)
+        x12 = x12 ^ x1
+        x12 = x12 << 16 | x12 >> 16
+        x11 = wrap_add(x11, x12)
+        x6 = x6 ^ x11
+        x6 = x6 << 12 | x6 >> 20
+        x1 = wrap_add(x1, x6)
+        x12 = x12 ^ x1
+        x12 = x12 << 8 | x12 >> 24
+        x11 = wrap_add(x11, x12)
+        x6 = x6 ^ x11
+        x6 = x6 << 7 | x6 >> 25
+        x2 = wrap_add(x2, x7)
+        x13 = x13 ^ x2
+        x13 = x13 << 16 | x13 >> 16
+        x8 = wrap_add(x8, x13)
+        x7 = x7 ^ x8
+        x7 = x7 << 12 | x7 >> 20
+        x2 = wrap_add(x2, x7)
+        x13 = x13 ^ x2
+        x13 = x13 << 8 | x13 >> 24
+        x8 = wrap_add(x8, x13)
+        x7 = x7 ^ x8
+        x7 = x7 << 7 | x7 >> 25
+        x3 = wrap_add(x3, x4)
+        x14 = x14 ^ x3
+        x14 = x14 << 16 | x14 >> 16
+        x9 = wrap_add(x9, x14)
+        x4 = x4 ^ x9
+        x4 = x4 << 12 | x4 >> 20
+        x3 = wrap_add(x3, x4)
+        x14 = x14 ^ x3
+        x14 = x14 << 8 | x14 >> 24
+        x9 = wrap_add(x9, x14)
+        x4 = x4 ^ x9
+        x4 = x4 << 7 | x4 >> 25
+    }
+    ks[0] = wrap_add(x0, s[0])
+    ks[1] = wrap_add(x1, s[1])
+    ks[2] = wrap_add(x2, s[2])
+    ks[3] = wrap_add(x3, s[3])
+    ks[4] = wrap_add(x4, s[4])
+    ks[5] = wrap_add(x5, s[5])
+    ks[6] = wrap_add(x6, s[6])
+    ks[7] = wrap_add(x7, s[7])
+    ks[8] = wrap_add(x8, s[8])
+    ks[9] = wrap_add(x9, s[9])
+    ks[10] = wrap_add(x10, s[10])
+    ks[11] = wrap_add(x11, s[11])
+    ks[12] = wrap_add(x12, s[12])
+    ks[13] = wrap_add(x13, s[13])
+    ks[14] = wrap_add(x14, s[14])
+    ks[15] = wrap_add(x15, s[15])
+}
+
+// data with ChaCha20's key stream mixed in (the same call encrypts and
+// decrypts). key: 32 bytes, nonce: 12, counter: the first block's number.
+fn chacha20(byte[] key, byte[] nonce, int counter, byte[] data) -> byte[] {
+    if key.len != 32 or nonce.len != 12 {
+        fail("ChaCha20 takes a 32-byte key and a 12-byte nonce, not {key.len} and {nonce.len}")
+    }
+    unsigned int[] s := [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+    for i in 0..8 {
+        s.add(unsigned int(cha_le32(key, 4 * i)))
+    }
+    s.add(unsigned int(counter))
+    for i in 0..3 {
+        s.add(unsigned int(cha_le32(nonce, 4 * i)))
+    }
+    out := data
+    unsigned int[] ks := [0].repeat(16)
+    at := 0
+    n := out.len
+    while at < n {
+        cha_block(s, ks)
+        s[12] = wrap_add(s[12], 1)
+        if at + 64 <= n {
+            for i in 0..16 {
+                v := ks[i]
+                j := at + 4 * i
+                out[j] = out[j] ^ byte(v & 255)
+                out[j + 1] = out[j + 1] ^ byte(v >> 8 & 255)
+                out[j + 2] = out[j + 2] ^ byte(v >> 16 & 255)
+                out[j + 3] = out[j + 3] ^ byte(v >> 24)
+            }
+        } else {
+            for j in at..n {
+                q := j - at
+                out[j] = out[j] ^ byte(ks[q >> 2] >> (8 * (q & 3)) & 255)
+            }
+        }
+        at += 64
+    }
+    return out
+}
+
+// Poly1305: a 16-byte check of msg under a one-time 32-byte key.
+fn poly1305(byte[] key, byte[] msg) -> byte[] {
+    r0 := cha_le32(key, 0) & 0x3ffffff
+    r1 := cha_le32(key, 3) >> 2 & 0x3ffff03
+    r2 := cha_le32(key, 6) >> 4 & 0x3ffc0ff
+    r3 := cha_le32(key, 9) >> 6 & 0x3f03fff
+    r4 := cha_le32(key, 12) >> 8 & 0x00fffff
+    s1 := r1 * 5
+    s2 := r2 * 5
+    s3 := r3 * 5
+    s4 := r4 * 5
+    int.long h0 := 0
+    int.long h1 := 0
+    int.long h2 := 0
+    int.long h3 := 0
+    int.long h4 := 0
+    byte[] blk := [0].repeat(17)
+    at := 0
+    while at < msg.len {
+        n := min(16, msg.len - at)
+        for i in 0..17 {
+            blk[i] = 0
+        }
+        for i in 0..n {
+            blk[i] = msg[at + i]
+        }
+        blk[n] = 1
+        h0 += cha_le32(blk, 0) & 0x3ffffff
+        h1 += cha_le32(blk, 3) >> 2 & 0x3ffffff
+        h2 += cha_le32(blk, 6) >> 4 & 0x3ffffff
+        h3 += cha_le32(blk, 9) >> 6 & 0x3ffffff
+        h4 += cha_le32(blk, 12) >> 8 | int.long(blk[16]) << 24
+        d0 := h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        d1 := h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        d2 := h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        d3 := h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        d4 := h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        c := d0 >> 26
+        h0 = d0 & 0x3ffffff
+        d1 += c
+        c = d1 >> 26
+        h1 = d1 & 0x3ffffff
+        d2 += c
+        c = d2 >> 26
+        h2 = d2 & 0x3ffffff
+        d3 += c
+        c = d3 >> 26
+        h3 = d3 & 0x3ffffff
+        d4 += c
+        c = d4 >> 26
+        h4 = d4 & 0x3ffffff
+        h0 += c * 5
+        c = h0 >> 26
+        h0 = h0 & 0x3ffffff
+        h1 += c
+        at += 16
+    }
+    c := h1 >> 26
+    h1 = h1 & 0x3ffffff
+    h2 += c
+    c = h2 >> 26
+    h2 = h2 & 0x3ffffff
+    h3 += c
+    c = h3 >> 26
+    h3 = h3 & 0x3ffffff
+    h4 += c
+    c = h4 >> 26
+    h4 = h4 & 0x3ffffff
+    h0 += c * 5
+    c = h0 >> 26
+    h0 = h0 & 0x3ffffff
+    h1 += c
+    // h - (2^130 - 5), kept if it didn't go below zero
+    g0 := h0 + 5
+    c = g0 >> 26
+    g0 = g0 & 0x3ffffff
+    g1 := h1 + c
+    c = g1 >> 26
+    g1 = g1 & 0x3ffffff
+    g2 := h2 + c
+    c = g2 >> 26
+    g2 = g2 & 0x3ffffff
+    g3 := h3 + c
+    c = g3 >> 26
+    g3 = g3 & 0x3ffffff
+    g4 := h4 + c - (1 << 26)
+    if g4 >= 0 {
+        h0 = g0
+        h1 = g1
+        h2 = g2
+        h3 = g3
+        h4 = g4
+    }
+    w0 := (h0 | h1 << 26) & 0xFFFFFFFF
+    w1 := (h1 >> 6 | h2 << 20) & 0xFFFFFFFF
+    w2 := (h2 >> 12 | h3 << 14) & 0xFFFFFFFF
+    w3 := (h3 >> 18 | h4 << 8) & 0xFFFFFFFF
+    f := w0 + cha_le32(key, 16)
+    w0 = f & 0xFFFFFFFF
+    f = w1 + cha_le32(key, 20) + (f >> 32)
+    w1 = f & 0xFFFFFFFF
+    f = w2 + cha_le32(key, 24) + (f >> 32)
+    w2 = f & 0xFFFFFFFF
+    f = w3 + cha_le32(key, 28) + (f >> 32)
+    w3 = f & 0xFFFFFFFF
+    byte[] out := []
+    for w in [w0, w1, w2, w3] {
+        out.add(byte(w & 255))
+        out.add(byte(w >> 8 & 255))
+        out.add(byte(w >> 16 & 255))
+        out.add(byte(w >> 24 & 255))
+    }
+    return out
+}
+
+
+// The check over the extra data and the encrypted bytes, as the AEAD
+// lays them out.
+priv fn cha_tag(byte[] key, byte[] nonce, byte[] aad, byte[] sealed, int n) -> byte[] {
+    byte[] zeros := [0].repeat(32)
+    otk := chacha20(key, nonce, 0, zeros)
+    m := aad
+    while m.len % 16 != 0 {
+        m.add(0)
+    }
+    for i in 0..n {
+        m.add(sealed[i])
+    }
+    while m.len % 16 != 0 {
+        m.add(0)
+    }
+    int.long alen := aad.len
+    int.long clen := n
+    for k in 0..8 {
+        m.add(byte(alen >> (8 * k) & 255))
+    }
+    for k in 0..8 {
+        m.add(byte(clen >> (8 * k) & 255))
+    }
+    return poly1305(otk, m)
+}
+
+// ChaCha20-Poly1305: the encrypted bytes, then 16 more that prove nothing
+// was changed (also not aad, which travels in the open).
+fn chacha_seal(byte[] key, byte[] nonce, byte[] aad, byte[] plain) -> byte[] {
+    out := chacha20(key, nonce, 1, plain)
+    tag := cha_tag(key, nonce, aad, out, out.len)
+    out.extend(tag)
+    return out
+}
+
+// Decrypts what chacha_seal made. ok is false (and nothing comes back) if
+// a single bit was changed on the way.
+fn chacha_open(byte[] key, byte[] nonce, byte[] aad, byte[] sealed, mut bool ok) -> byte[] {
+    byte[] none := []
+    ok = false
+    if sealed.len < 16 {
+        return none
+    }
+    n := sealed.len - 16
+    tag := cha_tag(key, nonce, aad, sealed, n)
+    if !tag_ok(tag, sealed, n) {
+        return none
+    }
+    ok = true
+    return chacha20(key, nonce, 1, sealed.slice(0, n))
+}
+
+// ---------- X25519 ----------
+// Numbers modulo 2^255 - 19 as 16 pieces of 16 bits (after TweetNaCl).
+
+priv fn x_carry(mut int.long[] o) {
+    for i in 0..16 {
+        o[i] += 1 << 16
+        c := o[i] >> 16
+        if i < 15 {
+            o[i + 1] += c - 1
+        } else {
+            o[0] += 38 * (c - 1)
+        }
+        o[i] -= c << 16
+    }
+}
+
+priv fn x_add(int.long[] a, int.long[] b) -> int.long[] {
+    int.long[] o := [0].repeat(16)
+    for i in 0..16 {
+        o[i] = a[i] + b[i]
+    }
+    return o
+}
+
+priv fn x_sub(int.long[] a, int.long[] b) -> int.long[] {
+    int.long[] o := [0].repeat(16)
+    for i in 0..16 {
+        o[i] = a[i] - b[i]
+    }
+    return o
+}
+
+priv fn x_mul(int.long[] a, int.long[] b) -> int.long[] {
+    int.long[] t := [0].repeat(31)
+    for i in 0..16 {
+        ai := a[i]
+        for j in 0..16 {
+            t[i + j] += ai * b[j]
+        }
+    }
+    for i in 0..15 {
+        t[i] += 38 * t[i + 16]
+    }
+    o := t.slice(0, 16)
+    x_carry(o)
+    x_carry(o)
+    return o
+}
+
+priv fn x_inverse(int.long[] v) -> int.long[] {
+    c := v.slice(0, 16)
+    a := 253
+    while a >= 0 {
+        c = x_mul(c, c)
+        if a != 2 and a != 4 {
+            c = x_mul(c, v)
+        }
+        a -= 1
+    }
+    return c
+}
+
+priv fn x_pack(int.long[] n) -> byte[] {
+    t := n.slice(0, 16)
+    x_carry(t)
+    x_carry(t)
+    x_carry(t)
+    for round in 0..2 {
+        int.long[] m := [0].repeat(16)
+        m[0] = t[0] - 0xffed
+        for i in 1..15 {
+            m[i] = t[i] - 0xffff - (m[i - 1] >> 16 & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+        }
+        m[15] = t[15] - 0x7fff - (m[14] >> 16 & 1)
+        borrow := m[15] >> 16 & 1
+        m[14] = m[14] & 0xffff
+        if borrow == 0 {
+            t = m
+        }
+    }
+    byte[] o := []
+    for i in 0..16 {
+        o.add(byte(t[i] & 255))
+        o.add(byte(t[i] >> 8 & 255))
+    }
+    return o
+}
+
+// scalar * point: both 32 bytes. With the base point (9, then zeros) it
+// makes a public key from a private one; with the other side's public key,
+// the secret both sides share.
+fn x25519(byte[] scalar, byte[] point) -> byte[] {
+    z := scalar.slice(0, 32)
+    z[31] = z[31] & 127 | 64
+    z[0] = z[0] & 248
+    int.long[] x := [0].repeat(16)
+    for i in 0..16 {
+        x[i] = int.long(point[2 * i]) | int.long(point[2 * i + 1]) << 8
+    }
+    x[15] = x[15] & 0x7fff
+    int.long[] k := [0].repeat(16)
+    k[0] = 0xDB41
+    k[1] = 1
+    int.long[] a := [0].repeat(16)
+    b := x.slice(0, 16)
+    int.long[] c := [0].repeat(16)
+    int.long[] d := [0].repeat(16)
+    a[0] = 1
+    d[0] = 1
+    i := 254
+    while i >= 0 {
+        r := int(z[i >> 3]) >> (i & 7) & 1
+        if r == 1 {
+            t := a
+            a = b
+            b = t
+            t = c
+            c = d
+            d = t
+        }
+        e := x_add(a, c)
+        a = x_sub(a, c)
+        c = x_add(b, d)
+        b = x_sub(b, d)
+        d = x_mul(e, e)
+        f := x_mul(a, a)
+        a = x_mul(c, a)
+        c = x_mul(b, e)
+        e = x_add(a, c)
+        a = x_sub(a, c)
+        b = x_mul(a, a)
+        c = x_sub(d, f)
+        a = x_mul(c, k)
+        a = x_add(a, d)
+        c = x_mul(c, a)
+        a = x_mul(d, f)
+        d = x_mul(b, x)
+        b = x_mul(e, e)
+        if r == 1 {
+            t := a
+            a = b
+            b = t
+            t = c
+            c = d
+            d = t
+        }
+        i -= 1
+    }
+    return x_pack(x_mul(a, x_inverse(c)))
+}
+
+fn x25519_public(byte[] secret) -> byte[] {
+    byte[] base := [0].repeat(32)
+    base[0] = 9
+    return x25519(secret, base)
+}

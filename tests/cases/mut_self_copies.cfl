@@ -1,0 +1,109 @@
+// x.method() with mut self on a global, a field of one or an item of one,
+// while the method also changes that global some other way: the method
+// works on a copy, given back only for a whole variable not replaced
+// meanwhile (as lower_val.cfl's user_call does)
+struct P {
+    int hp
+    int[] log
+}
+struct Box {
+    P inner
+    string tag
+}
+P g := P(hp = 1)
+Box gb := Box(inner = P(hp = 100), tag = "b")
+P[] gl := [P(hp = 1000), P(hp = 2000)]
+
+fn poke_g() {
+    g.log.add(7)
+    g.hp += 10
+}
+fn replace_g() {
+    g = P(hp = 50, log = [50])
+}
+fn poke_gb() {
+    gb.inner.hp += 10
+    gb.inner.log.add(8)
+}
+fn replace_gb() {
+    gb.inner = P(hp = 500)
+}
+fn whole_gb() {
+    gb = Box(inner = P(hp = 600), tag = "w")
+}
+fn poke_gl() {
+    gl[0].hp += 10
+    gl[0].log.add(9)
+}
+fn replace_gl0() {
+    gl[0] = P(hp = 5000)
+}
+fn shift_gl() {
+    gl.insert(0, P(hp = 7000))
+}
+fn P.a(mut self) {
+    self.hp += 1
+    poke_g()
+    self.hp += 1
+    self.log.add(1)
+}
+fn P.b(mut self) {
+    self.hp += 1
+    replace_g()
+    self.hp += 1
+    self.log.add(2)
+}
+fn P.c(mut self) {
+    self.hp += 1
+    poke_gb()
+    self.hp += 1
+}
+fn P.d(mut self) {
+    self.hp += 1
+    replace_gb()
+    self.hp += 1
+}
+fn P.e(mut self) {
+    self.hp += 1
+    whole_gb()
+    self.hp += 1
+}
+fn P.f(mut self) {
+    self.hp += 1
+    poke_gl()
+    self.hp += 1
+}
+fn P.h(mut self) {
+    self.hp += 1
+    replace_gl0()
+    self.hp += 1
+}
+fn P.i(mut self) {
+    self.hp += 1
+    shift_gl()
+    self.hp += 1
+}
+fn via(mut P p) {
+    p.a()
+    print("via", p.hp, p.log, g.hp, g.log)
+    p.b()
+    print("via", p.hp, p.log, g.hp, g.log)
+}
+g.a()
+print(g.hp, g.log)
+g.b()
+print(g.hp, g.log)
+gb.inner.c()
+print(gb.inner.hp, gb.inner.log)
+gb.inner.d()
+print(gb.inner.hp, gb.inner.log)
+gb.inner.e()
+print(gb.inner.hp, gb.tag)
+gl[0].f()
+print(gl[0].hp, gl[0].log)
+gl[0].h()
+print(gl[0].hp, gl[0].log)
+gl[0].i()
+print(gl[0].hp, gl[1].hp, gl[2].hp)
+via(g)
+print(g.hp, g.log)

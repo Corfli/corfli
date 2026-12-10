@@ -1,0 +1,518 @@
+// corinst on Windows, the system's side: the registry (Settings > Apps),
+// the PATH, shortcuts, starting programs, administrator rights.
+
+include sys.cfl
+
+// HKEY_CURRENT_USER and HKEY_LOCAL_MACHINE (0x80000001/2, sign-extended)
+const CI_HKCU := -2147483647
+const CI_HKLM := -2147483646
+const CI_APPS := "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+const CI_ENV_USER := "Environment"
+const CI_ENV_MACHINE := "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+
+// ---------- the registry ----------
+
+// A value's text (numbers written out): whether it's there, and the text.
+fn ci_reg_get(int.long root, string sub, string name) -> (bool, string) {
+    k := ci_zeros(8)
+    s := ci_wstr(sub)
+    // KEY_READ
+    if ci_u32(unsafe win("advapi32.RegOpenKeyExW", root, unsafe memory(s), 0, 0x20019, unsafe memory(k))) != 0 {
+        return false, ""
+    }
+    hk := ci_get64(k, 0)
+    n := ci_wstr(name)
+    ty := ci_zeros(4)
+    size := ci_zeros(4)
+    r := ci_u32(unsafe win("advapi32.RegQueryValueExW", hk, unsafe memory(n), 0, unsafe memory(ty), 0, unsafe memory(size)))
+    if r != 0 {
+        unsafe win("advapi32.RegCloseKey", hk)
+        return false, ""
+    }
+    buf := ci_zeros(int(ci_get32(size, 0)) + 8)
+    ci_set32(size, 0, buf.len - 8)
+    r = ci_u32(unsafe win("advapi32.RegQueryValueExW", hk, unsafe memory(n), 0, unsafe memory(ty), unsafe memory(buf), unsafe memory(size)))
+    unsafe win("advapi32.RegCloseKey", hk)
+    if r != 0 {
+        return false, ""
+    }
+    t := ci_get32(ty, 0)
+    if t == 4 {
+        return true, string(ci_get32(buf, 0))
+    }
+    if t == 1 or t == 2 {
+        return true, ci_from_wide(buf, 0, -1)
+    }
+    return false, ""
+}
+
+// The value's type when it's text (1: REG_SZ, 2: REG_EXPAND_SZ; 0: none).
+fn ci_reg_type(int.long root, string sub, string name) -> int {
+    k := ci_zeros(8)
+    s := ci_wstr(sub)
+    if ci_u32(unsafe win("advapi32.RegOpenKeyExW", root, unsafe memory(s), 0, 0x20019, unsafe memory(k))) != 0 {
+        return 0
+    }
+    hk := ci_get64(k, 0)
+    n := ci_wstr(name)
+    ty := ci_zeros(4)
+    r := ci_u32(unsafe win("advapi32.RegQueryValueExW", hk, unsafe memory(n), 0, unsafe memory(ty), 0, 0))
+    unsafe win("advapi32.RegCloseKey", hk)
+    if r != 0 {
+        return 0
+    }
+    return int(ci_get32(ty, 0))
+}
+
+// Opens a key to write to (making it if needed): its handle, 0 if not.
+fn ci_reg_open(int.long root, string sub) -> int.long {
+    k := ci_zeros(8)
+    s := ci_wstr(sub)
+    // KEY_READ | KEY_WRITE
+    if ci_u32(unsafe win("advapi32.RegCreateKeyExW", root, unsafe memory(s), 0, 0, 0, 0x2001F, 0, unsafe memory(k), 0)) != 0 {
+        return 0
+    }
+    return ci_get64(k, 0)
+}
+
+fn ci_reg_text(int.long hk, string name, string value, int type := 1) -> bool {
+    n := ci_wstr(name)
+    v := ci_wstr(value)
+    return ci_u32(unsafe win("advapi32.RegSetValueExW", hk, unsafe memory(n), 0, type, unsafe memory(v), v.len)) == 0
+}
+
+fn ci_reg_number(int.long hk, string name, int.long value) -> bool {
+    n := ci_wstr(name)
+    v := ci_zeros(4)
+    ci_set32(v, 0, value & 0xFFFFFFFF)
+    // REG_DWORD
+    return ci_u32(unsafe win("advapi32.RegSetValueExW", hk, unsafe memory(n), 0, 4, unsafe memory(v), 4)) == 0
+}
+
+fn ci_reg_close(int.long hk) {
+    unsafe win("advapi32.RegCloseKey", hk)
+}
+
+fn ci_reg_delete_value(int.long root, string sub, string name) {
+    hk := ci_reg_open(root, sub)
+    if hk == 0 {
+        return
+    }
+    n := ci_wstr(name)
+    unsafe win("advapi32.RegDeleteValueW", hk, unsafe memory(n))
+    ci_reg_close(hk)
+}
+
+fn ci_reg_delete_key(int.long root, string sub) {
+    s := ci_wstr(sub)
+    unsafe win("advapi32.RegDeleteTreeW", root, unsafe memory(s))
+    unsafe win("advapi32.RegDeleteKeyW", root, unsafe memory(s))
+}
+
+// ---------- the PATH ----------
+
+fn ci_path_place(bool machine) -> (int.long, string) {
+    if machine {
+        return CI_HKLM, CI_ENV_MACHINE
+    }
+    return CI_HKCU, CI_ENV_USER
+}
+
+// Whether a PATH entry names this folder (any case, \ at the end or not,
+// %VARIABLES% or written out).
+fn ci_path_names(string entry, string dir) -> bool {
+    e := entry.trim().replace("\"", "")
+    return e != "" and ci_same(e, dir)
+}
+
+fn ci_path_has(string dir, bool machine) -> bool {
+    root, sub := ci_path_place(machine)
+    found, cur := ci_reg_get(root, sub, "Path")
+    if !found {
+        return false
+    }
+    for e in cur.split(";") {
+        if ci_path_names(e, dir) {
+            return true
+        }
+    }
+    return false
+}
+
+fn ci_path_write(bool machine, string value) -> bool {
+    root, sub := ci_path_place(machine)
+    ty := ci_reg_type(root, sub, "Path")
+    if ty == 0 {
+        ty = 2
+    }
+    hk := ci_reg_open(root, sub)
+    if hk == 0 {
+        return false
+    }
+    ok := true
+    if value.replace(";", "").trim() == "" {
+        n := ci_wstr("Path")
+        unsafe win("advapi32.RegDeleteValueW", hk, unsafe memory(n))
+    } else {
+        ok = ci_reg_text(hk, "Path", value, type = ty)
+    }
+    ci_reg_close(hk)
+    return ok
+}
+
+// Puts dir at the end of the PATH: whether that changed anything.
+fn ci_path_add(string dir, bool machine) -> bool {
+    if ci_path_has(dir, machine) {
+        return false
+    }
+    root, sub := ci_path_place(machine)
+    found, cur := ci_reg_get(root, sub, "Path")
+    v := cur
+    while v.ends_with(";") {
+        v = v.slice(0, v.len - 1)
+    }
+    if v != "" {
+        v += ";"
+    }
+    v += dir
+    return ci_path_write(machine, v)
+}
+
+// Takes dir off the PATH: whether that changed anything.
+fn ci_path_remove(string dir, bool machine) -> bool {
+    root, sub := ci_path_place(machine)
+    found, cur := ci_reg_get(root, sub, "Path")
+    if !found {
+        return false
+    }
+    string[] keep := []
+    dropped := false
+    for e in cur.split(";") {
+        if ci_path_names(e, dir) {
+            dropped = true
+        } else {
+            keep.add(e)
+        }
+    }
+    if !dropped {
+        return false
+    }
+    return ci_path_write(machine, keep.join(";"))
+}
+
+// Tells running programs (Explorer above all, which starts new terminals)
+// that the environment changed.
+fn ci_announce_env() {
+    what := ci_wstr("Environment")
+    result := ci_zeros(8)
+    // HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG
+    unsafe win("user32.SendMessageTimeoutW", 0xFFFF, 0x1A, 0, unsafe memory(what), 2, 3000, unsafe memory(result))
+}
+
+// ---------- shortcuts ----------
+
+// A shell link's text, counted: CountCharacters then UTF-16 (no 0 after).
+fn ci_lnk_text(mut byte[] b, string s) {
+    w := ci_wstr(s)
+    ci_put16(b, (w.len - 2) / 2)
+    for k in 0..w.len - 2 {
+        b.add(w[k])
+    }
+}
+
+// Writes a .lnk shortcut (the format is [MS-SHLLINK]): to `target`, started
+// in `dir`, with `args`, described as `desc`, its icon from `icon`.
+fn ci_make_link(string lnk, string target, string args, string dir, string desc, string icon) -> bool {
+    root := target.slice(0, 3)
+    rw := ci_wstr(root)
+    // the drive it's on, and that drive's serial number
+    kind := ci_u32(unsafe win("GetDriveTypeW", unsafe memory(rw)))
+    serial := ci_zeros(4)
+    unsafe win("GetVolumeInformationW", unsafe memory(rw), 0, 0, unsafe memory(serial), 0, 0, 0, 0)
+    // the shell's own ID for the target (what Explorer goes by), copied
+    // out of its memory
+    byte[] ids := []
+    tw := ci_wstr(target)
+    pidl := unsafe win("shell32.ILCreateFromPathW", unsafe memory(tw))
+    if pidl != 0 {
+        n := int(ci_u32(unsafe win("shell32.ILGetSize", pidl)))
+        if n >= 2 and n < 65536 {
+            ids = ci_zeros(n)
+            unsafe win("RtlMoveMemory", unsafe memory(ids), pidl, n)
+        }
+        unsafe win("shell32.ILFree", pidl)
+    }
+    // HasLinkTargetIDList? | HasLinkInfo | HasName | HasWorkingDir |
+    // HasArguments? | HasIconLocation | IsUnicode
+    flags := 0x02 | 0x04 | 0x10 | 0x40 | 0x80
+    if ids.len > 0 {
+        flags = flags | 0x01
+    }
+    if args != "" {
+        flags = flags | 0x20
+    }
+    byte[] b := []
+    ci_put32(b, 0x4C)
+    for x in [0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] {
+        b.add(byte(x))
+    }
+    ci_put32(b, flags)
+    // FILE_ATTRIBUTE_ARCHIVE; three times; size; icon 0; SW_SHOWNORMAL
+    ci_put32(b, 0x20)
+    for k in 0..24 {
+        b.add(0)
+    }
+    ci_put32(b, 0)
+    ci_put32(b, 0)
+    ci_put32(b, 1)
+    ci_put16(b, 0)
+    ci_put16(b, 0)
+    ci_put32(b, 0)
+    ci_put32(b, 0)
+    if ids.len > 0 {
+        ci_put16(b, ids.len)
+        b.extend(ids)
+    }
+    // LinkInfo: the header (with the Unicode offsets), VolumeID, the path
+    // in ANSI (non-ASCII as ?) and in UTF-16, and an empty suffix
+    byte[] ansi := []
+    for c in target {
+        if int(c) < 128 {
+            ansi.add(byte(int(c)))
+        } else {
+            ansi.add(byte(int('?')))
+        }
+    }
+    ansi.add(0)
+    wide := ci_wstr(target)
+    head := 0x24
+    vol := 17
+    local_at := head + vol
+    suffix_at := local_at + ansi.len
+    wlocal_at := suffix_at + 1
+    wsuffix_at := wlocal_at + wide.len
+    size := wsuffix_at + 2
+    ci_put32(b, size)
+    ci_put32(b, head)
+    ci_put32(b, 1)
+    ci_put32(b, head)
+    ci_put32(b, local_at)
+    ci_put32(b, 0)
+    ci_put32(b, suffix_at)
+    ci_put32(b, wlocal_at)
+    ci_put32(b, wsuffix_at)
+    ci_put32(b, vol)
+    ci_put32(b, kind)
+    ci_put32(b, ci_get32(serial, 0))
+    ci_put32(b, 0x10)
+    b.add(0)
+    b.extend(ansi)
+    b.add(0)
+    b.extend(wide)
+    ci_put16(b, 0)
+    // the strings: description, working folder, arguments, icon
+    ci_lnk_text(b, desc)
+    ci_lnk_text(b, dir)
+    if args != "" {
+        ci_lnk_text(b, args)
+    }
+    ci_lnk_text(b, icon)
+    // no extra data blocks
+    ci_put32(b, 0)
+    ok := ci_write(lnk, b) == ""
+    if ok {
+        // SHCNE_CREATE, SHCNF_PATHW: Explorer shows it straight away
+        w := ci_wstr(lnk)
+        unsafe win("shell32.SHChangeNotify", 2, 5, unsafe memory(w), 0)
+    }
+    return ok
+}
+
+fn ci_link_gone(string lnk) {
+    w := ci_wstr(lnk)
+    // SHCNE_DELETE
+    unsafe win("shell32.SHChangeNotify", 4, 5, unsafe memory(w), 0)
+}
+
+// ---------- programs ----------
+
+// A command line's argument, quoted the way Windows reads it back.
+fn ci_quote(string a) -> string {
+    if a != "" and !a.contains(" ") and !a.contains("\t") and !a.contains("\"") {
+        return a
+    }
+    out := "\""
+    slashes := 0
+    for c in a {
+        if c == '\\' {
+            slashes += 1
+            continue
+        }
+        if c == '"' {
+            out += "\\".repeat(slashes * 2 + 1) + "\""
+        } else {
+            out += "\\".repeat(slashes) + "{c}"
+        }
+        slashes = 0
+    }
+    return out + "\\".repeat(slashes * 2) + "\""
+}
+
+// Opens a file the way double-clicking it would.
+fn ci_open(string path, string params := "") -> bool {
+    verb := ci_wstr("open")
+    f := ci_wstr(path)
+    p := ci_wstr(params)
+    d := ci_wstr(ci_parent(path))
+    return unsafe win("shell32.ShellExecuteW", 0, unsafe memory(verb), unsafe memory(f), unsafe memory(p), unsafe memory(d), 1) > 32
+}
+
+// Runs a command line and waits for it: its exit code (-1: it didn't start).
+fn ci_run_wait(string cmdline, bool hidden := false) -> int.long {
+    w := ci_wstr(cmdline)
+    // STARTUPINFOW (68 bytes, 104 with 8-byte pointers), PROCESS_INFORMATION
+    si := ci_zeros(104)
+    si[0] = 104
+    if ci_ptr() == 4 {
+        si[0] = 68
+    }
+    pi := ci_zeros(24)
+    // CREATE_NO_WINDOW when hidden
+    flags := 0
+    if hidden {
+        flags = 0x08000000
+    }
+    if ci_u32(unsafe win("CreateProcessW", 0, unsafe memory(w), 0, 0, 0, flags, 0, 0, unsafe memory(si), unsafe memory(pi))) == 0 {
+        return -1
+    }
+    process := ci_get_ptr(pi, 0)
+    unsafe win("CloseHandle", ci_get_ptr(pi, ci_ptr()))
+    unsafe win("WaitForSingleObject", process, 0xFFFFFFFF)
+    code := ci_zeros(4)
+    unsafe win("GetExitCodeProcess", process, unsafe memory(code))
+    unsafe win("CloseHandle", process)
+    return ci_get32(code, 0)
+}
+
+// Starts a command line that goes on by itself, with no window, in `dir`.
+fn ci_run_detached(string cmdline, string dir) -> bool {
+    w := ci_wstr(cmdline)
+    d := ci_wstr(dir)
+    // STARTUPINFOW (68 bytes, 104 with 8-byte pointers), PROCESS_INFORMATION
+    si := ci_zeros(104)
+    si[0] = 104
+    if ci_ptr() == 4 {
+        si[0] = 68
+    }
+    pi := ci_zeros(24)
+    // CREATE_NO_WINDOW
+    if ci_u32(unsafe win("CreateProcessW", 0, unsafe memory(w), 0, 0, 0, 0x08000000, 0, unsafe memory(d), unsafe memory(si), unsafe memory(pi))) == 0 {
+        return false
+    }
+    unsafe win("CloseHandle", ci_get_ptr(pi, 0))
+    unsafe win("CloseHandle", ci_get_ptr(pi, ci_ptr()))
+    return true
+}
+
+fn ci_is_admin() -> bool {
+    return ci_u32(unsafe win("shell32.IsUserAnAdmin")) != 0
+}
+
+// Runs this program again as administrator (Windows asks the person), with
+// these arguments, and waits for it: its exit code, or -1 when that was
+// turned down.
+fn ci_elevate(string params, int.long hwnd := 0) -> int.long {
+    verb := ci_wstr("runas")
+    me := ci_wstr(ci_self())
+    p := ci_wstr(params)
+    // SHELLEXECUTEINFOW: size, mask, then hwnd, verb, file, parameters,
+    // directory (pointer-sized), nShow, ... and hProcess last (112 bytes,
+    // 60 with 4-byte pointers)
+    w := ci_ptr()
+    size := 112
+    if w == 4 {
+        size = 60
+    }
+    info := ci_zeros(112)
+    ci_set32(info, 0, size)
+    // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
+    ci_set32(info, 4, 0x40 | 0x100)
+    ci_set_ptr(info, 8, hwnd)
+    ci_set_ptr(info, 8 + w, unsafe memory(verb))
+    ci_set_ptr(info, 8 + 2 * w, unsafe memory(me))
+    ci_set_ptr(info, 8 + 3 * w, unsafe memory(p))
+    ci_set32(info, 8 + 5 * w, 1)
+    if ci_u32(unsafe win("shell32.ShellExecuteExW", unsafe memory(info))) == 0 {
+        return -1
+    }
+    process := ci_get_ptr(info, size - w)
+    if process == 0 {
+        return 0
+    }
+    unsafe win("WaitForSingleObject", process, 0xFFFFFFFF)
+    code := ci_zeros(4)
+    unsafe win("GetExitCodeProcess", process, unsafe memory(code))
+    unsafe win("CloseHandle", process)
+    return ci_get32(code, 0)
+}
+
+// A running program can't delete its own file: cmd does it (and takes the
+// folders, those that are empty then, deepest first) a moment after this
+// one ends.
+fn ci_delete_later(string[] files, string[] dirs) {
+    script := "ping -n 3 127.0.0.1 >nul"
+    for f in files {
+        script += " & del /f /q \"{f}\""
+    }
+    for d in dirs {
+        script += " & rmdir \"{d}\" 2>nul"
+    }
+    cmd := ci_expand("%ComSpec%")
+    if cmd == "%ComSpec%" or cmd == "" {
+        cmd = "cmd.exe"
+    }
+    tmp := ci_expand("%TEMP%")
+    ci_run_detached("\"{cmd}\" /d /c {script}", tmp)
+}
+
+// Writes to the error output, when there is one (a windowed program started
+// from a terminal or a script has it; one started from Explorer doesn't).
+fn ci_err(string s) {
+    b := to_bytes(s + "\n")
+    if os == "windows" {
+        // STD_ERROR_HANDLE
+        h := unsafe win("GetStdHandle", -12)
+        if h == 0 or h == -1 {
+            return
+        }
+        n := ci_zeros(4)
+        unsafe win("WriteFile", h, unsafe memory(b), b.len, unsafe memory(n), 0)
+        return
+    }
+    unsafe sys(1, 2, unsafe memory(b), b.len, 0, 0)
+}
+
+// The same to the normal output.
+fn ci_say(string s) {
+    b := to_bytes(s + "\n")
+    if os == "windows" {
+        // STD_OUTPUT_HANDLE
+        h := unsafe win("GetStdHandle", -11)
+        if h == 0 or h == -1 {
+            return
+        }
+        n := ci_zeros(4)
+        unsafe win("WriteFile", h, unsafe memory(b), b.len, unsafe memory(n), 0)
+        return
+    }
+    unsafe sys(1, 1, unsafe memory(b), b.len, 0, 0)
+}
+
+// A message box: the button pressed (IDOK 1, IDCANCEL 2, IDRETRY 4,
+// IDYES 6, IDNO 7).
+fn ci_box(int.long hwnd, string title, string text, int flags) -> int {
+    t := ci_wstr(title)
+    m := ci_wstr(text.replace("\r\n", "\n").replace("\n", "\r\n"))
+    // MB_SETFOREGROUND
+    return int(ci_u32(unsafe win("user32.MessageBoxW", hwnd, unsafe memory(m), unsafe memory(t), flags | 0x10000)))
+}

@@ -1,0 +1,6 @@
+s := 0.0
+for i in 1 to 20000000 {
+    x := double(i)
+    s += sqrt(x) + sin(x * 0.001)
+}
+print(s)

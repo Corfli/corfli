@@ -1,0 +1,1465 @@
+// Lowering expressions (lower.rs cond, val and what they call).
+include lower_stmt.cfl
+include check.cfl
+include lower_val.cfl
+
+// ---------- what needs a copy, what's a temporary ----------
+
+fn needs_copy(TExpr e) -> bool {
+    switch e.kind {
+        case Index(l, i): return !is_temp(l)
+        case Field(l, i): return !is_temp(l)
+        case OptValue(l): return !is_temp(l)
+        case Load(p): return true
+        case Args: return true
+        default: return false
+    }
+}
+
+fn is_temp(TExpr e) -> bool {
+    t := e.ty
+    switch e.kind {
+        // taken out of a list or struct that's thrown away right after
+        case Index(l, i): return owns_heap(t) and is_temp(l)
+        case Field(l, i): return owns_heap(t) and is_temp(l)
+        case OptValue(l): return owns_heap(t) and is_temp(l)
+        // .or() gives a value of its own
+        case OptOr(a, b): return owns_heap(t)
+        // handed over by a variable that's left empty
+        case Take(p): return true
+        case TakeField(p, sid, i): return true
+        default:
+    }
+    if t == T_STR {
+        switch e.kind {
+            case Concat(ps): return true
+            case Call(f, a): return true
+            case Await(p): return true
+            case Method(m, a): return true
+            case ListPop(s): return true
+            case ListRemove(s, i): return true
+            case File(op, a): return true
+            case Key(a): return true
+            case Input(ps, h, p, s): return true
+            default: return false
+        }
+    }
+    if ty_is_list(t) {
+        switch e.kind {
+            case ListLit(xs): return true
+            case Call(f, a): return true
+            case Method(m, a): return true
+            case AwaitAll(p): return true
+            case Await(p): return true
+            case ListPop(s): return true
+            case ListRemove(s, i): return true
+            default: return false
+        }
+    }
+    if ty_is_struct(t) {
+        switch e.kind {
+            case StructNew(id, xs): return true
+            case Call(f, a): return true
+            case ListPop(s): return true
+            case ListRemove(s, i): return true
+            case Await(p): return true
+            default: return false
+        }
+    }
+    return false
+}
+
+// The loop counter `c` itself (widened to a bigger whole number is the
+// same number).
+fn is_counter(TExpr e, int c) -> bool {
+    switch e.kind {
+        case Load(p): return !place_is_deref(p) and ref_key(p) == c
+        case Cast(x): return ty_is_int(x.ty) and ty_is_int(e.ty) and ty_bits(x.ty) <= ty_bits(e.ty) and (ty_is_signed(x.ty) == ty_is_signed(e.ty) or !ty_is_signed(x.ty)) and is_counter(x, c)
+        default: return false
+    }
+}
+
+// `x >> n | x << (bits - n)` (either way round, or with ^) on an unsigned
+// 32- or 64-bit variable: x rotated right by n (-1: it isn't).
+struct Rotation {
+    bool ok
+    TExpr x
+    int n
+}
+
+priv fn rot_shift(TExpr e, int ty, int bits) -> (bool, BinOp, TExpr, int) {
+    no := TExpr()
+    switch e.kind {
+        case Binary(op, x, n):
+            if op != BinOp.Shl and op != BinOp.Shr {
+                return false, op, no, 0
+            }
+            count := n
+            switch n.kind {
+                case Cast(inner): count = inner
+                default:
+            }
+            if x.ty != ty {
+                return false, op, no, 0
+            }
+            switch x.kind {
+                case Load(p):
+                default: return false, op, no, 0
+            }
+            switch count.kind {
+                case Int(hi, lo):
+                    if hi == 0 and lo > 0 and lo < unsigned int.long(bits) {
+                        return true, op, x, int(lo)
+                    }
+                    return false, op, no, 0
+                default: return false, op, no, 0
+            }
+        default: return false, BinOp.Add, no, 0
+    }
+}
+
+fn rotation(TExpr a, TExpr b, int ty) -> Rotation {
+    if ty != T_U32 and ty != T_U64 {
+        return Rotation()
+    }
+    bits := ty_bits(ty)
+    oka, oa, xa, ca := rot_shift(a, ty, bits)
+    if !oka {
+        return Rotation()
+    }
+    okb, ob, xb, cb := rot_shift(b, ty, bits)
+    if !okb {
+        return Rotation()
+    }
+    same := false
+    switch xa.kind {
+        case Load(p):
+            switch xb.kind {
+                case Load(q): same = p == q
+                default:
+            }
+        default:
+    }
+    if !same or oa == ob or ca + cb != bits {
+        return Rotation()
+    }
+    right := cb
+    if oa == BinOp.Shr {
+        right = ca
+    }
+    return Rotation(ok = true, x = xa, n = right)
+}
+
+// ---------- the whole program: who calls whom, what's shared ----------
+
+// The functions function f's body calls, in order, into out (cleared
+// first): from prog.calls when it's been worked out.
+fn prog_calls(Program prog, int f, mut int[] out) {
+    out.clear()
+    if f < prog.calls.len {
+        for c in prog.calls[f] {
+            out.add(c)
+        }
+        return
+    }
+    calls_of_stmts(prog.funcs[f].body, out)
+}
+
+// The functions each function calls (for prog.calls).
+fn all_calls(Program prog) -> int[][] {
+    int[][] out := []
+    for f in prog.funcs {
+        int[] cs := []
+        calls_of_stmts(f.body, cs)
+        out.add(cs)
+    }
+    return out
+}
+
+// The functions a body calls, in order (codegen.rs calls_stmt).
+fn calls_of_stmts(TStmt[] ss, mut int[] out) {
+    for s in ss {
+        calls_of_stmt(s, out)
+    }
+}
+
+fn calls_of_stmt(TStmt s, mut int[] out) {
+    switch s {
+        case Decl(r, e): calls_of(e, out)
+        case Replace(r, e): calls_of(e, out)
+        case Assign(p, e, sp): calls_of(e, out)
+        case OpAssign(p, op, e, sp): calls_of(e, out)
+        case Do(e): calls_of(e, out)
+        case ReturnStmt(e):
+            if e != none {
+                calls_of(e.value, out)
+            }
+        case IfStmt(arms, els):
+            for a in arms {
+                calls_of(a.cond, out)
+                calls_of_stmts(a.body, out)
+            }
+            if els.present {
+                calls_of_stmts(els.stmts, out)
+            }
+        case WhileStmt(c, b):
+            calls_of(c, out)
+            calls_of_stmts(b, out)
+        case ForStmt(fl):
+            calls_of(fl.start, out)
+            calls_of(fl.end, out)
+            calls_of_stmts(fl.body, out)
+        case SwitchStmt(subject, cases, dflt):
+            if subject != none {
+                calls_of(subject.value, out)
+            }
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e): calls_of(e, out)
+                        default:
+                    }
+                }
+                calls_of_stmts(c.body, out)
+            }
+            if dflt.present {
+                calls_of_stmts(dflt.stmts, out)
+            }
+        case Print(ps): calls_of_pieces(ps, out)
+        case Assert(c, ps):
+            calls_of(c, out)
+            calls_of_pieces(ps, out)
+        case ListAdd(sl, v):
+            calls_of_slot(sl, out)
+            calls_of(v, out)
+        case SetField(sl, op, v, sp):
+            calls_of_slot(sl, out)
+            calls_of(v, out)
+        case ListClear(sl): calls_of_slot(sl, out)
+        case ListInsert(sl, i, v, sp):
+            calls_of_slot(sl, out)
+            calls_of(i, out)
+            calls_of(v, out)
+        default:
+    }
+}
+
+fn calls_of_slot(Slot s, mut int[] out) {
+    for step in s.path {
+        switch step {
+            case ItemStep(i): calls_of(i, out)
+            default:
+        }
+    }
+}
+
+fn calls_of_pieces(Piece[] ps, mut int[] out) {
+    for p in ps {
+        switch p {
+            case Value(v): calls_of(v, out)
+            default:
+        }
+    }
+}
+
+fn calls_of_args(TArg[] args, mut int[] out) {
+    for a in args {
+        switch a {
+            case Val(v): calls_of(v, out)
+            default:
+        }
+    }
+}
+
+fn calls_of(TExpr e, mut int[] out) {
+    switch e.kind {
+        case Call(f, args):
+            out.add(f)
+            calls_of_args(args, out)
+        case Spawn(f, args):
+            out.add(f)
+            calls_of_args(args, out)
+        case Thread(f, args):
+            out.add(f)
+            calls_of_args(args, out)
+        case Method(m, xs):
+            for x in xs {
+                calls_of(x, out)
+            }
+        case ListLit(xs):
+            for x in xs {
+                calls_of(x, out)
+            }
+        case StructNew(id, xs):
+            for x in xs {
+                calls_of(x, out)
+            }
+        case File(op, xs):
+            for x in xs {
+                calls_of(x, out)
+            }
+        case Index(a, b):
+            calls_of(a, out)
+            calls_of(b, out)
+        case ListLen(a): calls_of(a, out)
+        case Parse(a): calls_of(a, out)
+        case Field(a, i): calls_of(a, out)
+        case ListPop(s): calls_of_slot(s, out)
+        case ListRemove(s, a):
+            calls_of_slot(s, out)
+            calls_of(a, out)
+        case Unary(op, a): calls_of(a, out)
+        case Cast(a): calls_of(a, out)
+        case StrLen(a): calls_of(a, out)
+        case OptValue(a): calls_of(a, out)
+        case Exit(a): calls_of(a, out)
+        case Wait(a, how): calls_of(a, out)
+        case Key(a): calls_of(a, out)
+        case Binary(op, a, b):
+            calls_of(a, out)
+            calls_of(b, out)
+        case StrEq(a, b):
+            calls_of(a, out)
+            calls_of(b, out)
+        case StrAt(a, b):
+            calls_of(a, out)
+            calls_of(b, out)
+        case StrDecode(a, b):
+            calls_of(a, out)
+            calls_of(b, out)
+        case StrNext(a, b):
+            calls_of(a, out)
+            calls_of(b, out)
+        case OptOr(a, b):
+            calls_of(a, out)
+            calls_of(b, out)
+        case RandRange(a, b):
+            calls_of(a, out)
+            calls_of(b, out)
+        case Concat(ps): calls_of_pieces(ps, out)
+        case Input(ps, h, p, s): calls_of_pieces(ps, out)
+        default:
+    }
+}
+
+// The variables whose address something takes (`.address`, a mut
+// argument), once per mention.
+fn addr_vars_stmts(TStmt[] ss, mut int[] out) {
+    for s in ss {
+        addr_vars_stmt(s, out)
+    }
+}
+
+fn addr_vars_stmt(TStmt s, mut int[] out) {
+    switch s {
+        case Decl(r, e): addr_vars(e, out)
+        case Replace(r, e): addr_vars(e, out)
+        case Assign(p, e, sp): addr_vars(e, out)
+        case OpAssign(p, op, e, sp): addr_vars(e, out)
+        case Do(e): addr_vars(e, out)
+        case ReturnStmt(e):
+            if e != none {
+                addr_vars(e.value, out)
+            }
+        case IfStmt(arms, els):
+            for a in arms {
+                addr_vars(a.cond, out)
+                addr_vars_stmts(a.body, out)
+            }
+            if els.present {
+                addr_vars_stmts(els.stmts, out)
+            }
+        case WhileStmt(c, b):
+            addr_vars(c, out)
+            addr_vars_stmts(b, out)
+        case ForStmt(fl):
+            addr_vars(fl.start, out)
+            addr_vars(fl.end, out)
+            addr_vars_stmts(fl.body, out)
+        case SwitchStmt(subject, cases, dflt):
+            if subject != none {
+                addr_vars(subject.value, out)
+            }
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e): addr_vars(e, out)
+                        default:
+                    }
+                }
+                addr_vars_stmts(c.body, out)
+            }
+            if dflt.present {
+                addr_vars_stmts(dflt.stmts, out)
+            }
+        case Print(ps): addr_vars_pieces(ps, out)
+        case Assert(c, ps):
+            addr_vars(c, out)
+            addr_vars_pieces(ps, out)
+        case ListAdd(sl, v):
+            addr_vars_slot(sl, out)
+            addr_vars(v, out)
+        case SetField(sl, op, v, sp):
+            addr_vars_slot(sl, out)
+            addr_vars(v, out)
+        case ListClear(sl): addr_vars_slot(sl, out)
+        case ListInsert(sl, i, v, sp):
+            addr_vars_slot(sl, out)
+            addr_vars(i, out)
+            addr_vars(v, out)
+        default:
+    }
+}
+
+fn addr_vars_slot(Slot s, mut int[] out) {
+    for step in s.path {
+        switch step {
+            case ItemStep(i): addr_vars(i, out)
+            default:
+        }
+    }
+}
+
+fn addr_vars_pieces(Piece[] ps, mut int[] out) {
+    for p in ps {
+        switch p {
+            case Value(v): addr_vars(v, out)
+            default:
+        }
+    }
+}
+
+fn addr_vars_args(TArg[] args, mut int[] out) {
+    for a in args {
+        switch a {
+            case Val(v): addr_vars(v, out)
+            case Ref(p, sp):
+                if !place_is_deref(p) {
+                    out.add(ref_key(p))
+                }
+        }
+    }
+}
+
+fn addr_vars(TExpr e, mut int[] out) {
+    switch e.kind {
+        case Address(p):
+            if !place_is_deref(p) {
+                out.add(ref_key(p))
+            }
+        case Call(f, args): addr_vars_args(args, out)
+        case Spawn(f, args): addr_vars_args(args, out)
+        case Thread(f, args): addr_vars_args(args, out)
+        case Unary(op, a): addr_vars(a, out)
+        case Cast(a): addr_vars(a, out)
+        case StrLen(a): addr_vars(a, out)
+        case OptValue(a): addr_vars(a, out)
+        case Exit(a): addr_vars(a, out)
+        case Wait(a, how): addr_vars(a, out)
+        case Key(a): addr_vars(a, out)
+        case Binary(op, a, b):
+            addr_vars(a, out)
+            addr_vars(b, out)
+        case StrEq(a, b):
+            addr_vars(a, out)
+            addr_vars(b, out)
+        case StrAt(a, b):
+            addr_vars(a, out)
+            addr_vars(b, out)
+        case StrDecode(a, b):
+            addr_vars(a, out)
+            addr_vars(b, out)
+        case StrNext(a, b):
+            addr_vars(a, out)
+            addr_vars(b, out)
+        case OptOr(a, b):
+            addr_vars(a, out)
+            addr_vars(b, out)
+        case RandRange(a, b):
+            addr_vars(a, out)
+            addr_vars(b, out)
+        case Concat(ps): addr_vars_pieces(ps, out)
+        case Method(m, xs):
+            for x in xs {
+                addr_vars(x, out)
+            }
+        case ListLit(xs):
+            for x in xs {
+                addr_vars(x, out)
+            }
+        case StructNew(id, xs):
+            for x in xs {
+                addr_vars(x, out)
+            }
+        case File(op, xs):
+            for x in xs {
+                addr_vars(x, out)
+            }
+        case Index(a, b):
+            addr_vars(a, out)
+            addr_vars(b, out)
+        case ListLen(a): addr_vars(a, out)
+        case Parse(a): addr_vars(a, out)
+        case Field(a, i): addr_vars(a, out)
+        case ListPop(s): addr_vars_slot(s, out)
+        case ListRemove(s, i):
+            addr_vars_slot(s, out)
+            addr_vars(i, out)
+        case Input(ps, h, p, s): addr_vars_pieces(ps, out)
+        default:
+    }
+}
+
+// Globals that have to stay in memory: used by functions other than main,
+// or their address taken (lower.rs shared_globals).
+fn shared_globals(Program prog) -> bool[] {
+    bool[] shared := [false].repeat(prog.globals.len)
+    for fi, f in prog.funcs {
+        int[] ks := []
+        if fi == prog.main {
+            addr_vars_stmts(f.body, ks)
+        } else {
+            stmts_vars(f.body, ks)
+        }
+        for k in ks {
+            if key_is_global(k) {
+                shared[key_index(k)] = true
+            }
+        }
+    }
+    return shared
+}
+
+// What a part of the functions' bodies use, worked out on a thread: the
+// functions each one calls (in order) and the globals it uses as
+// shared_globals counts them; the functions handed back, all in the order
+// of the part.
+struct UsePart {
+    int[][] calls
+    int[][] globals
+    Func[] funcs
+}
+
+// The functions of part q (of `parts`: function k is on part k % parts),
+// given last first. (Only ever started as a thread: the functions are its
+// own, moved, not copied.)
+fn uses_part(Func[] fs, int q, int parts, int main) -> UsePart {
+    out := UsePart()
+    mine := fs
+    k := q
+    while mine.len > 0 {
+        f := mine.pop()
+        int[] cs := []
+        calls_of_stmts(f.body, cs)
+        out.calls.add(cs)
+        int[] ks := []
+        if k == main {
+            addr_vars_stmts(f.body, ks)
+        } else {
+            stmts_vars(f.body, ks)
+        }
+        int[] gs := []
+        for v in ks {
+            if key_is_global(v) {
+                gs.add(key_index(v))
+            }
+        }
+        out.globals.add(gs)
+        out.funcs.add(f)
+        k += parts
+    }
+    return out
+}
+
+// The program's calls (as all_calls makes them) and shared_globals, worked
+// out together on up to `jobs` threads for a program with enough functions
+// (each lent to its part and given back, as in moves_run_jobs): the same
+// as one after another.
+fn Program.calls_and_shared(mut self, int jobs) -> bool[] {
+    n := self.funcs.len
+    parts := min(jobs, n / 256)
+    if parts < 2 {
+        self.calls = all_calls(self)
+        return shared_globals(self)
+    }
+    Func[][] pf := []
+    for q in 0..parts {
+        Func[] none_yet := []
+        pf.add(none_yet)
+    }
+    // (each part gets its functions last first)
+    k := n - 1
+    while k >= 0 {
+        pf[k % parts].add(self.funcs.pop())
+        k -= 1
+    }
+    // (started last part first: done[j] is part parts - 1 - j)
+    thread UsePart[] jobs_ := []
+    while pf.len > 0 {
+        q := pf.len - 1
+        jobs_.add(thread uses_part(pf.pop(), q, parts, self.main))
+    }
+    done := await jobs_
+    // each part gives its functions back first first: the next pop of
+    // function k's part is function k, from the last down
+    Func[] back := []
+    int[][] calls := []
+    bool[] shared := [false].repeat(self.globals.len)
+    k = n - 1
+    while k >= 0 {
+        j := parts - 1 - k % parts
+        back.add(done[j].funcs.pop())
+        calls.add(done[j].calls.pop())
+        gs := done[j].globals.pop()
+        for g in gs {
+            shared[g] = true
+        }
+        k -= 1
+    }
+    back.reverse()
+    calls.reverse()
+    self.funcs = back
+    self.calls = calls
+    return shared
+}
+
+// The global a borrowed string, list or struct comes from (-1: none):
+// `g`, `g[i]`, `g.f[i].h`.
+fn borrowed_global(TExpr e) -> int {
+    switch e.kind {
+        case Load(p):
+            if place_is_deref(p) {
+                return -1
+            }
+            k := ref_key(p)
+            if key_is_global(k) {
+                return key_index(k)
+            }
+            return -1
+        case Index(l, i): return borrowed_global(l)
+        case Field(l, i): return borrowed_global(l)
+        default: return -1
+    }
+}
+
+// `x.method()` with mut self, x a global or a mut parameter (which may
+// be one) the method can change some other way too: then it works on a
+// copy, written back after unless x was replaced as a whole meanwhile
+// (the struct the method works on must not be freed under it, and what
+// it does must not be lost). back_place: x's place.
+fn self_back(Writes[] w, Var[] globals, int fid, TExpr v) -> bool {
+    if !ty_is_struct(v.ty) {
+        return false
+    }
+    switch v.kind {
+        case Load(p):
+            if place_is_deref(p) {
+                // (a mut parameter is a whole variable: it can only be a
+                // global of its own type)
+                if fid >= w.len {
+                    return true
+                }
+                for g, gv in globals {
+                    if v.ty in gv.vers and w[fid].changes_itself(g) {
+                        return true
+                    }
+                }
+                return false
+            }
+            k := ref_key(p)
+            if key_is_global(k) {
+                return fid < w.len and w[fid].changes_itself(key_index(k))
+            }
+            return false
+        default: return false
+    }
+}
+
+fn back_place(TExpr v) -> int.long {
+    switch v.kind {
+        case Load(p): return p
+        default: return 0
+    }
+}
+
+// Which globals each function (or what it calls) can change (effects.rs
+// global_writes).
+struct WriteScan {
+    Writes w
+    int[] calls
+    bool spawns
+    // calls whose first argument is a global or part of one: the
+    // function, the global (a `mut self` method changes it)
+    int[] first_fn
+    int[] first_g
+}
+
+fn global_writes(Program prog) -> Writes[] {
+    n := prog.globals.len
+    WriteScan[] scans := []
+    for f in prog.funcs {
+        sc := WriteScan(w = Writes(globals = [false].repeat(n)))
+        sc.stmts(f.body)
+        for k in 0..sc.first_fn.len {
+            c := sc.first_fn[k]
+            if c >= 0 and c < prog.funcs.len and prog.funcs[c].self_mut {
+                sc.w.globals[sc.first_g[k]] = true
+            }
+        }
+        scans.add(sc)
+    }
+    // waiting only lets other code run if there are tasks
+    spawns := false
+    for sc in scans {
+        if sc.spawns {
+            spawns = true
+        }
+    }
+    Writes[] w := []
+    for sc in scans {
+        x := sc.w
+        if !spawns {
+            x.all = false
+        }
+        w.add(x)
+    }
+    // through the calls, until nothing changes
+    while true {
+        changed := false
+        for f in 0..w.len {
+            for c in scans[f].calls {
+                if c == f {
+                    continue
+                }
+                if w[c].all and !w[f].all {
+                    w[f].all = true
+                    changed = true
+                }
+                for g in 0..n {
+                    if w[c].globals[g] and !w[f].globals[g] {
+                        w[f].globals[g] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed {
+            return w
+        }
+    }
+    return w
+}
+
+fn WriteScan.key(mut self, int k) {
+    if key_is_global(k) {
+        self.w.globals[key_index(k)] = true
+    }
+}
+
+fn WriteScan.slot(mut self, Slot s) {
+    self.key(ref_key(place_var(s.root)))
+    for step in s.path {
+        switch step {
+            case ItemStep(i): self.expr(i)
+            default:
+        }
+    }
+}
+
+fn WriteScan.pieces(mut self, Piece[] ps) {
+    for p in ps {
+        switch p {
+            case Value(v): self.expr(v)
+            default:
+        }
+    }
+}
+
+fn WriteScan.args(mut self, TArg[] args) {
+    for a in args {
+        switch a {
+            case Val(v): self.expr(v)
+            case Ref(p, sp): self.key(ref_key(place_var(p)))
+        }
+    }
+}
+
+fn WriteScan.stmts(mut self, TStmt[] ss) {
+    for s in ss {
+        self.stmt(s)
+    }
+}
+
+fn WriteScan.stmt(mut self, TStmt s) {
+    switch s {
+        case Decl(r, e):
+            self.key(ref_key(r))
+            self.expr(e)
+        case Replace(r, e):
+            self.key(ref_key(r))
+            self.expr(e)
+        case Assign(p, e, sp):
+            self.key(ref_key(place_var(p)))
+            self.expr(e)
+        case OpAssign(p, op, e, sp):
+            self.key(ref_key(place_var(p)))
+            self.expr(e)
+        case IncDec(p, up, sp): self.key(ref_key(place_var(p)))
+        case Do(e): self.expr(e)
+        case IfStmt(arms, els):
+            for a in arms {
+                self.expr(a.cond)
+                self.stmts(a.body)
+            }
+            if els.present {
+                self.stmts(els.stmts)
+            }
+        case WhileStmt(c, b):
+            self.expr(c)
+            self.stmts(b)
+        case ForStmt(fl):
+            self.key(ref_key(fl.var))
+            self.expr(fl.start)
+            self.expr(fl.end)
+            self.stmts(fl.body)
+        case SwitchStmt(subject, cases, dflt):
+            if subject != none {
+                self.expr(subject.value)
+            }
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e): self.expr(e)
+                        default:
+                    }
+                }
+                self.stmts(c.body)
+            }
+            if dflt.present {
+                self.stmts(dflt.stmts)
+            }
+        case ReturnStmt(e):
+            if e != none {
+                self.expr(e.value)
+            }
+        case Destroy(r, ty, sp): self.key(ref_key(r))
+        case Print(ps): self.pieces(ps)
+        case Assert(c, ps):
+            self.expr(c)
+            self.pieces(ps)
+        case SetField(sl, op, v, sp):
+            self.expr(v)
+            self.slot(sl)
+        case ListAdd(sl, v):
+            self.expr(v)
+            self.slot(sl)
+        case ListClear(sl): self.slot(sl)
+        case ListInsert(sl, i, v, sp):
+            self.expr(i)
+            self.expr(v)
+            self.slot(sl)
+        default:
+    }
+}
+
+fn WriteScan.expr(mut self, TExpr e) {
+    switch e.kind {
+        // a thread's fn can't touch globals (threads.rs checks that)
+        case Call(f, args):
+            self.calls.add(f)
+            if args.len > 0 {
+                switch args[0] {
+                    case Val(v):
+                        g := borrowed_global(v)
+                        if g >= 0 {
+                            self.first_fn.add(f)
+                            self.first_g.add(g)
+                        }
+                    default:
+                }
+            }
+            self.args(args)
+        case Thread(f, args):
+            self.calls.add(f)
+            self.args(args)
+        case Spawn(f, args):
+            self.calls.add(f)
+            self.spawns = true
+            self.w.all = true
+            self.args(args)
+        case Await(p): self.w.all = true
+        case Wait(a, how):
+            self.w.all = true
+            self.expr(a)
+        case Key(a):
+            self.w.all = true
+            self.expr(a)
+        case Input(prompt, has_place, place, hidden):
+            self.pieces(prompt)
+            if has_place {
+                self.key(ref_key(place_var(place)))
+            }
+        case ListPop(s): self.slot(s)
+        case ListRemove(s, i):
+            self.slot(s)
+            self.expr(i)
+        case Unary(op, a): self.expr(a)
+        case Cast(a): self.expr(a)
+        case StrLen(a): self.expr(a)
+        case OptValue(a): self.expr(a)
+        case Exit(a): self.expr(a)
+        case ListLen(a): self.expr(a)
+        case Field(a, i): self.expr(a)
+        case Parse(a): self.expr(a)
+        case Binary(op, a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrEq(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrAt(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrDecode(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrNext(a, b):
+            self.expr(a)
+            self.expr(b)
+        case OptOr(a, b):
+            self.expr(a)
+            self.expr(b)
+        case RandRange(a, b):
+            self.expr(a)
+            self.expr(b)
+        case Index(a, b):
+            self.expr(a)
+            self.expr(b)
+        case Method(m, xs):
+            for x in xs {
+                self.expr(x)
+            }
+        case File(op, xs):
+            for x in xs {
+                self.expr(x)
+            }
+        case ListLit(xs):
+            for x in xs {
+                self.expr(x)
+            }
+        case StructNew(id, xs):
+            for x in xs {
+                self.expr(x)
+            }
+        case Concat(ps): self.pieces(ps)
+        default:
+    }
+}
+
+// ---------- routines for built-in methods ----------
+
+// The routine behind a built-in method (ir.rs Meth::rt).
+fn meth_rt(Meth m) -> int.long {
+    a := m.a
+    b := m.b
+    switch m.which {
+        case M.Upper: return rt(RT_STRUPPER)
+        case M.Lower: return rt(RT_STRLOWER)
+        case M.Trim: return rt(RT_STRTRIM)
+        case M.Contains: return rt(RT_STRCONTAINS)
+        case M.StartsWith: return rt(RT_STRSTARTS)
+        case M.EndsWith: return rt(RT_STRENDS)
+        case M.Find: return rt(RT_STRFIND)
+        case M.Replace: return rt(RT_STRREPLACE)
+        case M.Repeat: return rt(RT_STRREPEAT)
+        case M.Split: return rt(RT_STRSPLIT)
+        case M.Words: return rt(RT_STRWORDS)
+        case M.Lines: return rt(RT_STRLINES)
+        case M.Chars: return rt(RT_STRTOCHARS)
+        case M.IsInt: return rt(RT_STRISINT)
+        case M.IsDouble: return rt(RT_STRISDOUBLE)
+        case M.Sqrt: return rt(RT_MSQRT)
+        case M.Floor: return rt(RT_MFLOOR)
+        case M.Ceil: return rt(RT_MCEIL)
+        case M.Round: return rt(RT_MROUND)
+        case M.AbsF: return rt(RT_MABSF)
+        case M.AbsI: return rt(RT_MABSI)
+        case M.MinF: return rt(RT_MMINF)
+        case M.MaxF: return rt(RT_MMAXF)
+        case M.MinI: return rt(RT_MMINI)
+        case M.MaxI: return rt(RT_MMAXI)
+        case M.MinU: return rt(RT_MMINU)
+        case M.MaxU: return rt(RT_MMAXU)
+        case M.Sin: return rt(RT_MSIN)
+        case M.Cos: return rt(RT_MCOS)
+        case M.Tan: return rt(RT_MTAN)
+        case M.Atan: return rt(RT_MATAN)
+        case M.Atan2: return rt(RT_MATAN2)
+        case M.Exp: return rt(RT_MEXP)
+        case M.Log: return rt(RT_MLOG)
+        case M.Log2: return rt(RT_MLOG2)
+        case M.Log10: return rt(RT_MLOG10)
+        case M.Pow: return rt(RT_MPOW)
+        case M.Join: return rt(RT_LISTJOIN)
+        case M.FindInt: return rt(RT_LISTFINDINT)
+        case M.FindStr: return rt(RT_LISTFINDSTR)
+        case M.Sort: return rt_of(RT_LISTSORT, a, b)
+        case M.SortS: return rt(RT_LISTSORTS)
+        case M.SortF: return rt(RT_LISTSORTF)
+        case M.Cmp: return rt(RT_STRCMP)
+        case M.ListEq: return rt_of(RT_LISTEQ, a, 0)
+        case M.StructEq: return rt_of(RT_STRUCTEQ, a, 0)
+        case M.FindStruct: return rt_of(RT_LISTFINDSTRUCT, a, 0)
+        case M.FindNested: return rt_of(RT_LISTFINDNESTED, a, 0)
+        case M.Slice: return rt(RT_STRSLICE)
+        case M.ListSlice: return rt_of(RT_LISTSLICE, a, 0)
+        case M.ListRepeat: return rt_of(RT_LISTREPEAT, a, 0)
+        case M.Reverse: return rt_of(RT_LISTREVERSE, a, 0)
+        case M.SortBy: return rt_of(RT_LISTSORTBY, a, b)
+        case M.FmtFixed: return rt(RT_FMTFIXED)
+        case M.Pad: return rt(RT_STRPAD)
+        case M.RandDouble: return rt(RT_RANDDOUBLE)
+        case M.Seed: return rt(RT_RANDSEED)
+        case M.Shuffle: return rt_of(RT_LISTSHUFFLE, a, 0)
+        case M.TermRun: return rt(RT_TERMRUN)
+        case M.TermCapture: return rt(RT_TERMCAPTURE)
+        case M.TermCode: return rt(RT_TERMCODE)
+        case M.Cores: return rt(RT_CORES)
+        case M.Bits: return rt(RT_SAME)
+        case M.StrHash: return rt(RT_STRHASH)
+        case M.WrapAdd: return rt(RT_WRAPADD)
+        case M.WrapSub: return rt(RT_WRAPSUB)
+        case M.WrapMul: return rt(RT_WRAPMUL)
+        case M.LastError: return rt(RT_LASTERROR)
+        case M.Sys: return rt(RT_SYS)
+        case M.Win: return rt_of(RT_WIN, a, b)
+        case M.WinFn: return rt_of(RT_WINFN, a, 0)
+        case M.Memory: return rt(RT_MEMORY)
+        case M.MemoryText: return rt(RT_STRCOPY)
+        default: return rt(RT_SAME)
+    }
+}
+
+fn Lower.parse_msg(self, int dst) -> string {
+    if dst == T_F64 {
+        return "this text isn't a number"
+    }
+    return "this text isn't a whole number that fits in {self.prog.types.name(dst)} ({ty_min(dst).text()} to {ty_max(dst).text()})"
+}
+
+// The doubles just outside the range of whole-number type `t`.
+fn double_range(int t) -> (double, double) {
+    if t == T_I64 {
+        return -9223372036854775808.0, 9223372036854775808.0
+    }
+    if t == T_U64 {
+        return -1.0, 18446744073709551616.0
+    }
+    return ty_min(t).to_double() - 1.0, ty_max(t).to_double() + 1.0
+}
+
+// ---------- conditions ----------
+
+fn Lower.cond(mut self, TExpr e, int t, int f) {
+    switch e.kind {
+        case Bool(b):
+            if b {
+                self.jmp(t)
+            } else {
+                self.jmp(f)
+            }
+            return
+        case Unary(op, a):
+            if op == UnOp.Not {
+                self.cond(a, f, t)
+                return
+            }
+        case Binary(op, a, b):
+            if op == BinOp.And {
+                mid := self.block()
+                self.cond(a, mid, f)
+                self.seal(mid)
+                self.cur = mid
+                self.cond(b, t, f)
+                return
+            }
+            if op == BinOp.Or {
+                TExpr[] leaves := []
+                or_leaves(e, leaves)
+                if or_has_run(leaves) {
+                    self.cond_or_runs(leaves, t, f)
+                    return
+                }
+                mid := self.block()
+                self.cond(a, t, mid)
+                self.seal(mid)
+                self.cur = mid
+                self.cond(b, t, f)
+                return
+            }
+            if binop_is_compare(op) and a.ty == T_F64 {
+                v := self.fcmp(op, a, b)
+                self.br(CC_NE, v, opd_i(0), t, f)
+                return
+            }
+            if binop_is_compare(op) {
+                cc := cc_for(op, ty_is_signed(a.ty))
+                av := self.val(a)
+                avv := self.need(av, 1)[0]
+                bo := self.operand(b)
+                self.br(cc, avv, bo, t, f)
+                return
+            }
+        default:
+    }
+    v := self.val(e)
+    vv := self.need(v, 1)[0]
+    self.br(CC_NE, vv, opd_i(0), t, f)
+}
+
+// `a or b or c ...` as its parts, left to right
+fn or_leaves(TExpr e, mut TExpr[] out) {
+    switch e.kind {
+        case Binary(op, a, b):
+            if op == BinOp.Or {
+                or_leaves(a, out)
+                or_leaves(b, out)
+                return
+            }
+        default:
+    }
+    out.add(e)
+}
+
+// A variable or a field of one (of a field...): reading it once gives what
+// reading it for every test would
+fn plain_subject(TExpr e) -> bool {
+    switch e.kind {
+        case Load(p): return true
+        case Field(l, i): return plain_subject(l)
+        default: return false
+    }
+}
+
+fn same_subject(TExpr a, TExpr b) -> bool {
+    switch a.kind {
+        case Load(p):
+            switch b.kind {
+                case Load(q): return p == q
+                default: return false
+            }
+        case Field(l, i):
+            switch b.kind {
+                case Field(m, j): return i == j and same_subject(l, m)
+                default: return false
+            }
+        default: return false
+    }
+}
+
+// `x == 5` (or `5 == x`) with x a plain whole number: x and the number (as
+// 64 bits, the way the value is kept)
+fn eq_leaf(TExpr e) -> (bool, TExpr, int.long) {
+    switch e.kind {
+        case Binary(op, a, b):
+            if op == BinOp.Eq and ty_is_int(a.ty) {
+                switch b.kind {
+                    case Int(hi, lo):
+                        c := i64_of(lo)
+                        // (far from 0 ones left alone: hi - lo below can't
+                        // overflow)
+                        if plain_subject(a) and c > -4611686018427387904 and c < 4611686018427387904 {
+                            return true, a, c
+                        }
+                    default:
+                }
+                switch a.kind {
+                    case Int(hi, lo):
+                        c := i64_of(lo)
+                        if plain_subject(b) and c > -4611686018427387904 and c < 4611686018427387904 {
+                            return true, b, c
+                        }
+                    default:
+                }
+            }
+        default:
+    }
+    return false, e, 0
+}
+
+// How many leaves from k on compare the same plain number with constants
+// all within 63 of the first one's smallest (they fit one 64-bit mask)
+fn eq_run(TExpr[] leaves, int k) -> int {
+    ok, x, c0 := eq_leaf(leaves[k])
+    if !ok {
+        return 0
+    }
+    lo := c0
+    hi := c0
+    n := 1
+    while k + n < leaves.len {
+        ok2, y, c := eq_leaf(leaves[k + n])
+        if !ok2 or !same_subject(x, y) {
+            break
+        }
+        nlo := min(lo, c)
+        nhi := max(hi, c)
+        if nhi - nlo > 63 {
+            break
+        }
+        lo = nlo
+        hi = nhi
+        n += 1
+    }
+    return n
+}
+
+// Worth a mask: three or more such tests in a row
+fn or_has_run(TExpr[] leaves) -> bool {
+    k := 0
+    while k < leaves.len {
+        n := eq_run(leaves, k)
+        if n >= 3 {
+            return true
+        }
+        k += max(n, 1)
+    }
+    return false
+}
+
+// `x == A or x == B or x == C ...` with constants less than 64 apart: x
+// read once, d = x - lo (wrapping: d is under 64 only for x in lo..lo+63),
+// then bit d of a mask of the constants: two branches for the whole run.
+// The other parts of the condition as before, in the same order.
+fn Lower.cond_or_runs(mut self, TExpr[] leaves, int t, int f) {
+    k := 0
+    while k < leaves.len {
+        n := eq_run(leaves, k)
+        if n < 3 {
+            n = 1
+        }
+        miss := f
+        if k + n < leaves.len {
+            miss = self.block()
+        }
+        if n >= 3 {
+            ok, x, c0 := eq_leaf(leaves[k])
+            lo := c0
+            hi := c0
+            for j in k..k + n {
+                ok2, y, c := eq_leaf(leaves[j])
+                lo = min(lo, c)
+                hi = max(hi, c)
+            }
+            int.long mask := 0
+            for j in k..k + n {
+                ok2, y, c := eq_leaf(leaves[j])
+                mask = mask | (int.long(1) << (c - lo))
+            }
+            xv := self.val(x)
+            v := self.need(xv, 1)[0]
+            d := v
+            if lo != 0 {
+                d = self.bin(OP_SUB, v, opd_i(lo))
+            }
+            inr := self.block()
+            self.br(CC_A, d, opd_i(hi - lo), miss, inr)
+            self.seal(inr)
+            self.cur = inr
+            m := self.konst(mask)
+            sh := self.bin(OP_SHR, m, opd_v(d))
+            bit := self.bin(OP_AND, sh, opd_i(1))
+            self.br(CC_NE, bit, opd_i(0), t, miss)
+        } else {
+            self.cond(leaves[k], t, miss)
+        }
+        if miss != f {
+            self.seal(miss)
+            self.cur = miss
+        }
+        k += n
+    }
+}
+
+fn Lower.operand(mut self, TExpr e) -> Opd {
+    switch e.kind {
+        case Int(hi, lo): return opd_i(i64_of(lo))
+        case Bool(b): return opd_i(int.long(b))
+        default:
+    }
+    v := self.val(e)
+    return opd_v(self.need(v, 1)[0])
+}
+
+// A value made with branches: 1 if the condition holds, else 0.
+fn Lower.bool_value(mut self, TExpr e) -> int {
+    t := self.block()
+    f := self.block()
+    join := self.block()
+    s := self.temp_svar()
+    self.cond(e, t, f)
+    self.seal(t)
+    self.seal(f)
+    self.cur = t
+    one := self.konst(1)
+    self.write(s, t, one)
+    self.jmp(join)
+    self.cur = f
+    zero := self.konst(0)
+    self.write(s, f, zero)
+    self.jmp(join)
+    self.seal(join)
+    self.cur = join
+    return self.read(s, join)
+}
+
+// (a op b) for two doubles: 1 or 0.
+fn Lower.fcmp(mut self, BinOp op, TExpr a, TExpr b) -> int {
+    av := self.val(a)
+    avv := self.need(av, 1)[0]
+    bv := self.val(b)
+    bvv := self.need(bv, 1)[0]
+    cc := CC_NE
+    if op == BinOp.Lt {
+        cc = CC_L
+    } else if op == BinOp.Le {
+        cc = CC_LE
+    } else if op == BinOp.Gt {
+        cc = CC_G
+    } else if op == BinOp.Ge {
+        cc = CC_GE
+    } else if op == BinOp.Eq {
+        cc = CC_E
+    }
+    d := self.v()
+    self.fs[0].blocks[self.cur].insts.add(i_fcmp(d, cc, avv, bvv))
+    return d
+}
+
+fn Lower.arith(mut self, BinOp op, int ty, int a, int b, int.long sp) -> int {
+    if ty == T_F64 and op == BinOp.Rem {
+        return self.rt(rt(RT_FMOD), [a, b], 1)[0]
+    }
+    if ty == T_F64 {
+        o := OP_FDIV
+        if op == BinOp.Add {
+            o = OP_FADD
+        } else if op == BinOp.Sub {
+            o = OP_FSUB
+        } else if op == BinOp.Mul {
+            o = OP_FMUL
+        }
+        return self.bin(o, a, opd_v(b))
+    }
+    if ty == T_CHAR {
+        o := OP_ADD
+        if op == BinOp.Sub {
+            o = OP_SUB
+        }
+        r := self.bin(o, a, opd_v(b))
+        m := self.stub(sp, "this isn't a valid char (chars go from 0 to 1114111)")
+        self.trap(CC_A, r, opd_i(0x10FFFF), m)
+        return r
+    }
+    signed := ty_is_signed(ty)
+    wide := ty_bits(ty) == 64
+    if op == BinOp.Add or op == BinOp.Sub or op == BinOp.Mul or op == BinOp.BitAnd or op == BinOp.BitOr or op == BinOp.BitXor or op == BinOp.Shl {
+        o := OP_SHL
+        if op == BinOp.Add {
+            o = OP_ADD
+        } else if op == BinOp.Sub {
+            o = OP_SUB
+        } else if op == BinOp.Mul {
+            o = OP_MUL
+        } else if op == BinOp.BitAnd {
+            o = OP_AND
+        } else if op == BinOp.BitOr {
+            o = OP_OR
+        } else if op == BinOp.BitXor {
+            o = OP_XOR
+        }
+        r := self.bin(o, a, opd_v(b))
+        return self.wrap(r, ty)
+    }
+    if op == BinOp.Shr {
+        if signed {
+            return self.bin(OP_SAR, a, opd_v(b))
+        }
+        return self.bin(OP_SHR, a, opd_v(b))
+    }
+    // division and remainder
+    z := self.stub(sp, "dividing by zero")
+    self.trap(CC_E, b, opd_i(0), z)
+    div := op == BinOp.Div
+    if !signed {
+        o := OP_UREM32
+        if wide and div {
+            o = OP_UDIV
+        } else if wide {
+            o = OP_UREM
+        } else if div {
+            o = OP_UDIV32
+        }
+        return self.bin(o, a, opd_v(b))
+    }
+    if !wide {
+        o := OP_SREM32
+        if div {
+            o = OP_SDIV32
+        }
+        known := b in self.consts
+        if ty == T_I32 and !known {
+            // the 32-bit divide crashes on int min / -1, so -1 takes its
+            // own (rare) path
+            normal := self.block()
+            minus1 := self.block()
+            join := self.block()
+            s := self.temp_svar()
+            self.br(CC_NE, b, opd_i(-1), normal, minus1)
+            self.seal(normal)
+            self.seal(minus1)
+            self.cur = minus1
+            r1 := 0
+            if div {
+                n := self.un(U_NEG, a)
+                r1 = self.wrap(n, ty)
+            } else {
+                r1 = self.konst(0)
+            }
+            self.write(s, minus1, r1)
+            self.jmp(join)
+            self.cur = normal
+            r2 := self.bin(o, a, opd_v(b))
+            self.write(s, normal, r2)
+            self.jmp(join)
+            self.seal(join)
+            self.cur = join
+            return self.read(s, join)
+        }
+        if ty == T_I32 and known and self.consts[b] == -1 {
+            if !div {
+                return self.konst(0)
+            }
+            n := self.un(U_NEG, a)
+            return self.wrap(n, ty)
+        }
+        r := self.bin(o, a, opd_v(b))
+        // int.short min / -1 is 32768, which the 32-bit divide handles;
+        // it still has to wrap back into int.short
+        if div and ty == T_I16 {
+            return self.wrap(r, ty)
+        }
+        return r
+    }
+    // int.long min / -1 doesn't fit: the emitter checks for -1 itself
+    if b in self.consts and self.consts[b] == -1 {
+        if div {
+            return self.un(U_NEG, a)
+        }
+        return self.konst(0)
+    }
+    if div {
+        return self.bin(OP_SDIV, a, opd_v(b))
+    }
+    return self.bin(OP_SREM, a, opd_v(b))
+}

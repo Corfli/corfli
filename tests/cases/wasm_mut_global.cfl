@@ -1,0 +1,29 @@
+struct Doc {
+    string text
+    int n
+}
+
+Doc gd := Doc(text = "doc")
+int gi := 0
+
+fn fd() -> string {
+    gd.text += "z"
+    gd.n += 10
+    gi += 100
+    return "w"
+}
+
+fn addp(mut Doc d) {
+    d.text += fd()
+    d.n += 1
+}
+
+fn addi(mut int x) {
+    fd()
+    x += 1
+}
+
+addp(gd)
+print(gd.text, gd.n)
+addi(gi)
+print(gi)

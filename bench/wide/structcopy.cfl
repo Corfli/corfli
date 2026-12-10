@@ -1,0 +1,14 @@
+struct V {
+    double x
+    double y
+    double z
+}
+fn add(V a, V b) -> V {
+    return V(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+acc := V(0.0, 0.0, 0.0)
+step := V(0.5, 0.25, 0.125)
+for i in 0..20000000 {
+    acc = add(acc, step)
+}
+print(acc.x, acc.y, acc.z)

@@ -1,0 +1,1270 @@
+// The executable: a program's code made and written out as a Linux ELF
+// file (elf.rs) or a Windows PE file (pe.rs), and the driver that makes the
+// code (codegen.rs generate, optimized).
+include emit.cfl
+include obf.cfl
+
+// ---------- bytes ----------
+
+fn put16(mut byte[] o, int v) {
+    o.add(byte(v & 255))
+    o.add(byte((v >> 8) & 255))
+}
+
+fn put32(mut byte[] o, int.long v) {
+    for k in 0..4 {
+        o.add(byte(int((v >> (8 * k)) & 255)))
+    }
+}
+
+fn put64(mut byte[] o, int.long v) {
+    for k in 0..8 {
+        o.add(byte(int((v >> (8 * k)) & 255)))
+    }
+}
+
+fn pad_to(mut byte[] o, int n) {
+    while o.len < n {
+        o.add(0)
+    }
+}
+
+// ---------- Linux: a static ELF executable ----------
+
+const ELF_BASE := 0x400000
+const ELF_PAGE := 0x1000
+
+fn phdr(mut byte[] o, int kind, int flags, int.long offset, int.long vaddr, int.long filesz, int.long memsz, int.long align) {
+    put32(o, kind)
+    put32(o, flags)
+    put64(o, offset)
+    put64(o, vaddr)
+    put64(o, vaddr)
+    put64(o, filesz)
+    put64(o, memsz)
+    put64(o, align)
+}
+
+fn phdr32(mut byte[] o, int kind, int flags, int.long offset, int.long vaddr, int.long filesz, int.long memsz, int.long align) {
+    put32(o, int.long(kind))
+    put32(o, offset)
+    put32(o, vaddr)
+    put32(o, vaddr)
+    put32(o, filesz)
+    put32(o, memsz)
+    put32(o, int.long(flags))
+    put32(o, align)
+}
+
+// The 32-bit x86 ELF (an i386 executable, loaded at ELF_BASE).
+fn elf32_write(mut Asm a, int entry_label, int bss) -> byte[] {
+    a.e_helpers()
+    has_bss := bss > 0
+    nph := 2
+    if has_bss {
+        nph = 3
+    }
+    hdr := (52 + 32 * nph + 15) & ~15
+    code_len := a.code.len
+    file_end := hdr + code_len + a.data.len
+    code_vaddr := ELF_BASE + hdr
+    bss_vaddr := (ELF_BASE + file_end + ELF_PAGE - 1) & ~(ELF_PAGE - 1)
+    a.base = int.long(code_vaddr)
+    a.finish(code_len, [], bss_vaddr - code_vaddr)
+    entry := code_vaddr + a.labels[entry_label]
+    byte[] o := [byte(0x7F), byte(69), byte(76), byte(70), byte(1), byte(1), byte(1)]
+    pad_to(o, 16)
+    // executable, i386
+    put16(o, 2)
+    put16(o, 3)
+    put32(o, 1)
+    put32(o, int.long(entry))
+    put32(o, 52)
+    put32(o, 0)
+    put32(o, 0)
+    put16(o, 52)
+    put16(o, 32)
+    put16(o, nph)
+    put16(o, 40)
+    put16(o, 0)
+    put16(o, 0)
+    phdr32(o, 1, 5, 0, ELF_BASE, file_end, file_end, ELF_PAGE)
+    if has_bss {
+        phdr32(o, 1, 6, 0, bss_vaddr, 0, bss, ELF_PAGE)
+    }
+    phdr32(o, 0x6474E551, 6, 0, 0, 0, 0, 16)
+    pad_to(o, hdr)
+    o.extend(a.code)
+    o.extend(a.data)
+    return o
+}
+
+// The 32-bit ARM ELF (ARMv7-A, Linux EABI5, hard float), loaded at ELF_BASE.
+fn elf_a32_write(mut Asm a, int entry_label, int bss) -> byte[] {
+    has_bss := bss > 0
+    nph := 2
+    if has_bss {
+        nph = 3
+    }
+    hdr := (52 + 32 * nph + 15) & ~15
+    code_len := a.code.len
+    file_end := hdr + code_len + a.data.len
+    code_vaddr := ELF_BASE + hdr
+    bss_vaddr := (ELF_BASE + file_end + 0xFFFF) & ~0xFFFF
+    a.base = int.long(code_vaddr)
+    a.finish(code_len, [], bss_vaddr - code_vaddr)
+    entry := code_vaddr + a.labels[entry_label]
+    byte[] o := [byte(0x7F), byte(69), byte(76), byte(70), byte(1), byte(1), byte(1)]
+    pad_to(o, 16)
+    // executable, ARM
+    put16(o, 2)
+    put16(o, 40)
+    put32(o, 1)
+    put32(o, int.long(entry))
+    put32(o, 52)
+    put32(o, 0)
+    put32(o, 0x05000400)
+    put16(o, 52)
+    put16(o, 32)
+    put16(o, nph)
+    put16(o, 40)
+    put16(o, 0)
+    put16(o, 0)
+    phdr32(o, 1, 5, 0, ELF_BASE, file_end, file_end, 0x10000)
+    if has_bss {
+        phdr32(o, 1, 6, 0, bss_vaddr, 0, bss, 0x10000)
+    }
+    phdr32(o, 0x6474E551, 6, 0, 0, 0, 0, 16)
+    pad_to(o, hdr)
+    o.extend(a.code)
+    o.extend(a.data)
+    return o
+}
+
+fn elf_write(mut Asm a, int entry_label, int bss, bool has_obf, Obf obf) -> byte[] {
+    if a.soft87 {
+        a.s87_emit()
+    }
+    if a.arm32 {
+        return elf_a32_write(a, entry_label, bss)
+    }
+    if a.m32 {
+        return elf32_write(a, entry_label, bss)
+    }
+    if a.arm64 {
+        return elf_a64_write(a, entry_label, bss)
+    }
+    has_bss := bss > 0
+    nph := 2
+    if has_bss {
+        nph = 3
+    }
+    // code starts on a 16-byte line (loops are aligned from there)
+    hdr := (64 + 56 * nph + 15) & ~15
+    code_len := a.code.len
+    file_end := hdr + code_len + a.data.len
+    code_vaddr := ELF_BASE + hdr
+    bss_vaddr := (ELF_BASE + file_end + ELF_PAGE - 1) & ~(ELF_PAGE - 1)
+    a.finish(code_len, [], bss_vaddr - code_vaddr)
+    load_flags := 5
+    if has_obf {
+        // the stub decrypts into the code, so the segment is writable
+        load_flags = 7
+        pc, pd := ob_pack(obf, a.code, a.data, a.code.len, a.labels[obf.params_label], a.labels[obf.stub_label])
+        a.code = pc
+        a.data = pd
+    }
+    entry := code_vaddr + a.labels[entry_label]
+    byte[] o := [byte(0x7F), byte(69), byte(76), byte(70), byte(2), byte(1), byte(1)]
+    pad_to(o, 16)
+    // executable, x86-64
+    put16(o, 2)
+    put16(o, 0x3E)
+    put32(o, 1)
+    put64(o, entry)
+    // program headers right after this header; no section headers
+    put64(o, 64)
+    put64(o, 0)
+    put32(o, 0)
+    put16(o, 64)
+    put16(o, 56)
+    put16(o, nph)
+    put16(o, 64)
+    put16(o, 0)
+    put16(o, 0)
+    // load: read + execute (+ write when packed)
+    phdr(o, 1, load_flags, 0, ELF_BASE, file_end, file_end, ELF_PAGE)
+    if has_bss {
+        // load: read + write, zeroed
+        phdr(o, 1, 6, 0, bss_vaddr, 0, bss, ELF_PAGE)
+    }
+    // the stack is not executable
+    phdr(o, 0x6474E551, 6, 0, 0, 0, 0, 16)
+    pad_to(o, hdr)
+    o.extend(a.code)
+    o.extend(a.data)
+    return o
+}
+
+// ---------- Windows: a PE executable ----------
+
+const PE_FILE_ALIGN := 0x200
+const PE_SECT_ALIGN := 0x1000
+const PE_TEXT_RVA := 0x1000
+
+fn pe_align(int v, int a) -> int {
+    return (v + a - 1) / a * a
+}
+
+fn pe_section(mut byte[] o, string name, int vsize, int rva, int raw_size, int raw_ptr, int.long flags) {
+    nb := to_bytes(name)
+    for k in 0..8 {
+        if k < nb.len {
+            o.add(nb[k])
+        } else {
+            o.add(0)
+        }
+    }
+    put32(o, vsize)
+    put32(o, rva)
+    put32(o, raw_size)
+    put32(o, raw_ptr)
+    put32(o, 0)
+    put32(o, 0)
+    put16(o, 0)
+    put16(o, 0)
+    put32(o, flags)
+}
+
+// An import's DLL and its name there ("user32.CreateWindowExW", or just a
+// name: kernel32's).
+const PE32_BASE := 0x400000
+
+fn pe_split(string name) -> (string, string) {
+    i := name.find(".")
+    if i < 0 {
+        return "KERNEL32.dll", name
+    }
+    return name.slice(0, i).upper() + ".dll", name.slice(i + 1, name.len)
+}
+
+fn pe_write(mut Asm a, int entry_label, int bss, bool has_obf, Obf obf) -> byte[] {
+    if a.soft87 {
+        a.s87_emit()
+    }
+    if a.m32 {
+        if has_obf {
+            a.e_bad("obfuscated 32-bit Windows executables")
+        }
+        return pe32_write(a, entry_label, bss)
+    }
+    if a.arm32 {
+        a.e_bad("32-bit ARM Windows executables")
+    }
+    if a.arm64 {
+        a.a64_cb_thunks()
+        // data on a 16-byte line after the code
+        while a.code.len % 16 != 0 {
+            a.o_w(0xD4200000)
+        }
+    }
+    imports := a.imports
+    n := imports.len
+    code_len := a.code.len
+    // .text = code | data | import table
+    byte[] text := a.code
+    text.extend(a.data)
+    while text.len % 8 != 0 {
+        text.add(0)
+    }
+    // the import table: one descriptor per DLL (kernel32 first), each with
+    // its lookup table and its address table
+    string[] dlls := ["KERNEL32.dll"]
+    int[][] by_dll := [[]]
+    for i, name in imports {
+        dll, f := pe_split(name)
+        d := -1
+        for k, x in dlls {
+            if x == dll {
+                d = k
+            }
+        }
+        if d < 0 {
+            dlls.add(dll)
+            int[] fresh := []
+            by_dll.add(fresh)
+            d = dlls.len - 1
+        }
+        by_dll[d].add(i)
+    }
+    nd := dlls.len
+    idt := text.len
+    ilt := idt + 20 * (nd + 1)
+    slots := n + nd
+    iat := ilt + 8 * slots
+    names_at := iat + 8 * slots
+    int[] hint_names := [0].repeat(n)
+    byte[] blob := []
+    for i, name in imports {
+        hint_names[i] = names_at
+        dll, f := pe_split(name)
+        byte[] e := [byte(0), byte(0)]
+        e.extend(to_bytes(f))
+        e.add(0)
+        if e.len % 2 != 0 {
+            e.add(0)
+        }
+        names_at += e.len
+        blob.extend(e)
+    }
+    int[] dll_names := []
+    for d in dlls {
+        dll_names.add(names_at)
+        blob.extend(to_bytes(d))
+        blob.add(0)
+        names_at += to_bytes(d).len + 1
+    }
+    // where each DLL's entries start (in both tables), and each import's slot
+    int[] first := []
+    at := 0
+    int[] slot := [0].repeat(n)
+    for list in by_dll {
+        first.add(at)
+        for i in list {
+            slot[i] = iat + 8 * at
+            at += 1
+        }
+        at += 1
+    }
+    byte[] it := []
+    for d in 0..nd {
+        put32(it, PE_TEXT_RVA + ilt + 8 * first[d])
+        put32(it, 0)
+        put32(it, 0)
+        put32(it, PE_TEXT_RVA + dll_names[d])
+        put32(it, PE_TEXT_RVA + iat + 8 * first[d])
+    }
+    pad_to(it, it.len + 20)
+    for twice in 0..2 {
+        for list in by_dll {
+            for i in list {
+                put64(it, PE_TEXT_RVA + hint_names[i])
+            }
+            put64(it, 0)
+        }
+    }
+    it.extend(blob)
+    text.extend(it)
+    text_len := text.len
+    bss_rva := pe_align(PE_TEXT_RVA + text_len, PE_SECT_ALIGN)
+    a.finish(code_len, slot, bss_rva - PE_TEXT_RVA)
+    if has_obf {
+        // encrypt code and data in place (the import table, which the loader
+        // reads, is left alone); the stub decrypts at startup
+        data_len := a.data.len
+        pc, pd := ob_pack(obf, a.code, a.data, code_len, a.labels[obf.params_label], a.labels[obf.stub_label])
+        a.code = pc
+        a.data = pd
+        for k in 0..data_len {
+            text[code_len + k] = a.data[k]
+        }
+    }
+    for k in 0..code_len {
+        text[k] = a.code[k]
+    }
+    entry := PE_TEXT_RVA + a.labels[entry_label]
+    has_bss := bss > 0
+    nsec := 1
+    if has_bss {
+        nsec = 2
+    }
+    raw_text := pe_align(text_len, PE_FILE_ALIGN)
+    image_end := PE_TEXT_RVA + text_len
+    if has_bss {
+        image_end = bss_rva + bss
+    }
+    size_of_image := pe_align(image_end, PE_SECT_ALIGN)
+    byte[] o := [byte(77), byte(90)]
+    pad_to(o, 0x3C)
+    put32(o, 0x40)
+    o.extend([byte(80), byte(69), byte(0), byte(0)])
+    if a.arm64 {
+        put16(o, 0xAA64)
+    } else {
+        put16(o, 0x8664)
+    }
+    put16(o, nsec)
+    put32(o, 0)
+    put32(o, 0)
+    put32(o, 0)
+    put16(o, 240)
+    // executable, large-address aware
+    put16(o, 0x0022)
+    // PE32+
+    put16(o, 0x20B)
+    o.add(0)
+    o.add(0)
+    put32(o, raw_text)
+    put32(o, 0)
+    if has_bss {
+        put32(o, pe_align(bss, PE_FILE_ALIGN))
+    } else {
+        put32(o, 0)
+    }
+    put32(o, entry)
+    put32(o, PE_TEXT_RVA)
+    put64(o, 0x140000000)
+    put32(o, PE_SECT_ALIGN)
+    put32(o, PE_FILE_ALIGN)
+    put16(o, 6)
+    put16(o, 0)
+    put16(o, 0)
+    put16(o, 0)
+    put16(o, 6)
+    put16(o, 0)
+    put32(o, 0)
+    put32(o, size_of_image)
+    put32(o, PE_FILE_ALIGN)
+    put32(o, 0)
+    // a program that makes windows is a GUI program; the rest console ones
+    gui := false
+    for x in imports {
+        if x == "user32.CreateWindowExW" {
+            gui = true
+        }
+    }
+    if gui {
+        put16(o, 2)
+    } else {
+        put16(o, 3)
+    }
+    // high-entropy ASLR, ASLR, NX, terminal-server aware
+    put16(o, 0x8160)
+    put64(o, 0x100000)
+    put64(o, 0x1000)
+    put64(o, 0x100000)
+    put64(o, 0x1000)
+    put32(o, 0)
+    put32(o, 16)
+    for i in 0..16 {
+        if i == 1 {
+            put32(o, PE_TEXT_RVA + idt)
+            put32(o, 20 * (nd + 1))
+        } else if i == 12 {
+            put32(o, PE_TEXT_RVA + iat)
+            put32(o, 8 * slots)
+        } else {
+            put32(o, 0)
+            put32(o, 0)
+        }
+    }
+    text_flags := int.long(0x60000020)
+    if has_obf {
+        // packed: .text must be writable so the stub can decrypt into it
+        text_flags = 0xE0000020
+    }
+    pe_section(o, ".text", text_len, PE_TEXT_RVA, raw_text, PE_FILE_ALIGN, text_flags)
+    if has_bss {
+        pe_section(o, ".bss", bss, bss_rva, 0, 0, 0xC0000080)
+    }
+    pad_to(o, PE_FILE_ALIGN)
+    o.extend(text)
+    pad_to(o, PE_FILE_ALIGN + raw_text)
+    return o
+}
+
+// The 32-bit Windows executable (PE32, i386, loaded at PE32_BASE: no
+// relocations), with 4-byte import thunks.
+fn pe32_write(mut Asm a, int entry_label, int bss) -> byte[] {
+    a.e_helpers()
+    has_obf := false
+    imports := a.imports
+    n := imports.len
+    code_len := a.code.len
+    // .text = code | data | import table
+    byte[] text := a.code
+    text.extend(a.data)
+    while text.len % 8 != 0 {
+        text.add(0)
+    }
+    // the import table: one descriptor per DLL (kernel32 first), each with
+    // its lookup table and its address table
+    string[] dlls := ["KERNEL32.dll"]
+    int[][] by_dll := [[]]
+    for i, name in imports {
+        dll, f := pe_split(name)
+        d := -1
+        for k, x in dlls {
+            if x == dll {
+                d = k
+            }
+        }
+        if d < 0 {
+            dlls.add(dll)
+            int[] fresh := []
+            by_dll.add(fresh)
+            d = dlls.len - 1
+        }
+        by_dll[d].add(i)
+    }
+    nd := dlls.len
+    idt := text.len
+    ilt := idt + 20 * (nd + 1)
+    slots := n + nd
+    iat := ilt + 4 * slots
+    names_at := iat + 4 * slots
+    int[] hint_names := [0].repeat(n)
+    byte[] blob := []
+    for i, name in imports {
+        hint_names[i] = names_at
+        dll, f := pe_split(name)
+        byte[] e := [byte(0), byte(0)]
+        e.extend(to_bytes(f))
+        e.add(0)
+        if e.len % 2 != 0 {
+            e.add(0)
+        }
+        names_at += e.len
+        blob.extend(e)
+    }
+    int[] dll_names := []
+    for d in dlls {
+        dll_names.add(names_at)
+        blob.extend(to_bytes(d))
+        blob.add(0)
+        names_at += to_bytes(d).len + 1
+    }
+    // where each DLL's entries start (in both tables), and each import's slot
+    int[] first := []
+    at := 0
+    int[] slot := [0].repeat(n)
+    for list in by_dll {
+        first.add(at)
+        for i in list {
+            slot[i] = iat + 4 * at
+            at += 1
+        }
+        at += 1
+    }
+    byte[] it := []
+    for d in 0..nd {
+        put32(it, PE_TEXT_RVA + ilt + 4 * first[d])
+        put32(it, 0)
+        put32(it, 0)
+        put32(it, PE_TEXT_RVA + dll_names[d])
+        put32(it, PE_TEXT_RVA + iat + 4 * first[d])
+    }
+    pad_to(it, it.len + 20)
+    for twice in 0..2 {
+        for list in by_dll {
+            for i in list {
+                put32(it, PE_TEXT_RVA + hint_names[i])
+            }
+            put32(it, 0)
+        }
+    }
+    it.extend(blob)
+    text.extend(it)
+    text_len := text.len
+    bss_rva := pe_align(PE_TEXT_RVA + text_len, PE_SECT_ALIGN)
+    a.base = int.long(PE32_BASE + PE_TEXT_RVA)
+    a.finish(code_len, slot, bss_rva - PE_TEXT_RVA)
+    for k in 0..code_len {
+        text[k] = a.code[k]
+    }
+    entry := PE_TEXT_RVA + a.labels[entry_label]
+    has_bss := bss > 0
+    nsec := 1
+    if has_bss {
+        nsec = 2
+    }
+    raw_text := pe_align(text_len, PE_FILE_ALIGN)
+    image_end := PE_TEXT_RVA + text_len
+    if has_bss {
+        image_end = bss_rva + bss
+    }
+    size_of_image := pe_align(image_end, PE_SECT_ALIGN)
+    byte[] o := [byte(77), byte(90)]
+    pad_to(o, 0x3C)
+    put32(o, 0x40)
+    o.extend([byte(80), byte(69), byte(0), byte(0)])
+    put16(o, 0x14C)
+    put16(o, nsec)
+    put32(o, 0)
+    put32(o, 0)
+    put32(o, 0)
+    put16(o, 224)
+    // no relocations, executable, 32-bit
+    put16(o, 0x0103)
+    // PE32
+    put16(o, 0x10B)
+    o.add(0)
+    o.add(0)
+    put32(o, raw_text)
+    put32(o, 0)
+    if has_bss {
+        put32(o, pe_align(bss, PE_FILE_ALIGN))
+    } else {
+        put32(o, 0)
+    }
+    put32(o, entry)
+    put32(o, PE_TEXT_RVA)
+    // BaseOfData
+    put32(o, PE_TEXT_RVA)
+    put32(o, PE32_BASE)
+    put32(o, PE_SECT_ALIGN)
+    put32(o, PE_FILE_ALIGN)
+    put16(o, 6)
+    put16(o, 0)
+    put16(o, 0)
+    put16(o, 0)
+    put16(o, 6)
+    put16(o, 0)
+    put32(o, 0)
+    put32(o, size_of_image)
+    put32(o, PE_FILE_ALIGN)
+    put32(o, 0)
+    // a program that makes windows is a GUI program; the rest console ones
+    gui := false
+    for x in imports {
+        if x == "user32.CreateWindowExW" {
+            gui = true
+        }
+    }
+    if gui {
+        put16(o, 2)
+    } else {
+        put16(o, 3)
+    }
+    // NX, terminal-server aware (fixed base: no ASLR)
+    put16(o, 0x8100)
+    put32(o, 0x100000)
+    put32(o, 0x1000)
+    put32(o, 0x100000)
+    put32(o, 0x1000)
+    put32(o, 0)
+    put32(o, 16)
+    for i in 0..16 {
+        if i == 1 {
+            put32(o, PE_TEXT_RVA + idt)
+            put32(o, 20 * (nd + 1))
+        } else if i == 12 {
+            put32(o, PE_TEXT_RVA + iat)
+            put32(o, 4 * slots)
+        } else {
+            put32(o, 0)
+            put32(o, 0)
+        }
+    }
+    text_flags := int.long(0x60000020)
+    pe_section(o, ".text", text_len, PE_TEXT_RVA, raw_text, PE_FILE_ALIGN, text_flags)
+    if has_bss {
+        pe_section(o, ".bss", bss, bss_rva, 0, 0, 0xC0000080)
+    }
+    pad_to(o, PE_FILE_ALIGN)
+    o.extend(text)
+    pad_to(o, PE_FILE_ALIGN + raw_text)
+    return o
+}
+
+// ---------- the driver ----------
+
+// A part of the functions finished on a thread: their code, and where
+// their values live.
+struct ReadyPart {
+    LFunc[] fs
+    Alloc[] als
+    // which of them load the pair_off word
+    bool[] pairs
+}
+
+// Does f load the pair_off word (vector.cfl pair_rounds)?
+priv fn reads_pair_off(LFunc f) -> bool {
+    for blk in f.blocks {
+        for i in blk.insts {
+            if i.op == I_LOAD and i.addr.base == A_RIP and i.addr.x == TG_BSS and i.addr.t == PAIR_OFF {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// What's left to do to a function before it's emitted: the passes after
+// the optimizer (narrowing, vectors) and its registers.
+fn finish_one(mut LFunc f) -> Alloc {
+    post_passes(f)
+    vector_passes(f)
+    return allocate(f)
+}
+
+// A part of the functions, finished on a thread of its own. (Only ever
+// started as a thread: fs is its own, and its functions are moved out of
+// it, not copied.)
+fn finish_part(LFunc[] fs) -> ReadyPart {
+    out := ReadyPart()
+    mine := fs
+    mine.reverse()
+    while mine.len > 0 {
+        f := mine.pop()
+        out.als.add(finish_one(f))
+        out.pairs.add(reads_pair_off(f))
+        out.fs.add(f)
+    }
+    return out
+}
+
+// The last of `parts` (handed over, not copied).
+priv fn last_part(mut LFunc[][] parts) -> LFunc[] {
+    return parts.pop()
+}
+
+// The functions of `fids` in n parts of about the same size (biggest
+// first, to the lightest part), moved out of `done` (it's left empty): each
+// part's functions in `mine` and where each one goes in `ks`.
+fn split_parts(mut LFunc[] done, int[] fids, int n, mut LFunc[][] mine, mut int[][] ks) {
+    total := fids.len
+    int[] slot := [-1].repeat(done.len)
+    for k, fid in fids {
+        slot[fid] = k
+    }
+    int.long[] by_size := []
+    for k, fid in fids {
+        // (about how much work it is: its instructions and blocks)
+        size := done[fid].blocks.len
+        for b in 0..done[fid].blocks.len {
+            size += done[fid].blocks[b].insts.len
+        }
+        by_size.add(int.long(size) << 32 | int.long(k))
+    }
+    by_size.sort()
+    by_size.reverse()
+    int.long[] load := [int.long(0)].repeat(n)
+    int[] part_of := [0].repeat(total)
+    for key in by_size {
+        k := int(key & 0xFFFFFFFF)
+        best := 0
+        for p in 1..n {
+            if load[p] < load[best] {
+                best = p
+            }
+        }
+        part_of[k] = best
+        load[best] += (key >> 32) + 1
+    }
+    for p in 0..n {
+        LFunc[] none := []
+        mine.add(none)
+        int[] no_ks := []
+        ks.add(no_ks)
+    }
+    // (from the back of `done`)
+    while done.len > 0 {
+        f := done.pop()
+        k := slot[done.len]
+        if k >= 0 {
+            mine[part_of[k]].add(f)
+            ks[part_of[k]].add(k)
+        }
+    }
+}
+
+// Every function of `fids` finished: on `jobs` threads, each with a part of
+// about the same size (biggest first, to the lightest part). Each function
+// is worked on alone, so the result is the same either way. The functions
+// are moved out of `done` (it's left empty) and come back in the order of
+// `fids` (in fs); where their values live comes back last first (in als:
+// emit_fn pops it). Also whether each one loads the pair_off word (pairs,
+// looked up here, while the function is at hand).
+fn finish_funcs(mut LFunc[] done, int[] fids, int jobs, mut LFunc[] fs, mut Alloc[] als, mut bool[] pairs) {
+    total := fids.len
+    n := min(jobs, total)
+    // where each function goes in the result (-1: it isn't wanted)
+    int[] slot := [-1].repeat(done.len)
+    for k, fid in fids {
+        slot[fid] = k
+    }
+    fs = [LFunc()].repeat(total)
+    als = [Alloc()].repeat(total)
+    pairs = [false].repeat(total)
+    if n <= 1 {
+        while done.len > 0 {
+            f := done.pop()
+            k := slot[done.len]
+            if k >= 0 {
+                als[total - 1 - k] = finish_one(f)
+                pairs[k] = reads_pair_off(f)
+                fs[k] = f
+            }
+        }
+        return
+    }
+    LFunc[][] mine := []
+    int[][] ks := []
+    split_parts(done, fids, n, mine, ks)
+    // (started last part first: jobs_[j] is part n - 1 - j)
+    thread ReadyPart[] jobs_ := []
+    for p in 0..n {
+        jobs_.add(thread finish_part(last_part(mine)))
+    }
+    parts := await jobs_
+    for j in 0..n {
+        p := n - 1 - j
+        x := ks[p].len - 1
+        while x >= 0 {
+            k := ks[p][x]
+            fs[k] = parts[j].fs.pop()
+            als[total - 1 - k] = parts[j].als.pop()
+            pairs[k] = parts[j].pairs.pop()
+            x -= 1
+        }
+    }
+}
+
+// Makes f's loads of the pair_off word read it at `t` in the writable memory.
+priv fn set_pair_off(mut LFunc f, int.long t) {
+    for b in 0..f.blocks.len {
+        for j in 0..f.blocks[b].insts.len {
+            if f.blocks[b].insts[j].op == I_LOAD and f.blocks[b].insts[j].addr.base == A_RIP and f.blocks[b].insts[j].addr.x == TG_BSS and f.blocks[b].insts[j].addr.t == PAIR_OFF {
+                f.blocks[b].insts[j].addr.t = t
+            }
+        }
+    }
+}
+
+// A part of the functions, finished and emitted on a thread of its own
+// (x86-64): its Gen (the labels, fixups, requests and NOP places of them
+// all, one after the other), each one's code, the functions themselves
+// (handed back to be freed when the program ends), and per function in the
+// order they were emitted where it goes in the program (k) and where its
+// fixups, labels, NOP places and requests start (one more at the end).
+// Places in the code are from the start of the function's own. Labels from
+// `nl` on are the part's own: how many of their function's NOP places are
+// before each (lab_n), and its number in the program once it has one
+// (remap, -1: none yet). Fixups to labels with no NOPs between are done
+// already; for each one left, how many NOP places are before it (fx_n).
+struct EmitPart {
+    Gen g
+    byte[][] codes
+    LFunc[] fs
+    int[] ks
+    int[] f0
+    int[] l0
+    int[] p0
+    int[] r0
+    int[] lab_n
+    int[] fx_n
+    bool pair
+    int nl
+    int[] remap
+}
+
+priv fn EmitPart.mark(mut self) {
+    self.f0.add(self.g.a.fx_at.len)
+    self.l0.add(self.g.a.labels.len)
+    self.p0.add(self.g.a.pad_at.len)
+    self.r0.add(self.g.rq_k.len)
+}
+
+// How many of the NOP places pad_at[lo..hi] are before p (or at it too).
+priv fn pads_before(int[] pad_at, int lo, int hi, int p, bool at_too) -> int {
+    a := lo
+    b := hi
+    while a < b {
+        m := (a + b) / 2
+        if pad_at[m] < p or (at_too and pad_at[m] == p) {
+            a = m + 1
+        } else {
+            b = m
+        }
+    }
+    return a - lo
+}
+
+// The function just emitted (its fixups, labels and NOP places from the
+// last mark on): where its labels are among the NOP places, and its fixups
+// to its own labels with no NOPs between them done (left out).
+priv fn EmitPart.settle(mut self) {
+    nl := self.nl
+    f0 := self.f0[self.f0.len - 1]
+    l0 := self.l0[self.l0.len - 1]
+    p0 := self.p0[self.p0.len - 1]
+    p1 := self.g.a.pad_at.len
+    for l in l0..self.g.a.labels.len {
+        n := 0
+        p := self.g.a.labels[l]
+        if p > 0 and p1 > p0 {
+            n = pads_before(self.g.a.pad_at, p0, p1, p, false)
+        }
+        self.lab_n.add(n)
+    }
+    // (a label bound right after NOPs is after them)
+    while self.g.a.aft_l.len > 0 {
+        l := self.g.a.aft_l.pop()
+        c := self.g.a.aft_n.pop() - p0
+        if l >= l0 and c > 0 {
+            self.lab_n[l - nl] = c
+        }
+    }
+    w := f0
+    for x in f0..self.g.a.fx_at.len {
+        at := self.g.a.fx_at[x]
+        n := 0
+        if p1 > p0 {
+            n = pads_before(self.g.a.pad_at, p0, p1, at, true)
+        }
+        tk := self.g.a.fx_tk[x]
+        tv := self.g.a.fx_tv[x]
+        kind := self.g.a.fx_kind[x]
+        if tk == TG_LABEL and tv >= int.long(nl) {
+            l := int(tv)
+            t := int.long(self.g.a.labels[l])
+            if t >= 0 and self.lab_n[l - nl] == n {
+                if kind == FX_REL32 {
+                    self.g.a.patch32(at, wrap_sub(t + int.long(self.g.a.fx_add[x]), int.long(self.g.a.fx_end[x])))
+                    continue
+                }
+                b := self.g.a.fx_base[x]
+                if kind == FX_TABLE and b >= nl and self.g.a.labels[b] >= 0 and self.lab_n[b - nl] == n {
+                    self.g.a.patch32(at, wrap_sub(t + int.long(self.g.a.fx_add[x]), int.long(self.g.a.labels[b])))
+                    continue
+                }
+            }
+        }
+        if w < x {
+            self.g.a.fx_at[w] = at
+            self.g.a.fx_end[w] = self.g.a.fx_end[x]
+            self.g.a.fx_tk[w] = tk
+            self.g.a.fx_tv[w] = tv
+            self.g.a.fx_add[w] = self.g.a.fx_add[x]
+            self.g.a.fx_kind[w] = kind
+            self.g.a.fx_base[w] = self.g.a.fx_base[x]
+        }
+        self.fx_n.add(n)
+        w += 1
+    }
+    while self.g.a.fx_at.len > w {
+        self.g.a.fx_at.pop()
+        self.g.a.fx_end.pop()
+        self.g.a.fx_tk.pop()
+        self.g.a.fx_tv.pop()
+        self.g.a.fx_add.pop()
+        self.g.a.fx_kind.pop()
+        self.g.a.fx_base.pop()
+    }
+}
+
+// Finishes and emits the functions `fs` (to go at `ks` in the program, of
+// `fids`), with `proto` (a Gen without code: see emit_all). Only ever
+// started as a thread, like finish_part.
+fn emit_part(LFunc[] fs, int[] ks, int[] fids, Gen proto, int.long pair_off) -> EmitPart {
+    out := EmitPart(g = proto, nl = proto.a.labels.len)
+    mine := fs
+    mine.reverse()
+    while mine.len > 0 {
+        f := mine.pop()
+        k := ks[out.ks.len]
+        Alloc[] al := []
+        al.add(finish_one(f))
+        if reads_pair_off(f) {
+            set_pair_off(f, pair_off)
+            out.pair = true
+        }
+        out.ks.add(k)
+        out.mark()
+        out.g.emit_fn(fids[k], f, al)
+        out.settle()
+        out.codes.add(out.g.a.code)
+        out.g.a.code.clear()
+        // (kept: see make_exe)
+        out.fs.add(f)
+    }
+    out.mark()
+    return out
+}
+
+// The number in the program of label l of parts[pi] (its function's code
+// starts at `start`, cum: the bytes of NOPs before each of its NOP places).
+priv fn Gen.part_label(mut self, mut EmitPart[] parts, int pi, int l, int start, int[] cum) -> int {
+    nl := parts[pi].nl
+    if l < nl {
+        return l
+    }
+    if parts[pi].remap[l - nl] < 0 {
+        p := parts[pi].g.a.labels[l]
+        if p >= 0 {
+            p += start + cum[parts[pi].lab_n[l - nl]]
+        }
+        parts[pi].remap[l - nl] = self.a.labels.len
+        self.a.labels.add(p)
+    }
+    return parts[pi].remap[l - nl]
+}
+
+// Adds the j-th function of parts[pi] to g's code: its requests placed, its
+// NOPs put in, its label and fixups moved to where they are in the program.
+// This makes exactly what emit_fn makes in g itself.
+fn Gen.join_part(mut self, mut EmitPart[] parts, int pi, int j, int fid) {
+    pa := parts[pi].p0[j]
+    pb := parts[pi].p0[j + 1]
+    start := self.a.code.len
+    // the requests, in the order they were made
+    r0 := parts[pi].r0[j]
+    int[] rtk := []
+    int.long[] rtv := []
+    // (a literal goes where lit puts it: where Asm.bytes puts its bytes)
+    for i in r0..parts[pi].r0[j + 1] {
+        if parts[pi].g.rq_k[i] == RQ_BSS {
+            m := self.bss(parts[pi].g.rq_s[i], int(parts[pi].g.rq_c[i]))
+            rtk.add(m.tk)
+            rtv.add(m.tv)
+        } else {
+            rtk.add(TG_DATA)
+            rtv.add(int.long(self.a.bytes_h(parts[pi].g.rq_b[i], parts[pi].g.rq_h[i])))
+        }
+    }
+    // the code, with NOPs where they go here; cum[n]: how many bytes of
+    // them the first n places have
+    int[] cum := [0]
+    if pa == pb {
+        self.a.code.extend(parts[pi].codes[j])
+    } else {
+        cur := 0
+        for i in pa..pb {
+            q := parts[pi].g.a.pad_at[i]
+            self.a.code.extend(parts[pi].codes[j].slice(cur, q))
+            n := loop_pad(self.a.code.len, self.os, parts[pi].g.a.pad_p[i])
+            self.a.nops(n)
+            cum.add(cum[cum.len - 1] + n)
+            cur = q
+        }
+        self.a.code.extend(parts[pi].codes[j].slice(cur, parts[pi].codes[j].len))
+    }
+    fl := self.fn_labels[fid]
+    p := parts[pi].g.a.labels[fl]
+    self.a.labels[fl] = start + p + cum[pads_before(parts[pi].g.a.pad_at, pa, pb, p, false)]
+    // its fixups left
+    for x in parts[pi].f0[j]..parts[pi].f0[j + 1] {
+        at := parts[pi].g.a.fx_at[x]
+        ag := start + at + cum[parts[pi].fx_n[x]]
+        tk := parts[pi].g.a.fx_tk[x]
+        tv := parts[pi].g.a.fx_tv[x]
+        if tk == TG_LABEL {
+            tv = int.long(self.part_label(parts, pi, int(tv), start, cum))
+        } else if tk == TG_REQ {
+            i := int(tv) - r0
+            tk = rtk[i]
+            tv = rtv[i]
+        }
+        kind := parts[pi].g.a.fx_kind[x]
+        base := parts[pi].g.a.fx_base[x]
+        if kind == FX_TABLE {
+            base = self.part_label(parts, pi, base, start, cum)
+        }
+        self.a.fx_at.add(ag)
+        self.a.fx_end.add(ag + parts[pi].g.a.fx_end[x] - at)
+        self.a.fx_tk.add(tk)
+        self.a.fx_tv.add(tv)
+        self.a.fx_add.add(parts[pi].g.a.fx_add[x])
+        self.a.fx_kind.add(kind)
+        self.a.fx_base.add(base)
+    }
+}
+
+// Every function of `fids` finished and emitted (x86-64, on `n` threads):
+// each emitted on its own, its code joined to g's in the order of `fids`.
+// The functions are moved out of `done` (it's left empty). Meanwhile g
+// gets the rest of gen_from (g was made by gen_from(..., later = true)).
+fn Gen.emit_all(mut self, mut LFunc[] done, int[] fids, int n, mut Stages stages, Lower lw) -> EmitPart[] {
+    LFunc[][] mine := []
+    int[][] ks := []
+    split_parts(done, fids, n, mine, ks)
+    // a Gen for each thread: no code yet, the labels so far, what
+    // spawn_call needs
+    proto := Gen(os = self.os, threads = self.threads, fn_labels = self.fn_labels, rt_labels = self.rt_labels)
+    proto.a.par = true
+    proto.a.labels = self.a.labels
+    for f in self.prog.funcs {
+        o, w := spawn_info(f)
+        proto.sp_owns.add(o)
+        proto.sp_words.add(w)
+    }
+    // where the pair_off word will be (it's placed before any function is
+    // emitted, if one reads it)
+    pair_off := int.long((self.bss_size + 7) & ~7)
+    if "pair_off" in self.bss_named {
+        pair_off = int.long(self.bss_named["pair_off"])
+    }
+    thread EmitPart[] jobs_ := []
+    for p in 0..n {
+        jobs_.add(thread emit_part(last_part(mine), ks[n - 1 - p], fids, proto, pair_off))
+    }
+    // (meanwhile: the literals and the rest of gen_from)
+    self.gen_rest(lw)
+    parts := await jobs_
+    stages.mark("narrow, registers")
+    // (part n - 1 - x is parts[x])
+    int[] part_of := [0].repeat(fids.len)
+    int[] index := [0].repeat(fids.len)
+    for x in 0..n {
+        for j, k in parts[x].ks {
+            part_of[k] = x
+            index[k] = j
+        }
+        if parts[x].pair {
+            self.bss("pair_off", 8)
+            self.pair_gate = true
+        }
+        // the routines asked for there
+        parts[x].remap = [-1].repeat(parts[x].g.a.labels.len - parts[x].nl)
+        for r in parts[x].g.rt_new {
+            parts[x].remap[parts[x].g.rt_labels[r] - parts[x].nl] = self.rt_label(r)
+        }
+    }
+    for k in 0..fids.len {
+        self.join_part(parts, part_of[k], index[k], fids[k])
+    }
+    return parts
+}
+
+// Makes the executable for a checked program (codegen.rs generate, with the
+// optimizing backend), given as `Lower(prog = prog, srcs = srcs)` (made
+// where prog is the caller's own, it's handed over). Gives back its bytes.
+fn make_exe(mut Lower lw, int os, mut Stages stages, int obf := 0) -> byte[] {
+    // (the call graph, once, for the three passes that walk it: with jobs
+    // > 1, start works it out with the shared globals, on several threads)
+    lw.start(stages.jobs)
+    if stages.jobs <= 1 {
+        lw.prog.calls = all_calls(lw.prog)
+    }
+    order := reachable_funcs(lw.prog)
+    done, live := optimize_program(lw, order, stages)
+    // the rest of each function (on every core), then emitted in order
+    int[] fids := []
+    for fid in order {
+        if live[fid] {
+            fids.add(fid)
+        }
+    }
+    // (x86-64: each function emitted on its thread too, then joined)
+    par := stages.jobs > 1 and fids.len > 1 and (os & (OS_M32 | OS_ARM64 | OS_ARM32)) == 0 and !env_set("CORFLI_SOFT87")
+    g := gen_from(lw, os, true, par)
+    // (kept to the end, where the program exits: freeing them takes time)
+    EmitPart[] parts := []
+    LFunc[] fs := []
+    Alloc[] als := []
+    bool[] pairs := []
+    if par {
+        parts = g.emit_all(done, fids, min(stages.jobs, fids.len), stages, lw)
+    } else {
+        finish_funcs(done, fids, stages.jobs, fs, als, pairs)
+        stages.mark("narrow, registers")
+        // paired loops read the program's pair_off word
+        for k in 0..fs.len {
+            if !pairs[k] {
+                continue
+            }
+            for b in 0..fs[k].blocks.len {
+                for j in 0..fs[k].blocks[b].insts.len {
+                    if fs[k].blocks[b].insts[j].op == I_LOAD and fs[k].blocks[b].insts[j].addr.base == A_RIP and fs[k].blocks[b].insts[j].addr.x == TG_BSS and fs[k].blocks[b].insts[j].addr.t == PAIR_OFF {
+                        m := g.bss("pair_off", 8)
+                        fs[k].blocks[b].insts[j].addr.t = m.tv
+                        g.pair_gate = true
+                    }
+                }
+            }
+        }
+        for k in 0..fs.len {
+            g.emit_fn(fids[k], fs[k], als)
+        }
+    }
+    stages.mark("emit")
+    g.runtime_all()
+    real := g.start()
+    g.runtime_all()
+    g.print_map(real)
+    // an obfuscated build wraps everything in a decryptor stub, which becomes
+    // the entry point (see obf.cfl)
+    has_obf := obf > 0
+    plan := Obf()
+    entry := real
+    if has_obf {
+        plan = g.ob_emit_stub(obf, real)
+        entry = plan.stub_label
+    }
+    bss := g.bss_size
+    windows := g.os == OS_WINDOWS
+    // (g's last use: the assembler is handed over, not copied)
+    asm := g.a
+    if windows {
+        exe := pe_write(asm, entry, bss, has_obf, plan)
+        finish_build(stages, exe)
+        return exe
+    }
+    exe := elf_write(asm, entry, bss, has_obf, plan)
+    finish_build(stages, exe)
+    return exe
+}
+
+priv fn hex6(int v) -> string {
+    digits := "0123456789abcdef"
+    s := ""
+    x := v
+    while x > 0 {
+        s = "{digits[x & 15]}" + s
+        x = x >> 4
+    }
+    while s.len < 6 {
+        s = "0" + s
+    }
+    return s
+}
+
+// CORFLI_MAP=1: where each function and runtime routine starts in the code
+// (to read a profile with), on stderr.
+fn Gen.print_map(self, int real) {
+    if !env_set("CORFLI_MAP") {
+        return
+    }
+    string[] lines := []
+    for i, l in self.fn_labels {
+        at := self.a.labels[l]
+        if at >= 0 {
+            lines.add(hex6(at) + " " + self.prog.funcs[i].name.replace("\x01", "#"))
+        }
+    }
+    for r, l in self.rt_labels {
+        at := self.a.labels[l]
+        if at >= 0 {
+            lines.add(hex6(at) + " rt " + rt_text(r, self.rnames, self.rshapes))
+        }
+    }
+    if self.a.labels[real] >= 0 {
+        lines.add(hex6(self.a.labels[real]) + " (the program's start)")
+    }
+    for id, s in self.prog.types.structs {
+        eprintln("struct {id} {s.name}")
+    }
+    lines.sort()
+    for l in lines {
+        eprintln(l)
+    }
+}
+
+// corflic build file.cfl out [windows]
+fn build_exe(string entry, string out, bool windows) -> bool {
+    prog, ok, diags, l := check_and_pass(entry, windows, false)
+    if !ok or diags.len > 0 {
+        print_diags(diags)
+        return false
+    }
+    os := OS_LINUX
+    if windows {
+        os = OS_WINDOWS
+    }
+    stages := Stages()
+    lw := Lower(prog = prog, srcs = l.srcs)
+    bytes := make_exe(lw, os, stages)
+    write_bytes(out, bytes, runnable = true)
+    return true
+}

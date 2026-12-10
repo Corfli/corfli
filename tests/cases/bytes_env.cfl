@@ -1,0 +1,8 @@
+b := to_bytes("héllo ✓")
+print(b, from_bytes(b), from_bytes([72, 105]))
+write_bytes("t.bin", [1, 2, 3, 255, 0, 7])
+print(read_bytes("t.bin"), read_bytes("t.bin").len)
+print(env("NO_SUCH_VAR_X") == "", is_digit('7'), is_letter('7'), is_space(' '), is_upper('a'), is_lower('a'))
+r := try read_bytes("/no/such/file")
+print(r == none, error())
+delete_file("t.bin")

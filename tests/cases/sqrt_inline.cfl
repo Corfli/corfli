@@ -1,0 +1,14 @@
+// sqrt is one instruction now: the same answers as before, -0 and negatives too
+xs := [4.0, 2.0, 0.0, -0.0, -1.0, 1e308, 5e-324, 0.25]
+for x in xs {
+    print(sqrt(x), float_bits(sqrt(x)))
+}
+s := 0.0
+for i in 0..1000 {
+    s += sqrt(double(i))
+}
+print(s, sqrt(16), sqrt(2) * sqrt(2))
+fn f(double x) -> double {
+    return sqrt(x)
+}
+print(f(9.0), f(-4.0))

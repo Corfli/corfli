@@ -1,0 +1,28 @@
+Usage: corfli <command> [options] [file]
+
+Commands:
+  new <name>    Create a new project
+  build         Build the program
+  run           Build and run the program
+  check         Check for errors without building
+  test          Build and run the programs in tests/
+  fmt           Lay out the code the standard way
+  fix           Repair corfli.toml, or make one
+  add <module>  Add a module to the project (alone: list them)
+  remove <name> Remove a module
+  search <word> Find modules
+  update        Get the newest corfli
+  clean         Remove the out folder
+
+Options:
+  -d, --debug       Debug build
+  -t, --target <for>  What to build for: windows, linux, arm, handheld, web,
+                    windows32, linux32, arm32, handheld32 (the default: this computer)
+  -w, --windows     Build a Windows .exe
+  -l, --linux       Build a Linux executable
+      --wasm        Build a WebAssembly module (runs in browsers and Node)
+  -o, --out <path>  Output file
+  -b[N], --obfuscate[=N]  Obfuscate the build (N = 1..7, default 3)
+      --check       fmt, fix: say what would change, change nothing
+  -h, --help        Print help
+  -V, --version     Print version

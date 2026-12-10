@@ -1,0 +1,33 @@
+fn chk(string s) {
+    n := s.len
+    int.long h := 0
+    for a in -3..n + 4 {
+        for b in -3..n + 4 {
+            t := s.slice(a, b)
+            // reference: build from letters
+            r := ""
+            i := 0
+            for c in s {
+                if i >= a and i < b { r += "{c}" }
+                i++
+            }
+            if t != r { print("BAD", s, a, b, t, r) }
+            h = (h * 31 + t.len) % 1000000007
+        }
+    }
+    for i in 0..n {
+        c := s[i]
+        h = (h * 31 + int(c)) % 1000000007
+    }
+    print(n, h)
+}
+chk("")
+chk("a")
+chk("hello world, this is a longer ascii string with more than 32 bytes in it")
+chk("שלום עולם, זה טקסט ארוך יותר בעברית עם אותיות")
+chk("mixed ascii וגם עברית 0123456789 abcdefghijklmnop עוד קצת €uro 😀 emoji tail")
+chk("0123456789abcdef")
+chk("0123456789abcdefg")
+chk("0123456789abcdeש")
+chk("ש0123456789abcdeש0123456789abcde")
+print("abc".slice(1, 99), "abc".slice(-2147483647, 2), "abc".slice(2, -2147483647), "abc".slice(1, 2147483647))

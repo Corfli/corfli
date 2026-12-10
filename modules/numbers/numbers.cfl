@@ -1,0 +1,108 @@
+// numbers: common whole-number math.
+//
+//     gcd(a, b), lcm(a, b)   greatest common divisor, least common multiple
+//     is_prime(n)            true for 2, 3, 5, 7, 11...
+//     primes_below(n)        every prime under n (a sieve: fast)
+//     factorial(n)           n! as an int.long (up to 20)
+//     fib(n)                 the nth Fibonacci number (fib(0) = 0)
+//     clamp(x, lo, hi)       x, kept between lo and hi
+//     digit_sum(n)           1234 -> 10
+//
+// This copy is yours: change it however you like.
+
+fn gcd(int.long a, int.long b) -> int.long {
+    x := abs(a)
+    y := abs(b)
+    while y != 0 {
+        t := x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+fn lcm(int.long a, int.long b) -> int.long {
+    if a == 0 or b == 0 {
+        return 0
+    }
+    return abs(a / gcd(a, b) * b)
+}
+
+fn is_prime(int.long n) -> bool {
+    if n < 2 {
+        return false
+    }
+    if n % 2 == 0 {
+        return n == 2
+    }
+    d := int.long(3)
+    while d * d <= n {
+        if n % d == 0 {
+            return false
+        }
+        d += 2
+    }
+    return true
+}
+
+fn primes_below(int n) -> int[] {
+    int[] primes := []
+    if n < 3 {
+        return primes
+    }
+    bool[] crossed := []
+    for i in 0..n {
+        crossed.add(false)
+    }
+    for i in 2..n {
+        if crossed[i] {
+            continue
+        }
+        primes.add(i)
+        j := int.long(i) * i
+        while j < n {
+            crossed[int(j)] = true
+            j += i
+        }
+    }
+    return primes
+}
+
+fn factorial(int n) -> int.long {
+    f := int.long(1)
+    for i in 2 to n {
+        f *= i
+    }
+    return f
+}
+
+fn fib(int n) -> int.long {
+    a := int.long(0)
+    b := int.long(1)
+    for i in 0..n {
+        t := a + b
+        a = b
+        b = t
+    }
+    return a
+}
+
+fn clamp(int.long x, int.long lo, int.long hi) -> int.long {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+fn digit_sum(int.long n) -> int {
+    rest := abs(n)
+    s := 0
+    while rest > 0 {
+        s += int(rest % 10)
+        rest /= 10
+    }
+    return s
+}

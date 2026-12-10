@@ -1,0 +1,35 @@
+// string order where the strings first differ at each byte of an 8-byte word,
+// with bytes above 0x7F (compared unsigned), and lengths around 8 and 16
+base := "abcdefghijklmnopqrstuvwxyz0123"
+int[] counts := [0, 0, 0]
+string[] all := []
+for pos in 0..base.len {
+    for c in ["A", "z", "é", "~", "\u{1F600}", "\x01"] {
+        s := base.slice(0, pos) + c + base.slice(pos + 1, base.len)
+        all.add(s)
+        all.add(base.slice(0, pos) + c)
+        line := ""
+        if s < base { line += "<" }
+        if s > base { line += ">" }
+        if s == base { line += "=" }
+        if s <= base { line += "<=" }
+        if base.slice(0, pos) < s { line += "p" }
+        print(pos, c, line)
+    }
+}
+all.sort()
+print(all.len, all[0], all[1], all[all.len - 1])
+string[] u := []
+for i in 0..all.len {
+    if i == 0 or all[i] != all[i - 1] {
+        u.add(all[i])
+    }
+}
+print(u.len)
+bool ok := true
+for i in 1..all.len {
+    if all[i - 1] > all[i] {
+        ok = false
+    }
+}
+print(ok, all.min(), all.max())

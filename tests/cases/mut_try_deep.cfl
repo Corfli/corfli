@@ -1,0 +1,83 @@
+// errors caught by a try after mut parameters were changed deep down
+struct Acc {
+    int n
+    string s
+    int[] xs
+}
+fn leaf(mut int x, mut string s) {
+    x = 50
+    s += "leaf"
+    fail("leaf")
+}
+fn middle(mut int x, mut string s) {
+    leaf(x, s)
+}
+fn top(mut int x, mut string s) -> int {
+    middle(x, s)
+    return 1
+}
+fn Acc.grow(mut self, int k) {
+    self.n += k
+    self.xs.add(k)
+    if k > 2 {
+        fail("too big")
+    }
+}
+fn acc_step(mut Acc a, int k) {
+    a.s += "{k}"
+    a.grow(k)
+    a = Acc(n = -1, s = "replaced")
+}
+fn nested(mut int x) -> int {
+    x += 1
+    r := try leafy(x)
+    x += 10
+    if r == none {
+        fail("nested")
+    }
+    return x
+}
+fn leafy(mut int x) -> int {
+    x *= 3
+    fail("leafy")
+}
+fn sleepy(mut int x) {
+    x = 7
+    wait(1)
+    x = 8
+    fail("sleepy")
+}
+fn run() -> int {
+    x := 1
+    s := "s"
+    r := try top(x, s)
+    print(r, x, s)
+    a := Acc(n = 0)
+    for k in 0..5 {
+        ok := try acc_step(a, k)
+        print(ok, a.n, a.s, a.xs)
+    }
+    y := 2
+    r2 := try nested(y)
+    print(r2, y)
+    z := 0
+    ok3 := try sleepy(z)
+    print(ok3, z)
+    return 0
+}
+run()
+int gx := 1
+string gs := "g"
+r := try top(gx, gs)
+print(r, gx, gs)
+Acc ga := Acc(n = 0)
+for k in 0..5 {
+    ok := try acc_step(ga, k)
+    print(ok, ga.n, ga.s, ga.xs)
+}
+int gy := 2
+r2 := try nested(gy)
+print(r2, gy)
+int gz := 0
+ok3 := try sleepy(gz)
+print(ok3, gz)

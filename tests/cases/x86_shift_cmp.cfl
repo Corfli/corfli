@@ -1,0 +1,66 @@
+// shifts by variable counts, bit tricks, compares around 32-bit edges
+int.long neg := -6148914691236517206
+int.long pos := 6148914691236517205
+unsigned int.long u := 12297829382473034410
+for s in 0..64 {
+    print(s, pos << s, pos >> s, neg >> s, neg << s, u >> s, u << s, int.long(1) << s, -(int.long(1) << s) >> s)
+}
+ints := [-2147483648, -1, 1, 0x55555555, 2147483647]
+for x in ints {
+    for s in 0..32 {
+        int v := x
+        print(v << s, v >> s)
+    }
+}
+// compares that differ only in high or low halves
+int.long a := 0x1_0000_0000
+int.long b := 1
+int.long c := -1
+int.long d := 0xFFFFFFFF
+xs := [a, b, c, d, 0x1_0000_0001, -4294967296, -4294967295, 0x7FFFFFFF_FFFFFFFF, -9223372036854775807 - 1, 0, 0xFFFFFFFF_0, 0x80000000]
+for x in xs {
+    line := ""
+    for y in xs {
+        r := 0
+        if x < y { r += 1 }
+        if x <= y { r += 2 }
+        if x > y { r += 4 }
+        if x >= y { r += 8 }
+        if x == y { r += 16 }
+        if x != y { r += 32 }
+        line += " {r}"
+    }
+    print(line)
+}
+unsigned int.long umax := 18446744073709551615
+uxs := [umax, 0, 1, 4294967295, 4294967296, 9223372036854775808, 9223372036854775807, 18446744069414584320]
+for x in uxs {
+    line := ""
+    for y in uxs {
+        r := 0
+        if x < y { r += 1 }
+        if x <= y { r += 2 }
+        if x > y { r += 4 }
+        if x >= y { r += 8 }
+        line += " {r}"
+    }
+    print(line)
+}
+print(xs.min(), xs.max(), xs.sorted(), uxs.sorted(), uxs.min(), uxs.max())
+// bit tricks
+int.long popsum := 0
+for x in xs {
+    int.long v := x
+    int cnt := 0
+    while v != 0 {
+        v = v & (v - 1)
+        cnt++
+    }
+    popsum += cnt
+    print(x, cnt, x & -x, x ^ (x >> 63), ~x, x | (x >> 1))
+}
+print(popsum)
+mixed := [5000000000, -5000000000, 1, -1, 0, 3, -3, 9223372036854775807, -9223372036854775807]
+mixed.sort()
+print(mixed)
+print(abs(-9223372036854775807), max(-4294967296, 1), min(-4294967296, 1), max(4294967296, 4294967295))

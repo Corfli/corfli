@@ -1,0 +1,1332 @@
+// Recursive-descent parser. Keeps going after errors so one mistake
+// doesn't hide the rest (and so the LSP can work on broken code later).
+//
+// A function that can't go on says what's wrong (in .errors) and stops
+// with fail(""); the places that can recover (a file's items, a block's
+// statements) call it with `try` and skip to the next statement.
+include ast.cfl
+
+struct Parser {
+    Tokens toks
+    int pos
+    int file
+    Diag[] errors
+    Block[] bodies
+}
+
+// What a file's text is, as a tree, and what's wrong in it.
+fn parse_file(byte[] text, int file) -> (FileAst, Diag[]) {
+    lx := lexer_new(text, file, 0)
+    lx.run()
+    errors := lx.errors
+    p := Parser(toks = lx.out, file = file)
+    ast := p.whole_file()
+    errors.extend(p.errors)
+    return ast, errors
+}
+
+// After a `try` gave none: a parser function stopped. With a message, it
+// wasn't a mistake in the file that stopped it but one in this compiler.
+fn parser_stopped() {
+    if error() != "" {
+        print("the compiler itself stopped while parsing ({error()}): that's a bug in corfli")
+        exit(70)
+    }
+}
+
+fn Parser.peek(self) -> T {
+    return self.toks.kinds[self.pos]
+}
+
+fn Parser.peek_n(self, int n) -> T {
+    i := min(self.pos + n, self.toks.kinds.len - 1)
+    return self.toks.kinds[i]
+}
+
+// The text of the token n ahead (a name's letters; "" if it has none).
+fn Parser.text_n(self, int n) -> string {
+    i := min(self.pos + n, self.toks.kinds.len - 1)
+    k := self.toks.kinds[i]
+    if k == T.Ident or k == T.Float or k == T.Path {
+        return self.toks.text(i)
+    }
+    return ""
+}
+
+// Is the token n ahead this word? (Told by its length first: its text
+// is only made when that's right.)
+fn Parser.word_n(self, int n, string word) -> bool {
+    i := min(self.pos + n, self.toks.kinds.len - 1)
+    if self.toks.kinds[i] != T.Ident {
+        return false
+    }
+    s := self.toks.spans[i]
+    return span_hi(s) - span_lo(s) == word.len and self.toks.text(i) == word
+}
+
+fn Parser.span_of(self, int i) -> int.long {
+    return self.toks.spans[i]
+}
+
+fn Parser.span(self) -> int.long {
+    return self.span_of(self.pos)
+}
+
+fn Parser.prev_span(self) -> int.long {
+    if self.pos == 0 {
+        return self.span_of(0)
+    }
+    return self.span_of(self.pos - 1)
+}
+
+// Passes the token; gives back where it was.
+fn Parser.bump(mut self) -> int.long {
+    sp := self.span_of(self.pos)
+    if self.pos < self.toks.kinds.len - 1 {
+        self.pos += 1
+    }
+    return sp
+}
+
+fn Parser.at(self, T t) -> bool {
+    return self.toks.kinds[self.pos] == t
+}
+
+fn Parser.eat(mut self, T t) -> bool {
+    if self.at(t) {
+        self.bump()
+        return true
+    }
+    return false
+}
+
+fn Parser.error(mut self, int.long span, string msg) {
+    d := Diag(msg = msg, has_span = true, span = span)
+    self.errors.add(d)
+}
+
+fn Parser.unexpected(mut self, string what) {
+    sp := self.span()
+    got := describe(self.toks, self.pos)
+    d := Diag(msg = "expected {what}, found {got}", has_span = true, span = sp, label = "expected {what}")
+    // a keyword where a name could go: `to := 0`, `int to`
+    if got.starts_with("`") and self.peek() != T.Ident and (what.contains("value") or what.contains("name")) {
+        word := got
+        while word.starts_with("`") {
+            word = word.slice(1, word.len)
+        }
+        while word.ends_with("`") {
+            word = word.slice(0, word.len - 1)
+        }
+        lower := true
+        for c in word {
+            if !is_lower(c) {
+                lower = false
+            }
+        }
+        if lower {
+            d.notes.add("`{word}` is one of Corfli's own words, so it can't be a name: pick another")
+        }
+    }
+    self.errors.add(d)
+}
+
+fn Parser.expect(mut self, T t, string what) -> int.long {
+    if !self.at(t) {
+        self.unexpected(what)
+        fail("")
+    }
+    return self.bump()
+}
+
+fn Parser.ident(mut self, string what) -> Name {
+    if self.peek() != T.Ident {
+        self.unexpected(what)
+        fail("")
+    }
+    n := Name(name = self.toks.text(self.pos), span = self.span())
+    self.bump()
+    return n
+}
+
+fn Parser.is_term(self) -> bool {
+    k := self.peek()
+    return k == T.Newline or k == T.Semi or k == T.Eof
+}
+
+fn Parser.skip_terms(mut self) {
+    while self.peek() == T.Newline or self.peek() == T.Semi {
+        self.bump()
+    }
+}
+
+// Skip to the end of the current statement (does not eat a closing `}`).
+fn Parser.recover(mut self) {
+    depth := 0
+    while true {
+        k := self.peek()
+        if k == T.Eof {
+            return
+        }
+        if (k == T.Newline or k == T.Semi) and depth == 0 {
+            return
+        }
+        if k == T.LBrace {
+            depth += 1
+        } else if k == T.RBrace {
+            if depth == 0 {
+                return
+            }
+            depth -= 1
+        }
+        self.bump()
+    }
+}
+
+// After a statement: require end of line, `;` or a closing `}`.
+fn Parser.end_stmt(mut self) {
+    k := self.peek()
+    if k == T.Newline or k == T.Semi or k == T.Eof or k == T.RBrace {
+        return
+    }
+    sp := self.span()
+    got := describe(self.toks, self.pos)
+    d := Diag(msg = "expected end of line, found {got}", has_span = true, span = sp, label = "put this on a new line, or separate with ;")
+    self.errors.add(d)
+    self.recover()
+}
+
+fn Parser.whole_file(mut self) -> FileAst {
+    Item[] items := []
+    Stmt[] top := []
+    while true {
+        self.skip_terms()
+        k := self.peek()
+        if k == T.Eof {
+            break
+        }
+        if k == T.Fn or k == T.Async or k == T.Glob or k == T.Priv or k == T.Const or k == T.Include or k == T.Struct or k == T.Enum {
+            it := try self.item()
+            if it == none {
+                parser_stopped()
+                self.recover()
+            } else {
+                items.add(it.value)
+                self.end_stmt()
+            }
+        } else if k == T.RBrace {
+            sp := self.bump()
+            self.error(sp, "this \} has no matching \{")
+        } else {
+            s := try self.stmt()
+            if s == none {
+                parser_stopped()
+                self.recover()
+            } else {
+                top.add(s.value)
+                self.end_stmt()
+            }
+        }
+    }
+    // (the bodies, handed over one by one: not a copy of them all)
+    Block[] bodies := []
+    while self.bodies.len > 0 {
+        bodies.add(self.bodies.pop())
+    }
+    bodies.reverse()
+    return FileAst(items = items, top = top, bodies = bodies)
+}
+
+// `:= value` after a field or parameter, if it's there.
+fn Parser.default_value(mut self) -> Expr? {
+    if self.eat(T.Declare) {
+        return self.expr()
+    }
+    if self.at(T.Assign) {
+        sp := self.span()
+        self.error(sp, "use := for a default value, like: int hp := 100")
+        self.bump()
+        return self.expr()
+    }
+    return none
+}
+
+fn Parser.item(mut self) -> Item {
+    if self.at(T.Include) {
+        kw := self.bump()
+        if self.peek() == T.Path {
+            path := self.toks.text(self.pos)
+            sp := self.bump()
+            return Include(path, span_join(kw, sp))
+        }
+        self.unexpected("a file to include")
+        fail("")
+    }
+    start := self.span()
+    vis := Vis.Glob
+    if self.peek() == T.Glob {
+        self.bump()
+    } else if self.peek() == T.Priv {
+        self.bump()
+        vis = Vis.Priv
+    }
+    if self.at(T.Struct) {
+        if vis == Vis.Priv {
+            self.error(start, "a struct can be used in every file; leave out priv")
+        }
+        return self.struct_decl()
+    }
+    if self.at(T.Enum) {
+        if vis == Vis.Priv {
+            self.error(start, "an enum can be used in every file; leave out priv")
+        }
+        self.bump()
+        ename := self.ident("a name for the enum")
+        self.expect(T.LBrace, "`\{`")
+        Member[] members := []
+        while true {
+            self.skip_terms()
+            if self.eat(T.RBrace) {
+                break
+            }
+            m := self.ident("a name for one of the enum's values")
+            // Num(int), Add(Expr, Expr): values it carries
+            TypeSyn[] carried := []
+            if self.eat(T.LParen) {
+                while true {
+                    carried.add(self.type_syn())
+                    if self.eat(T.Comma) {
+                        continue
+                    }
+                    self.expect(T.RParen, "`,` or `)`")
+                    break
+                }
+            }
+            members.add(Member(name = m.name, span = m.span, carried = carried))
+            // one per line, or with commas
+            if self.eat(T.Comma) or self.peek() == T.Newline or self.peek() == T.Semi {
+                continue
+            }
+            self.expect(T.RBrace, "`,` or `\}`")
+            break
+        }
+        return Enum(EnumDecl(name = ename.name, span = ename.span, members = members))
+    }
+    if self.at(T.Const) {
+        self.bump()
+        TypeSyn? cty := none
+        if self.typed_decl_ahead() {
+            cty = self.type_syn()
+        }
+        cname := self.ident("a name for the constant")
+        if self.at(T.Assign) {
+            sp := self.span()
+            self.error(sp, "use := to give a constant its value")
+            self.bump()
+        } else {
+            self.expect(T.Declare, "`:=`")
+        }
+        value := self.expr()
+        return Const(ConstDecl(name = cname.name, span = cname.span, vis = vis, ty = cty, value = value))
+    }
+    is_async := self.eat(T.Async)
+    self.expect(T.Fn, "`fn`")
+    first := self.ident("a function name")
+    name := first.name
+    name_span := first.span
+    Recv? recv := none
+    Param[] params := []
+    closed := false
+    if self.eat(T.Dot) {
+        // fn Point.move(self, ...)
+        m := self.ident("the method's name after the struct's, like: fn Point.move")
+        self.expect(T.LParen, "`(`")
+        is_mut := self.eat(T.Mut)
+        sp := self.span()
+        if !self.word_n(0, "self") {
+            self.error(sp, "a method's first parameter is self (or mut self)")
+            fail("")
+        }
+        self.bump()
+        recv = Recv(name = name, span = name_span, is_mut = is_mut)
+        self_ty := TypeSyn(name = name, span = name_span)
+        params.add(Param(name = "self", span = sp, ty = self_ty))
+        name = m.name
+        name_span = m.span
+        if !self.eat(T.Comma) {
+            self.expect(T.RParen, "`,` or `)`")
+            closed = true
+        }
+    } else {
+        self.expect(T.LParen, "`(`")
+    }
+    while !closed {
+        if self.eat(T.RParen) {
+            break
+        }
+        is_mut := self.eat(T.Mut)
+        ty := self.type_syn()
+        pname := self.ident("a parameter name after its type, like: int count")
+        dflt := self.default_value()
+        params.add(Param(name = pname.name, span = pname.span, ty = ty, is_mut = is_mut, dflt = dflt))
+        if !self.eat(T.Comma) {
+            self.expect(T.RParen, "`,` or `)`")
+            break
+        }
+    }
+    TypeSyn? ret := none
+    if self.eat(T.Arrow) {
+        ret = self.type_syn()
+    }
+    body := self.block()
+    self.bodies.add(body)
+    return Fn(FnDecl(name = name, name_span = name_span, recv = recv, vis = vis, is_async = is_async, params = params, ret = ret, body_at = self.bodies.len - 1))
+}
+
+// `struct Name { type field [:= default] ... }`
+fn Parser.struct_decl(mut self) -> Item {
+    self.bump()
+    sname := self.ident("a name for the struct")
+    self.expect(T.LBrace, "`\{`")
+    FieldDecl[] fields := []
+    while true {
+        self.skip_terms()
+        if self.peek() == T.RBrace {
+            self.bump()
+            break
+        }
+        if self.peek() == T.Eof {
+            self.error(sname.span, "this struct is never closed with \}")
+            fail("")
+        }
+        ty := self.type_syn()
+        fname := self.ident("a field name after its type, like: int hp")
+        dflt := self.default_value()
+        fields.add(FieldDecl(name = fname.name, span = fname.span, ty = ty, dflt = dflt))
+        if !self.eat(T.Comma) {
+            self.end_stmt()
+        }
+    }
+    return Struct(StructDecl(name = sname.name, span = sname.span, fields = fields))
+}
+
+fn Parser.type_syn(mut self) -> TypeSyn {
+    start := self.span()
+    if self.eat(T.LParen) {
+        // (int, string): several values together
+        TypeSyn[] tuple := []
+        while true {
+            tuple.add(self.type_syn())
+            if self.eat(T.Comma) {
+                continue
+            }
+            self.expect(T.RParen, "`,` or `)`")
+            break
+        }
+        sp := span_join(start, self.prev_span())
+        if tuple.len < 2 {
+            self.error(sp, "the brackets are for several types, like (int, string); one type needs none")
+        }
+        return TypeSyn(tuple = tuple, span = sp)
+    }
+    // `thread int[]`: a list of threads
+    thread := self.word_n(0, "thread") and (self.peek_n(1) == T.Ident or self.peek_n(1) == T.Unsigned)
+    if thread {
+        self.bump()
+    }
+    is_unsigned := self.eat(T.Unsigned)
+    n := self.ident("a type, like int or string")
+    end := n.span
+    sub := ""
+    if self.at(T.Dot) and self.peek_n(1) == T.Ident {
+        sub = self.text_n(1)
+        self.bump()
+        end = self.bump()
+    }
+    // int?[]: a list of int?; int[]?: a list, or none
+    item_optional := self.at(T.Question) and self.peek_n(1) == T.LBracket and self.peek_n(2) == T.RBracket
+    if item_optional {
+        self.bump()
+    }
+    lists := 0
+    while self.at(T.LBracket) and self.peek_n(1) == T.RBracket {
+        self.bump()
+        end = self.bump()
+        lists += 1
+    }
+    // int[string]: a map, from the type in the brackets
+    TypeSyn? key := none
+    if self.at(T.LBracket) and self.peek_n(1) != T.RBracket {
+        self.bump()
+        key = self.type_syn()
+        end = self.span()
+        self.expect(T.RBracket, "`]`")
+    }
+    optional := self.at(T.Question)
+    if optional {
+        end = self.bump()
+    }
+    return TypeSyn(is_unsigned = is_unsigned, name = n.name, sub = sub, lists = lists, optional = optional, item_optional = item_optional, thread = thread, key = key, span = span_join(start, end))
+}
+
+// From token k: `[]` pairs and `?` (some), then a name? (`int[] x`,
+// `int? x`, `int?[] x`, `int[]? x`)
+fn Parser.name_after_lists(self, int from) -> bool {
+    k := from
+    marks := 0
+    while true {
+        if self.peek_n(k) == T.LBracket and self.peek_n(k + 1) == T.RBracket {
+            k += 2
+        } else if self.peek_n(k) == T.LBracket {
+            // [string], [int.long], [Color]: a map's key type
+            j := k + 1
+            while self.peek_n(j) == T.Ident or self.peek_n(j) == T.Dot or self.peek_n(j) == T.Unsigned {
+                j += 1
+            }
+            if j == k + 1 or self.peek_n(j) != T.RBracket {
+                break
+            }
+            k = j + 1
+        } else if self.peek_n(k) == T.Question {
+            k += 1
+        } else {
+            break
+        }
+        marks += 1
+    }
+    return marks > 0 and self.peek_n(k) == T.Ident
+}
+
+// `a, b, c :=` starting here?
+fn Parser.unpack_ahead(self) -> bool {
+    k := 0
+    while true {
+        if self.peek_n(k) != T.Ident {
+            return false
+        }
+        after := self.peek_n(k + 1)
+        if after == T.Comma {
+            k += 2
+        } else if after == T.Declare {
+            return k > 0
+        } else {
+            return false
+        }
+    }
+    return false
+}
+
+// Is a `type name` declaration starting here?
+fn Parser.typed_decl_ahead(self) -> bool {
+    if self.peek() == T.Unsigned {
+        return true
+    }
+    if self.peek() != T.Ident {
+        return false
+    }
+    after := self.peek_n(1)
+    if after == T.Ident {
+        // `thread f(...)` starts a thread, `unsafe f(...)` is a call
+        return !(self.peek_n(2) == T.LParen and (self.word_n(0, "thread") or self.word_n(0, "unsafe")))
+    }
+    if after == T.LBracket or after == T.Question {
+        return self.name_after_lists(1)
+    }
+    if after == T.Dot {
+        return self.peek_n(2) == T.Ident and (self.peek_n(3) == T.Ident or self.name_after_lists(3))
+    }
+    return false
+}
+
+fn Parser.block(mut self) -> Block {
+    open := self.span()
+    if !self.at(T.LBrace) {
+        self.unexpected("`\{`")
+        fail("")
+    }
+    self.bump()
+    Stmt[] stmts := []
+    while true {
+        self.skip_terms()
+        if self.peek() == T.RBrace {
+            close := self.bump()
+            return Block(stmts = stmts, span = span_join(open, close))
+        }
+        if self.peek() == T.Eof {
+            self.error(open, "this \{ is never closed with \}")
+            fail("")
+        }
+        s := try self.stmt()
+        if s == none {
+            parser_stopped()
+            self.recover()
+        } else {
+            stmts.add(s.value)
+            self.end_stmt()
+        }
+    }
+    return Block()
+}
+
+// The operator of `+=`, `-=`... at the token being read (none: not one).
+fn Parser.assign_op(self) -> BinOp? {
+    switch self.peek() {
+        case T.PlusEq: return BinOp.Add
+        case T.MinusEq: return BinOp.Sub
+        case T.StarEq: return BinOp.Mul
+        case T.SlashEq: return BinOp.Div
+        case T.PercentEq: return BinOp.Rem
+        case T.AmpEq: return BinOp.BitAnd
+        case T.PipeEq: return BinOp.BitOr
+        case T.CaretEq: return BinOp.BitXor
+        case T.ShlEq: return BinOp.Shl
+        case T.ShrEq: return BinOp.Shr
+        default: return none
+    }
+}
+
+fn Parser.stmt(mut self) -> Stmt {
+    start := self.span()
+    k := self.peek()
+    kind := StmtKind.Break
+    if k == T.If {
+        return self.if_stmt()
+    } else if k == T.While {
+        self.bump()
+        cond := self.expr()
+        body := self.block()
+        kind = While(cond, body)
+    } else if k == T.For {
+        self.bump()
+        v := self.ident("a name for the loop counter")
+        Name? index := none
+        if self.eat(T.Comma) {
+            index = v
+            v = self.ident("a name for the item, like: for i, x in list")
+        }
+        self.expect(T.In, "`in`")
+        s := self.expr()
+        if self.at(T.LBrace) {
+            body := self.block()
+            return Stmt(kind = ForEach(index, v.name, v.span, s, body), span = span_join(start, self.prev_span()))
+        }
+        if index != none {
+            self.error(index.value.span, "`for i, x in` goes through a list; to count, use: for i in 0..n")
+            fail("")
+        }
+        inclusive := false
+        if self.eat(T.DotDot) {
+            inclusive = false
+        } else if self.eat(T.To) {
+            inclusive = true
+        } else {
+            self.unexpected("`..` or `to`, like: for i in 0..10, or a list: for x in names")
+            fail("")
+        }
+        e := self.expr()
+        body := self.block()
+        kind = For(v.name, v.span, s, e, inclusive, body)
+    } else if k == T.Switch {
+        return self.switch_stmt()
+    } else if k == T.Break {
+        self.bump()
+        kind = StmtKind.Break
+    } else if k == T.Continue {
+        self.bump()
+        kind = StmtKind.Continue
+    } else if k == T.Fallthrough {
+        self.bump()
+        kind = StmtKind.Fallthrough
+    } else if k == T.Return {
+        self.bump()
+        if self.is_term() or self.at(T.RBrace) {
+            Expr? nothing := none
+            kind = Return(nothing)
+        } else {
+            first := self.expr()
+            if self.at(T.Comma) {
+                // return a, b: several values
+                items := [first]
+                while self.eat(T.Comma) {
+                    items.add(self.expr())
+                }
+                sp := span_join(items[0].span, items[items.len - 1].span)
+                kind = Return(Expr(kind = Tuple(items), span = sp))
+            } else {
+                kind = Return(first)
+            }
+        }
+    } else if k == T.Fn or k == T.Glob or k == T.Priv or k == T.Const or k == T.Include {
+        sp := self.span()
+        self.error(sp, "functions, constants and includes go at the top level of a file, not inside other code")
+        fail("")
+    } else if k == T.Else {
+        sp := self.span()
+        self.error(sp, "this else has no if before it")
+        fail("")
+    } else if k == T.Case or k == T.Default {
+        sp := self.span()
+        self.error(sp, "case and default only go inside a switch \{ \}")
+        fail("")
+    } else if self.typed_decl_ahead() {
+        ty := self.type_syn()
+        n := self.ident("a variable name")
+        Expr? value := none
+        if self.eat(T.Declare) {
+            value = self.expr()
+        } else if self.at(T.Assign) {
+            sp := self.span()
+            d := Diag(msg = "use := to make a new variable", has_span = true, span = sp, label = "`=` only changes a variable that already exists")
+            self.errors.add(d)
+            self.bump()
+            value = self.expr()
+        }
+        kind = Decl(ty, n.name, n.span, value)
+    } else if k == T.Ident and self.peek_n(1) == T.Comma and self.unpack_ahead() {
+        // a, b := f()
+        names := [self.ident("a variable name")]
+        while self.eat(T.Comma) {
+            names.add(self.ident("a variable name"))
+        }
+        self.expect(T.Declare, "`:=`")
+        value := self.expr()
+        kind = Unpack(names, value)
+    } else if k == T.Ident and self.peek_n(1) == T.Declare {
+        name := self.text_n(0)
+        name_span := self.bump()
+        self.bump()
+        value := self.expr()
+        TypeSyn? no_type := none
+        kind = Decl(no_type, name, name_span, value)
+    } else {
+        e := self.expr()
+        op := self.assign_op()
+        if self.at(T.Assign) or op != none {
+            self.bump()
+            value := self.expr()
+            kind = Assign(e, op, value)
+        } else if self.at(T.PlusPlus) or self.at(T.MinusMinus) {
+            inc := self.at(T.PlusPlus)
+            self.bump()
+            kind = IncDec(e, inc)
+        } else if self.at(T.Declare) {
+            sp := self.span()
+            self.error(sp, "only a plain name can go before :=")
+            fail("")
+        } else {
+            kind = ExprStmt(e)
+        }
+    }
+    return Stmt(kind = kind, span = span_join(start, self.prev_span()))
+}
+
+fn Parser.if_stmt(mut self) -> Stmt {
+    start := self.bump()
+    Arm[] arms := []
+    cond := self.expr()
+    body := self.block()
+    arms.add(Arm(cond = cond, body = body))
+    Block? els := none
+    while true {
+        save := self.pos
+        while self.at(T.Newline) {
+            self.bump()
+        }
+        if !self.at(T.Else) {
+            self.pos = save
+            break
+        }
+        self.bump()
+        if self.eat(T.If) {
+            c := self.expr()
+            b := self.block()
+            arms.add(Arm(cond = c, body = b))
+        } else {
+            els = self.block()
+            break
+        }
+    }
+    return Stmt(kind = If(arms, els), span = span_join(start, self.prev_span()))
+}
+
+fn Parser.switch_stmt(mut self) -> Stmt {
+    start := self.bump()
+    Expr? subject := none
+    if !self.at(T.LBrace) {
+        subject = self.expr()
+    }
+    self.expect(T.LBrace, "`\{`")
+    Case[] cases := []
+    Block? dflt := none
+    while true {
+        self.skip_terms()
+        k := self.peek()
+        if k == T.RBrace {
+            self.bump()
+            break
+        } else if k == T.Eof {
+            self.error(start, "this switch is never closed with \}")
+            fail("")
+        } else if k == T.Case {
+            csp := self.bump()
+            CasePat[] pats := []
+            while true {
+                a := self.expr()
+                if self.eat(T.To) {
+                    b := self.expr()
+                    pats.add(Range(a, b))
+                } else {
+                    pats.add(Value(a))
+                }
+                if !self.eat(T.Comma) {
+                    break
+                }
+            }
+            if !self.at(T.Colon) {
+                self.unexpected("`:` after the case")
+                fail("")
+            }
+            self.bump()
+            body := self.case_body()
+            if dflt != none {
+                self.error(csp, "put default last, after every case")
+            }
+            cases.add(Case(pats = pats, body = body))
+        } else if k == T.Default {
+            dsp := self.bump()
+            if !self.at(T.Colon) {
+                self.unexpected("`:` after default")
+                fail("")
+            }
+            self.bump()
+            body := self.case_body()
+            if dflt != none {
+                self.error(dsp, "this switch already has a default")
+            }
+            dflt = body
+        } else {
+            self.unexpected("`case`, `default` or `\}`")
+            self.recover()
+            if self.at(T.RBrace) {
+                self.bump()
+                break
+            }
+        }
+    }
+    return Stmt(kind = Switch(subject, cases, dflt), span = span_join(start, self.prev_span()))
+}
+
+fn Parser.case_body(mut self) -> Block {
+    start := self.span()
+    Stmt[] stmts := []
+    while true {
+        self.skip_terms()
+        k := self.peek()
+        if k == T.Case or k == T.Default or k == T.RBrace or k == T.Eof {
+            break
+        }
+        s := try self.stmt()
+        if s == none {
+            parser_stopped()
+            self.recover()
+        } else {
+            stmts.add(s.value)
+            self.end_stmt()
+        }
+    }
+    return Block(stmts = stmts, span = span_join(start, self.prev_span()))
+}
+
+// ---- expressions ----
+
+fn Parser.expr(mut self) -> Expr {
+    return self.or_expr()
+}
+
+// (A new node's span is worked out on its own line first: the parts
+// are then handed over to the node instead of copied, since nothing
+// reads them after.)
+
+// Can this token go on after a value, inside an expression? (`not`: of
+// `x not in xs`.)
+fn joins_values(T k) -> bool {
+    switch k {
+        case T.Or, T.OrOr, T.And, T.AndAnd, T.Not, T.In, T.EqEq, T.NotEq, T.Lt, T.Le, T.Gt, T.Ge, T.Pipe, T.Caret, T.Amp, T.Shl, T.Shr, T.Plus, T.Minus, T.Star, T.Slash, T.Percent:
+            return true
+        default:
+            return false
+    }
+}
+
+// Each kind of operator, loosest first, has two functions: `x_from`
+// goes on from a value already read (the first operand of the tightest
+// kind), and the plain one reads that value first.
+fn Parser.or_expr(mut self) -> Expr {
+    if self.at(T.Not) {
+        n := self.and_expr()
+        self.or_rest(n)
+        return n
+    }
+    l := self.unary()
+    // a value with no operator after it, as most are, is the whole
+    // expression
+    if joins_values(self.peek()) {
+        self.cmp_from(l)
+        self.and_rest(l)
+        self.or_rest(l)
+    }
+    return l
+}
+
+// What follows a value already read (`l`, which becomes the whole
+// expression): each kind of operator, loosest first, has such a function
+// besides the one that reads its first value itself.
+fn Parser.or_rest(mut self, mut Expr l) {
+    while self.peek() == T.Or or self.peek() == T.OrOr {
+        self.bump()
+        r := self.and_expr()
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(BinOp.Or, l, r), span = both)
+    }
+}
+
+fn Parser.and_expr(mut self) -> Expr {
+    l := self.not_expr()
+    self.and_rest(l)
+    return l
+}
+
+fn Parser.and_rest(mut self, mut Expr l) {
+    while self.peek() == T.And or self.peek() == T.AndAnd {
+        self.bump()
+        r := self.not_expr()
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(BinOp.And, l, r), span = both)
+    }
+}
+
+fn Parser.not_expr(mut self) -> Expr {
+    if self.at(T.Not) {
+        sp := self.bump()
+        e := self.not_expr()
+        whole := span_join(sp, e.span)
+        return Expr(kind = Unary(UnOp.Not, e), span = whole)
+    }
+    l := self.unary()
+    self.cmp_from(l)
+    return l
+}
+
+fn Parser.cmp_op(self) -> BinOp? {
+    switch self.peek() {
+        case T.EqEq: return BinOp.Eq
+        case T.NotEq: return BinOp.Ne
+        case T.Lt: return BinOp.Lt
+        case T.Le: return BinOp.Le
+        case T.Gt: return BinOp.Gt
+        case T.Ge: return BinOp.Ge
+        default: return none
+    }
+}
+
+fn Parser.cmp_from(mut self, mut Expr l) {
+    self.bitor_from(l)
+    // `x in xs` is xs.contains(x); `x not in xs`
+    not_in := self.at(T.Not) and self.peek_n(1) == T.In
+    if self.at(T.In) or not_in {
+        if not_in {
+            self.bump()
+        }
+        isp := self.bump()
+        r := self.bitor()
+        span := span_join(l.span, r.span)
+        f := Expr(kind = Field(r, "contains", isp), span = span)
+        l = Expr(kind = Call(f, [Arg(value = l)]), span = span)
+        if not_in {
+            l = Expr(kind = Unary(UnOp.Not, l), span = span)
+        }
+        return
+    }
+    op := self.cmp_op()
+    if op != none {
+        how := op.value
+        self.bump()
+        r := self.bitor()
+        if self.cmp_op() != none {
+            sp := self.span()
+            self.error(sp, "comparisons can't be chained; write: a < b and b < c")
+            fail("")
+        }
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(how, l, r), span = both)
+    }
+}
+
+fn Parser.bitor(mut self) -> Expr {
+    l := self.unary()
+    self.bitor_from(l)
+    return l
+}
+
+fn Parser.bitor_from(mut self, mut Expr l) {
+    self.bitxor_from(l)
+    while self.at(T.Pipe) {
+        self.bump()
+        r := self.bitxor()
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(BinOp.BitOr, l, r), span = both)
+    }
+}
+
+fn Parser.bitxor(mut self) -> Expr {
+    l := self.unary()
+    self.bitxor_from(l)
+    return l
+}
+
+fn Parser.bitxor_from(mut self, mut Expr l) {
+    self.bitand_from(l)
+    while self.at(T.Caret) {
+        self.bump()
+        r := self.bitand()
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(BinOp.BitXor, l, r), span = both)
+    }
+}
+
+fn Parser.bitand(mut self) -> Expr {
+    l := self.unary()
+    self.bitand_from(l)
+    return l
+}
+
+fn Parser.bitand_from(mut self, mut Expr l) {
+    self.shift_from(l)
+    while self.at(T.Amp) {
+        self.bump()
+        r := self.shift()
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(BinOp.BitAnd, l, r), span = both)
+    }
+}
+
+fn Parser.shift(mut self) -> Expr {
+    l := self.unary()
+    self.shift_from(l)
+    return l
+}
+
+fn Parser.shift_from(mut self, mut Expr l) {
+    self.add_from(l)
+    while self.at(T.Shl) or self.at(T.Shr) {
+        op := BinOp.Shl
+        if self.at(T.Shr) {
+            op = BinOp.Shr
+        }
+        self.bump()
+        r := self.add()
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(op, l, r), span = both)
+    }
+}
+
+fn Parser.add(mut self) -> Expr {
+    l := self.unary()
+    self.add_from(l)
+    return l
+}
+
+fn Parser.add_from(mut self, mut Expr l) {
+    self.mul_from(l)
+    while self.at(T.Plus) or self.at(T.Minus) {
+        op := BinOp.Add
+        if self.at(T.Minus) {
+            op = BinOp.Sub
+        }
+        self.bump()
+        r := self.mul()
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(op, l, r), span = both)
+    }
+}
+
+fn Parser.mul(mut self) -> Expr {
+    l := self.unary()
+    self.mul_from(l)
+    return l
+}
+
+fn Parser.mul_from(mut self, mut Expr l) {
+    while self.at(T.Star) or self.at(T.Slash) or self.at(T.Percent) {
+        op := BinOp.Mul
+        if self.at(T.Slash) {
+            op = BinOp.Div
+        } else if self.at(T.Percent) {
+            op = BinOp.Rem
+        }
+        self.bump()
+        r := self.unary()
+        both := span_join(l.span, r.span)
+        l = Expr(kind = Binary(op, l, r), span = both)
+    }
+}
+
+fn Parser.unary(mut self) -> Expr {
+    is_word := self.peek() == T.Ident
+    next := self.peek_n(1)
+    // `thread f(...)`: `thread` is a word like any other elsewhere
+    if is_word and next == T.Ident and self.word_n(0, "unsafe") {
+        sp := self.bump()
+        e := self.unary()
+        whole := span_join(sp, e.span)
+        return Expr(kind = Unsafe(e), span = whole)
+    }
+    if is_word and next == T.Ident and self.peek_n(2) == T.LParen and self.word_n(0, "thread") {
+        sp := self.bump()
+        e := self.postfix()
+        whole := span_join(sp, e.span)
+        return Expr(kind = Thread(e), span = whole)
+    }
+    // `try expr`: none (or false) if running it stops with an error
+    if is_word and self.word_n(0, "try") and (next == T.Ident or next == T.Int or next == T.Float or next == T.Char or next == T.Str or next == T.Await or next == T.Unsigned or next == T.True or next == T.False) {
+        sp := self.bump()
+        e := self.or_expr()
+        whole := span_join(sp, e.span)
+        return Expr(kind = Try(e), span = whole)
+    }
+    if self.at(T.Await) {
+        sp := self.bump()
+        e := self.unary()
+        whole := span_join(sp, e.span)
+        return Expr(kind = Await(e), span = whole)
+    }
+    op := UnOp.Neg
+    if self.at(T.Minus) {
+        op = UnOp.Neg
+    } else if self.at(T.Tilde) {
+        op = UnOp.BitNot
+    } else if self.at(T.Bang) {
+        op = UnOp.Not
+    } else {
+        return self.postfix()
+    }
+    sp := self.bump()
+    e := self.unary()
+    whole := span_join(sp, e.span)
+    return Expr(kind = Unary(op, e), span = whole)
+}
+
+fn Parser.postfix(mut self) -> Expr {
+    e := self.primary()
+    while true {
+        k := self.peek()
+        if k == T.LParen {
+            self.bump()
+            Arg[] args := []
+            while true {
+                if self.eat(T.RParen) {
+                    break
+                }
+                if self.peek() == T.Ident and self.peek_n(1) == T.Assign {
+                    name := self.text_n(0)
+                    name_span := self.bump()
+                    self.bump()
+                    args.add(Arg(named = true, name = name, name_span = name_span, value = self.expr()))
+                } else {
+                    args.add(Arg(value = self.expr()))
+                }
+                if !self.eat(T.Comma) {
+                    self.expect(T.RParen, "`,` or `)`")
+                    break
+                }
+            }
+            span := span_join(e.span, self.prev_span())
+            e = Expr(kind = Call(e, args), span = span)
+        } else if k == T.Dot {
+            self.bump()
+            // `age.or(0)`: or is a word of its own, but not after a dot
+            if self.at(T.Or) {
+                nsp := self.bump()
+                span := span_join(e.span, nsp)
+                e = Expr(kind = Field(e, "or", nsp), span = span)
+            } else {
+                if self.peek() != T.Ident {
+                    self.unexpected("a name after `.`")
+                    fail("")
+                }
+                name := self.toks.text(self.pos)
+                nsp := self.bump()
+                span := span_join(e.span, nsp)
+                e = Expr(kind = Field(e, name, nsp), span = span)
+            }
+        } else if k == T.LBracket {
+            open := self.bump()
+            // xs[a:b] is xs.slice(a, b); either end can be left out
+            Expr? from := none
+            if !self.at(T.Colon) {
+                from = self.expr()
+            }
+            if self.eat(T.Colon) {
+                upto := Expr(kind = Int(2147483647), span = open)
+                if !self.at(T.RBracket) {
+                    upto = self.expr()
+                }
+                self.expect(T.RBracket, "`]`")
+                span := span_join(e.span, self.prev_span())
+                first := Expr(kind = Int(0), span = open)
+                if from != none {
+                    first = from.value
+                }
+                f := Expr(kind = Field(e, "__slice", open), span = span)
+                e = Expr(kind = Call(f, [Arg(value = first), Arg(value = upto)]), span = span)
+                continue
+            }
+            self.expect(T.RBracket, "`]`")
+            span := span_join(e.span, self.prev_span())
+            e = Expr(kind = Index(e, from.value), span = span)
+        } else {
+            break
+        }
+    }
+    return e
+}
+
+fn Parser.primary(mut self) -> Expr {
+    sp := self.span()
+    k := self.peek()
+    // (each kind makes its own value: nothing is made first to be
+    // thrown away)
+    if k == T.Ident {
+        name := self.toks.text(self.pos)
+        self.bump()
+        return Expr(kind = Ident(name), span = sp)
+    } else if k == T.Int {
+        v := self.toks.num(self.pos)
+        self.bump()
+        return Expr(kind = Int(v), span = sp)
+    } else if k == T.Float {
+        text := self.toks.text(self.pos)
+        self.bump()
+        return Expr(kind = Float(text), span = sp)
+    } else if k == T.Char {
+        c := int(self.toks.num(self.pos))
+        self.bump()
+        return Expr(kind = Char(c), span = sp)
+    } else if k == T.True {
+        self.bump()
+        return Expr(kind = Bool(true), span = sp)
+    } else if k == T.False {
+        self.bump()
+        return Expr(kind = Bool(false), span = sp)
+    } else if k == T.Str {
+        which := token_place(self.toks.str_at, self.pos)
+        first := 0
+        if which > 0 {
+            first = self.toks.piece_ends[which - 1]
+        }
+        last := self.toks.piece_ends[which]
+        self.bump()
+        StrPart[] parts := []
+        for at in first..last {
+            p := self.toks.pieces[at]
+            switch p {
+                case Text(t): parts.add(Lit(t))
+                case Code(src, off, fmt):
+                    e := self.sub_expr(src, off)
+                    if e != none {
+                        parts.add(Val(e.value, fmt))
+                    }
+            }
+        }
+        return Expr(kind = Str(parts), span = sp)
+    } else if k == T.Unsigned {
+        t := self.type_syn()
+        return Expr(kind = Type(t), span = t.span)
+    } else if k == T.LParen {
+        self.bump()
+        e := self.expr()
+        self.expect(T.RParen, "`)`")
+        return Expr(kind = e.kind, span = span_join(sp, self.prev_span()))
+    } else if k == T.LBracket {
+        self.bump()
+        Expr[] items := []
+        while !self.eat(T.RBracket) {
+            items.add(self.expr())
+            if items.len == 1 and self.at(T.For) {
+                // [x * 2 for x in xs if x > 0]
+                self.bump()
+                v := self.ident("a name for each item, like: [x * 2 for x in xs]")
+                self.expect(T.In, "`in`")
+                c := Comp(item = items[0], var = v.name, var_span = v.span)
+                c.iter = self.expr()
+                if self.eat(T.DotDot) {
+                    c.end = self.expr()
+                } else if self.eat(T.To) {
+                    c.end = self.expr()
+                    c.inclusive = true
+                }
+                if self.eat(T.If) {
+                    c.cond = self.expr()
+                }
+                self.expect(T.RBracket, "`]`")
+                return Expr(kind = ListComp(c), span = span_join(sp, self.prev_span()))
+            }
+            if !self.eat(T.Comma) {
+                self.expect(T.RBracket, "`,` or `]`")
+                break
+            }
+        }
+        return Expr(kind = List(items), span = span_join(sp, self.prev_span()))
+    } else if k == T.LBrace {
+        // {"a": 1, "b": 2}: a map ({}: an empty one)
+        self.bump()
+        Expr[] keys := []
+        Expr[] values := []
+        while true {
+            self.skip_terms()
+            if self.eat(T.RBrace) {
+                break
+            }
+            keys.add(self.expr())
+            self.expect(T.Colon, "`:` between a key and its value, like \{\"a\": 1\}")
+            values.add(self.expr())
+            self.skip_terms()
+            if !self.eat(T.Comma) {
+                self.skip_terms()
+                self.expect(T.RBrace, "`,` or `\}`")
+                break
+            }
+        }
+        return Expr(kind = MapLit(keys, values), span = span_join(sp, self.prev_span()))
+    } else {
+        self.unexpected("a value")
+        fail("")
+    }
+    return Expr(kind = ExprKind.Bool(false), span = sp)
+}
+
+// Parses the `{expr}` inside a string.
+fn Parser.sub_expr(mut self, string src, int off) -> Expr? {
+    lx := lexer_new(to_bytes(src), self.file, off)
+    lx.run()
+    for k in 0..lx.errors.len {
+        self.errors.add(lx.errors[k])
+    }
+    p := Parser(toks = lx.out, file = self.file)
+    e := try p.expr()
+    if e == none {
+        parser_stopped()
+    }
+    while p.at(T.Newline) {
+        p.bump()
+    }
+    if e != none and !p.at(T.Eof) {
+        sp := p.span()
+        got := describe(p.toks, p.pos)
+        p.error(sp, "unexpected {got} inside \{ \} in a string")
+    }
+    for d in p.errors {
+        self.errors.add(d)
+    }
+    return e
+}

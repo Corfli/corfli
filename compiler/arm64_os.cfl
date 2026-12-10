@@ -1,0 +1,872 @@
+// The ARM64 (AArch64) Linux target: the program's start, Linux system calls
+// and the ELF file. The instructions themselves are arm64.cfl's.
+//
+// Registers (fixed): rax=x0 rcx=x1 rdx=x2 rbx=x3 rsp=x28 (the emulated
+// stack; the real sp only takes kernel signal frames and short-lived
+// buffers here) rbp=x5 rsi=x6 rdi=x7 r8..r15=x8..x15. Scratch: x4, x16,
+// x17, x19..x27.
+//
+// Thread pointer: x86-64 arch_prctl(ARCH_SET_FS, p) becomes
+// `msr tpidr_el0, x` here (clone's CLONE_SETTLS sets tpidr_el0 directly),
+// so load_fs0 (reading [fs:0]) on ARM64 must be
+// `mrs x, tpidr_el0` (0xD53BD040 | x) followed by `ldr x, [x]`.
+include x86.cfl
+include image.cfl
+
+const A64_SVC := 0xD4000001
+
+// ---------- raw instruction words (private to this file) ----------
+
+fn Asm.o_w(mut self, int.long w) {
+    self.d32(w & 0xFFFFFFFF)
+}
+
+// mov xd, xm (orr xd, xzr, xm)
+fn Asm.o_mov(mut self, int d, int m) {
+    self.o_w(0xAA0003E0 | (int.long(m) << 16) | int.long(d))
+}
+
+// add xd, xn, #imm (n or d may be 31 = sp); imm 0..4095 (or a multiple of
+// 4096 below 2^24)
+fn Asm.o_addi(mut self, int d, int n, int imm) {
+    if imm >= 4096 {
+        self.o_w(0x91400000 | (int.long(imm >> 12) << 10) | (int.long(n) << 5) | int.long(d))
+        return
+    }
+    self.o_w(0x91000000 | (int.long(imm) << 10) | (int.long(n) << 5) | int.long(d))
+}
+
+fn Asm.o_subi(mut self, int d, int n, int imm) {
+    if imm >= 4096 {
+        self.o_w(0xD1400000 | (int.long(imm >> 12) << 10) | (int.long(n) << 5) | int.long(d))
+        return
+    }
+    self.o_w(0xD1000000 | (int.long(imm) << 10) | (int.long(n) << 5) | int.long(d))
+}
+
+// and xd(sp allowed), xn, #~15
+fn Asm.o_align16(mut self, int d, int n) {
+    self.o_w(0x92400000 | (60 << 16) | (59 << 10) | (int.long(n) << 5) | int.long(d))
+}
+
+// any 64-bit constant
+fn Asm.o_movi(mut self, int d, int.long v) {
+    if v < 0 and v >= -65536 {
+        // movn
+        self.o_w(0x92800000 | (((~v) & 0xFFFF) << 5) | int.long(d))
+        return
+    }
+    self.o_w(0xD2800000 | ((v & 0xFFFF) << 5) | int.long(d))
+    for hw in 1..4 {
+        part := (v >> (16 * hw)) & 0xFFFF
+        if part != 0 {
+            self.o_w(0xF2800000 | (int.long(hw) << 21) | (part << 5) | int.long(d))
+        }
+    }
+}
+
+// ldr/str xt, [xn, #off] (off a multiple of 8, 0..32760)
+fn Asm.o_ldr(mut self, int t, int n, int off) {
+    self.o_w(0xF9400000 | (int.long(off / 8) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+fn Asm.o_str(mut self, int t, int n, int off) {
+    self.o_w(0xF9000000 | (int.long(off / 8) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+// 32-bit ldr/str wt, [xn, #off] (off a multiple of 4)
+fn Asm.o_ldrw(mut self, int t, int n, int off) {
+    self.o_w(0xB9400000 | (int.long(off / 4) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+fn Asm.o_strw(mut self, int t, int n, int off) {
+    self.o_w(0xB9000000 | (int.long(off / 4) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+// ldr xt, [xn, xm, lsl #3]
+fn Asm.o_ldr_idx(mut self, int t, int n, int m) {
+    self.o_w(0xF8607800 | (int.long(m) << 16) | (int.long(n) << 5) | int.long(t))
+}
+
+// str xt, [xn, xm, lsl #3]
+fn Asm.o_str_idx(mut self, int t, int n, int m) {
+    self.o_w(0xF8207800 | (int.long(m) << 16) | (int.long(n) << 5) | int.long(t))
+}
+
+// cmp xn, #imm (outside -4095..4095 through x17)
+fn Asm.o_cmpi(mut self, int n, int imm) {
+    if imm > 4095 or imm < -4095 {
+        self.o_movi(17, int.long(imm))
+        self.o_w(0xEB00001F | (17 << 16) | (int.long(n) << 5))
+        return
+    }
+    if imm < 0 {
+        self.o_w(0xB100001F | (int.long(-imm) << 10) | (int.long(n) << 5))
+        return
+    }
+    self.o_w(0xF100001F | (int.long(imm) << 10) | (int.long(n) << 5))
+}
+
+// and xd, xn, xm / orr / eor / bic (register)
+fn Asm.o_and(mut self, int d, int n, int m) {
+    self.o_w(0x8A000000 | (int.long(m) << 16) | (int.long(n) << 5) | int.long(d))
+}
+
+fn Asm.o_orr(mut self, int d, int n, int m) {
+    self.o_w(0xAA000000 | (int.long(m) << 16) | (int.long(n) << 5) | int.long(d))
+}
+
+fn Asm.o_bic(mut self, int d, int n, int m) {
+    self.o_w(0x8A200000 | (int.long(m) << 16) | (int.long(n) << 5) | int.long(d))
+}
+
+fn Asm.o_udiv(mut self, int d, int n, int m) {
+    self.o_w(0x9AC00800 | (int.long(m) << 16) | (int.long(n) << 5) | int.long(d))
+}
+
+// msub xd, xn, xm, xa: xa - xn * xm
+fn Asm.o_msub(mut self, int d, int n, int m, int a) {
+    self.o_w(0x9B008000 | (int.long(m) << 16) | (int.long(a) << 10) | (int.long(n) << 5) | int.long(d))
+}
+
+// mul xd, xn, xm
+fn Asm.o_mul(mut self, int d, int n, int m) {
+    self.o_w(0x9B007C00 | (int.long(m) << 16) | (int.long(n) << 5) | int.long(d))
+}
+
+fn Asm.o_svc(mut self) {
+    self.o_w(A64_SVC)
+}
+
+// br xn
+fn Asm.o_br(mut self, int n) {
+    self.o_w(0xD61F0000 | (int.long(n) << 5))
+}
+
+// msr tpidr_el0, xt / mrs xt, tpidr_el0
+fn Asm.o_set_tp(mut self, int t) {
+    self.o_w(0xD51BD040 | int.long(t))
+}
+
+fn Asm.o_get_tp(mut self, int t) {
+    self.o_w(0xD53BD040 | int.long(t))
+}
+
+// ---------- branches inside this file's code (no labels: places) ----------
+
+const O_EQ := 0
+const O_NE := 1
+const O_HS := 2
+const O_LO := 3
+const O_MI := 4
+const O_PL := 5
+const O_HI := 8
+const O_LS := 9
+const O_GE := 10
+const O_LT := 11
+const O_GT := 12
+const O_LE := 13
+
+// a branch whose target is set later by o_land: b.cond
+fn Asm.o_bcc_fwd(mut self, int cc) -> int {
+    at := self.code.len
+    self.o_w(0x54000000 | int.long(cc))
+    return at
+}
+
+fn Asm.o_b_fwd(mut self) -> int {
+    at := self.code.len
+    self.o_w(0x14000000)
+    return at
+}
+
+// cbz / cbnz xt
+fn Asm.o_cbz_fwd(mut self, int t) -> int {
+    at := self.code.len
+    self.o_w(0xB4000000 | int.long(t))
+    return at
+}
+
+fn Asm.o_cbnz_fwd(mut self, int t) -> int {
+    at := self.code.len
+    self.o_w(0xB5000000 | int.long(t))
+    return at
+}
+
+// adr xd, (a place set later by o_land)
+fn Asm.o_adr_fwd(mut self, int d) -> int {
+    at := self.code.len
+    self.o_w(0x10000000 | int.long(d))
+    return at
+}
+
+fn Asm.o_word_at(self, int at) -> int.long {
+    int.long w := 0
+    for k in 0..4 {
+        w = w | (int.long(int(self.code[at + k]) & 255) << (8 * k))
+    }
+    return w
+}
+
+// The branch (or adr) at `at` goes to `to_at`.
+fn Asm.o_link(mut self, int at, int to_at) {
+    w := self.o_word_at(at)
+    int.long d := int.long(to_at - at)
+    if (w & 0x9F000000) == 0x10000000 {
+        // adr: imm21 bytes
+        w = w | ((d & 3) << 29) | (((d >> 2) & 0x7FFFF) << 5)
+    } else if (w & 0xFC000000) == 0x14000000 {
+        w = w | ((d >> 2) & 0x3FFFFFF)
+    } else {
+        w = w | (((d >> 2) & 0x7FFFF) << 5)
+    }
+    self.patch32(at, w)
+}
+
+// The branch at `at` comes here.
+fn Asm.o_land(mut self, int at) {
+    self.o_link(at, self.code.len)
+}
+
+// b.cond back to a place already emitted
+fn Asm.o_bcc_back(mut self, int cc, int to_at) {
+    at := self.o_bcc_fwd(cc)
+    self.o_link(at, to_at)
+}
+
+// ---------- the program's start ----------
+
+// The initial stack (argc, argv, envp, auxv) is laid out as on x86-64: the
+// emulated rsp starts there, and the real sp moves 1 MB down, out of the
+// way, for the kernel's signal frames.
+fn Asm.a64_entry(mut self, Mem block) {
+    self.o_addi(28, 31, 0)
+    self.o_subi(16, 28, 1 << 20)
+    self.o_align16(31, 16)
+    self.fk = AK_NONE
+}
+
+// ---------- Linux system calls ----------
+
+// x86-64 system call numbers and the asm-generic ones (AArch64) that take
+// the same arguments
+fn sys64_pairs() -> int[][] {
+    int[] from := [0, 1, 3, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 24, 25, 28, 32, 35, 39, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 59, 60, 61, 62, 63, 72, 74, 75, 76, 77, 79, 80, 81, 91, 95, 96, 97, 98, 99, 102, 104, 107, 108, 110, 157, 186, 200, 202, 204, 217, 218, 228, 229, 230, 231, 233, 234, 257, 258, 263, 264, 267, 268, 269, 270, 271, 281, 288, 290, 291, 292, 293, 302, 316, 318, 332, 435, 439]
+    int[] into := [63, 64, 57, 62, 222, 226, 215, 214, 135, 139, 29, 67, 68, 65, 66, 124, 216, 233, 23, 101, 172, 198, 203, 202, 206, 207, 211, 212, 210, 200, 201, 204, 205, 199, 208, 209, 221, 93, 260, 129, 160, 25, 82, 83, 45, 46, 17, 49, 50, 52, 166, 169, 163, 165, 179, 174, 176, 175, 177, 173, 167, 178, 130, 98, 123, 61, 96, 113, 114, 115, 94, 21, 131, 56, 34, 35, 38, 78, 53, 48, 72, 73, 22, 242, 19, 20, 24, 59, 261, 276, 278, 291, 435, 439]
+    return [from, into]
+}
+
+fn sys64_number(int n) -> int {
+    p := sys64_pairs()
+    for k, f in p[0] {
+        if f == n {
+            return p[1][k]
+        }
+    }
+    return -1
+}
+
+// An argument list entry: x86-64 argument k (0..5: rdi rsi rdx r10 r8 r9)
+// or a constant (kc(v)).
+fn kc(int v) -> int {
+    return v + 100000
+}
+
+// calls the old x86-64 calls become: [generic number, arguments...]
+fn sys64_shifted(int n) -> int[] {
+    if n == 2 {
+        // open -> openat(AT_FDCWD, ...)
+        return [56, kc(-100), 0, 1, 2]
+    }
+    if n == 21 {
+        // access -> faccessat
+        return [48, kc(-100), 0, 1, kc(0)]
+    }
+    if n == 22 {
+        // pipe -> pipe2(fds, 0)
+        return [59, 0, kc(0)]
+    }
+    if n == 33 {
+        // dup2 -> dup3(old, new, 0)
+        return [24, 0, 1, kc(0)]
+    }
+    if n == 57 or n == 58 {
+        // fork / vfork -> clone(SIGCHLD, 0, 0, 0, 0)
+        return [220, kc(17), kc(0), kc(0), kc(0), kc(0)]
+    }
+    if n == 82 {
+        // rename -> renameat2(AT_FDCWD, old, AT_FDCWD, new, 0)
+        return [276, kc(-100), 0, kc(-100), 1, kc(0)]
+    }
+    if n == 83 {
+        // mkdir -> mkdirat
+        return [34, kc(-100), 0, 1]
+    }
+    if n == 84 {
+        // rmdir -> unlinkat(AT_FDCWD, path, AT_REMOVEDIR)
+        return [35, kc(-100), 0, kc(0x200)]
+    }
+    if n == 86 {
+        // link -> linkat
+        return [37, kc(-100), 0, kc(-100), 1, kc(0)]
+    }
+    if n == 87 {
+        // unlink -> unlinkat(AT_FDCWD, path, 0)
+        return [35, kc(-100), 0, kc(0)]
+    }
+    if n == 88 {
+        // symlink -> symlinkat(target, AT_FDCWD, path)
+        return [36, 0, kc(-100), 1]
+    }
+    if n == 89 {
+        // readlink -> readlinkat
+        return [78, kc(-100), 0, 1, 2]
+    }
+    if n == 90 {
+        // chmod -> fchmodat
+        return [53, kc(-100), 0, 1]
+    }
+    if n == 92 {
+        // chown -> fchownat
+        return [54, kc(-100), 0, 1, 2, kc(0)]
+    }
+    if n == 213 {
+        // epoll_create -> epoll_create1(0)
+        return [20, kc(0)]
+    }
+    if n == 232 {
+        // epoll_wait -> epoll_pwait(..., NULL, 8)
+        return [22, 0, 1, 2, 3, kc(0), kc(8)]
+    }
+    m := sys64_number(n)
+    if m < 0 {
+        return []
+    }
+    return [m, 0, 1, 2, 3, 4, 5]
+}
+
+// every x86-64 system call a64_sys can make
+fn sys64_known() -> int[] {
+    int[] out := [4, 5, 6, 7, 13, 56, 158, 201, 262]
+    for n in 0..440 {
+        if n != 13 and n != 56 and n != 158 and n != 262 and sys64_shifted(n).len > 0 {
+            out.add(n)
+        }
+    }
+    return out
+}
+
+// the emulated registers of the x86-64 arguments, after a64_save (which
+// moved rdx and r8 to x26 and x25)
+fn a64_arg_reg(int k) -> int {
+    int[] r := [7, 6, 26, 10, 25, 9]
+    return r[k]
+}
+
+// keeps rdx rbx rbp r8 (x2 x3 x5 x8; in x26 x23 x24 x25), which the
+// argument registers overlap
+fn Asm.a64_save(mut self) {
+    self.o_mov(23, 3)
+    self.o_mov(24, 5)
+    self.o_mov(25, 8)
+    self.o_mov(26, 2)
+}
+
+fn Asm.a64_restore(mut self) {
+    self.o_mov(3, 23)
+    self.o_mov(5, 24)
+    self.o_mov(8, 25)
+    self.o_mov(2, 26)
+}
+
+// generic call: spec = [number, arguments...]; the result is in x0 (rax)
+fn Asm.a64_call(mut self, int[] spec) {
+    self.a64_save()
+    for i in 1..spec.len {
+        s := spec[i]
+        if s >= 50000 {
+            self.o_movi(i - 1, int.long(s - 100000))
+        } else {
+            self.o_mov(i - 1, a64_arg_reg(s))
+        }
+    }
+    if spec[0] == 56 {
+        self.a64_oflags()
+    }
+    self.o_movi(8, int.long(spec[0]))
+    self.o_svc()
+    self.a64_restore()
+}
+
+// open / openat flags (in x2): O_DIRECTORY, O_NOFOLLOW and O_DIRECT differ
+// (x86-64 0x10000 0x20000 0x4000 -> arm64 0x4000 0x8000 0x10000)
+fn Asm.a64_oflags(mut self) {
+    self.o_movi(17, 0x34000)
+    self.o_bic(19, 2, 17)
+    // lsr x20, x2, #2 / lsl x21, x2, #2
+    self.o_w(0xD340FC00 | (2 << 16) | (2 << 5) | 20)
+    self.o_w(0xD3400000 | (62 << 16) | (61 << 10) | (2 << 5) | 21)
+    self.o_movi(17, 0xC000)
+    self.o_and(20, 20, 17)
+    self.o_movi(17, 0x10000)
+    self.o_and(21, 21, 17)
+    self.o_orr(19, 19, 20)
+    self.o_orr(2, 19, 21)
+}
+
+// x0 = -errno
+fn Asm.a64_fail(mut self, int errno) {
+    self.o_movi(0, int.long(-errno))
+}
+
+// x86-64 system call n with its arguments in rdi rsi rdx r10 r8 r9 (x7 x6
+// x2 x10 x8 x9); the result in rax (x0). Like x86-64's syscall it may
+// change rcx and r11 (x1, x11); every other emulated register is kept.
+// sigtab: 65 * 8 bytes of zeroed memory for the signal handlers.
+fn Asm.a64_sys(mut self, int n, Mem sigtab) {
+    // (arm64.cfl's flag tracking: nothing is known after a system call)
+    self.fk = AK_NONE
+    self.a64_sys_body(n, sigtab)
+    self.fk = AK_NONE
+}
+
+fn Asm.a64_sys_body(mut self, int n, Mem sigtab) {
+    if n == 158 {
+        // arch_prctl(ARCH_SET_FS, a): tpidr_el0
+        self.o_cmpi(7, 0x1002)
+        bad := self.o_bcc_fwd(O_NE)
+        self.o_set_tp(6)
+        self.o_movi(0, 0)
+        done := self.o_b_fwd()
+        self.o_land(bad)
+        self.a64_fail(22)
+        self.o_land(done)
+        return
+    }
+    if n == 4 or n == 5 or n == 6 or n == 262 {
+        self.a64_stat(n)
+        return
+    }
+    if n == 56 {
+        self.a64_clone()
+        return
+    }
+    if n == 13 {
+        self.a64_sigaction(sigtab)
+        return
+    }
+    if n == 7 {
+        self.a64_poll()
+        return
+    }
+    if n == 201 {
+        // time(t) -> clock_gettime(CLOCK_REALTIME, buf)
+        self.a64_save()
+        self.o_subi(31, 31, 16)
+        self.o_movi(0, 0)
+        self.o_addi(1, 31, 0)
+        self.o_movi(8, 113)
+        self.o_svc()
+        self.o_ldr(0, 31, 0)
+        self.o_addi(31, 31, 16)
+        skip := self.o_cbz_fwd(7)
+        self.o_str(0, 7, 0)
+        self.o_land(skip)
+        self.a64_restore()
+        return
+    }
+    spec := sys64_shifted(n)
+    if spec.len == 0 {
+        self.a64_fail(38)
+        return
+    }
+    self.a64_call(spec)
+}
+
+// stat, fstat, lstat, newfstatat: the kernel writes the asm-generic struct
+// stat (128 bytes) into the x86-64 one's place (144), then the fields that
+// differ move: generic mode@16 nlink@20(4) uid@24 gid@28 rdev@32
+// blksize@56(4) -> x86-64 nlink@16(8) mode@24 uid@28 gid@32 rdev@40
+// blksize@56(8)
+fn Asm.a64_stat(mut self, int n) {
+    self.a64_save()
+    buf := 0
+    if n == 5 {
+        self.o_mov(0, 7)
+        self.o_mov(1, 6)
+        self.o_movi(8, 80)
+        buf = 6
+    } else if n == 262 {
+        self.o_mov(0, 7)
+        self.o_mov(1, 6)
+        self.o_mov(2, 26)
+        self.o_mov(3, 10)
+        self.o_movi(8, 79)
+        buf = 26
+    } else {
+        self.o_movi(0, -100)
+        self.o_mov(1, 7)
+        self.o_mov(2, 6)
+        if n == 6 {
+            self.o_movi(3, 0x100)
+        } else {
+            self.o_movi(3, 0)
+        }
+        self.o_movi(8, 79)
+        buf = 6
+    }
+    self.o_svc()
+    done := self.o_cbnz_fwd(0)
+    self.o_mov(16, buf)
+    // w17 mode, w19 nlink, w20 uid, w21 gid, x22 rdev, w27 blksize
+    self.o_ldrw(17, 16, 16)
+    self.o_ldrw(19, 16, 20)
+    self.o_ldrw(20, 16, 24)
+    self.o_ldrw(21, 16, 28)
+    self.o_ldr(22, 16, 32)
+    self.o_ldrw(27, 16, 56)
+    self.o_str(19, 16, 16)
+    self.o_strw(17, 16, 24)
+    self.o_strw(20, 16, 28)
+    self.o_strw(21, 16, 32)
+    self.o_strw(31, 16, 36)
+    self.o_str(22, 16, 40)
+    self.o_str(27, 16, 56)
+    self.o_land(done)
+    self.a64_restore()
+}
+
+// poll(fds, n, ms) -> ppoll(fds, n, ms < 0 ? NULL : &timespec, NULL, 8)
+fn Asm.a64_poll(mut self) {
+    self.a64_save()
+    self.o_subi(31, 31, 16)
+    self.o_mov(0, 7)
+    self.o_mov(1, 6)
+    self.o_movi(2, 0)
+    // (32-bit timeout, sign-extended: sxtw x16, w26)
+    self.o_w(0x93407C00 | (26 << 5) | 16)
+    self.o_cmpi(16, 0)
+    neg := self.o_bcc_fwd(O_LT)
+    self.o_movi(17, 1000)
+    self.o_udiv(19, 16, 17)
+    self.o_msub(20, 19, 17, 16)
+    self.o_movi(17, 1000000)
+    self.o_mul(20, 20, 17)
+    self.o_str(19, 31, 0)
+    self.o_str(20, 31, 8)
+    self.o_addi(2, 31, 0)
+    self.o_land(neg)
+    self.o_movi(3, 0)
+    self.o_movi(4, 8)
+    self.o_movi(8, 73)
+    self.o_svc()
+    self.o_addi(31, 31, 16)
+    self.a64_restore()
+}
+
+// clone(flags, stack, parent_tid, child_tid, tls) -> the generic order
+// (flags, stack, parent_tid, tls, child_tid). With a new stack the child's
+// emulated rsp becomes it (the kernel set its sp) and its real sp moves
+// 256 KB below.
+fn Asm.a64_clone(mut self) {
+    self.a64_save()
+    self.o_mov(0, 7)
+    self.o_mov(1, 6)
+    self.o_mov(2, 26)
+    self.o_mov(3, 25)
+    self.o_mov(4, 10)
+    self.o_movi(8, 220)
+    self.o_svc()
+    parent := self.o_cbnz_fwd(0)
+    same := self.o_cbz_fwd(6)
+    self.o_addi(28, 31, 0)
+    self.o_subi(16, 28, 256 << 10)
+    self.o_align16(31, 16)
+    // the new thread's x87 state (soft87.cfl): the top 512 bytes
+    self.o_subi(28, 28, 512)
+    self.o_addi(27, 28, 0)
+    self.o_land(parent)
+    self.o_land(same)
+    self.a64_restore()
+}
+
+// rt_sigaction(sig, act, old, 8): the struct is x86-64's (handler, flags,
+// restorer, mask); the handler is replaced by a trampoline that calls it
+// the x86-64 way (rdi rsi rdx = signal, info, context; a return address on
+// the emulated stack, which starts below the signal frame), and every
+// handler runs on the signal stack (SA_ONSTACK) when there is one.
+// SA_RESTORER and the restorer are dropped: returning goes through
+// rt_sigreturn from the trampoline.
+fn Asm.a64_sigaction(mut self, Mem sigtab) {
+    over := self.o_b_fwd()
+    // the trampoline: x0 signal, x1 info, x2 context, sp the frame
+    tramp := self.code.len
+    self.o_mov(7, 0)
+    self.o_mov(6, 1)
+    self.a_lea(11, sigtab)
+    self.o_ldr_idx(16, 11, 0)
+    self.o_subi(28, 31, 64)
+    self.o_align16(28, 28)
+    back := self.o_adr_fwd(17)
+    self.o_subi(28, 28, 8)
+    self.o_str(17, 28, 0)
+    self.o_br(16)
+    self.o_land(back)
+    self.o_movi(8, 139)
+    self.o_svc()
+    self.o_land(over)
+    // the call
+    self.a64_save()
+    self.o_subi(31, 31, 32)
+    self.o_movi(1, 0)
+    none := self.o_cbz_fwd(6)
+    self.o_ldr(16, 6, 0)
+    // SIG_DFL (0) and SIG_IGN (1) stay
+    self.o_cmpi(16, 1)
+    plain := self.o_bcc_fwd(O_LS)
+    // keep the handler for the trampoline (sig & 63)
+    self.a_lea(11, sigtab)
+    self.o_ldr(16, 6, 0)
+    self.o_w(0x92401400 | (7 << 5) | 17)
+    self.o_str_idx(16, 11, 17)
+    tr := self.o_adr_fwd(16)
+    self.o_link(tr, tramp)
+    self.o_land(plain)
+    self.o_str(16, 31, 0)
+    self.o_ldr(16, 6, 8)
+    self.o_movi(17, 0x04000000)
+    self.o_bic(16, 16, 17)
+    self.o_movi(17, 0x08000000)
+    self.o_orr(16, 16, 17)
+    self.o_str(16, 31, 8)
+    self.o_str(31, 31, 16)
+    self.o_ldr(16, 6, 24)
+    self.o_str(16, 31, 24)
+    self.o_addi(1, 31, 0)
+    self.o_land(none)
+    self.o_mov(0, 7)
+    self.o_mov(2, 26)
+    self.o_mov(3, 10)
+    self.o_movi(8, 134)
+    self.o_svc()
+    self.o_addi(31, 31, 32)
+    self.a64_restore()
+}
+
+// system call rax (made at run time), arguments as for a64_sys
+fn Asm.a64_sys_dyn(mut self, int[] ns, Mem sigtab) {
+    int[] ends := []
+    for n in ns {
+        self.o_cmpi(0, n)
+        next := self.o_bcc_fwd(O_NE)
+        self.a64_sys(n, sigtab)
+        ends.add(self.o_b_fwd())
+        self.o_land(next)
+    }
+    self.a64_fail(38)
+    for e in ends {
+        self.o_land(e)
+    }
+    self.fk = AK_NONE
+}
+
+// ---------- the ELF file ----------
+
+const A64_PAGE := 0x10000
+
+// An AArch64 Linux executable, loaded at ELF_BASE, segments on 64 KB lines
+// (kernels with 4, 16 or 64 KB pages all load it).
+fn elf_a64_write(mut Asm a, int entry_label, int bss) -> byte[] {
+    // data on a 16-byte line after the code
+    while a.code.len % 16 != 0 {
+        a.o_w(0xD4200000)
+    }
+    has_bss := bss > 0
+    nph := 2
+    if has_bss {
+        nph = 3
+    }
+    hdr := (64 + 56 * nph + 15) & ~15
+    code_len := a.code.len
+    file_end := hdr + code_len + a.data.len
+    code_vaddr := ELF_BASE + hdr
+    bss_vaddr := (ELF_BASE + file_end + A64_PAGE - 1) & ~(A64_PAGE - 1)
+    a.base = int.long(code_vaddr)
+    a.finish(code_len, [], bss_vaddr - code_vaddr)
+    entry := code_vaddr + a.labels[entry_label]
+    byte[] o := [byte(0x7F), byte(69), byte(76), byte(70), byte(2), byte(1), byte(1)]
+    pad_to(o, 16)
+    // executable, AArch64
+    put16(o, 2)
+    put16(o, 183)
+    put32(o, 1)
+    put64(o, entry)
+    put64(o, 64)
+    put64(o, 0)
+    put32(o, 0)
+    put16(o, 64)
+    put16(o, 56)
+    put16(o, nph)
+    put16(o, 64)
+    put16(o, 0)
+    put16(o, 0)
+    phdr(o, 1, 5, 0, ELF_BASE, file_end, file_end, A64_PAGE)
+    if has_bss {
+        phdr(o, 1, 6, 0, bss_vaddr, 0, bss, A64_PAGE)
+    }
+    phdr(o, 0x6474E551, 6, 0, 0, 0, 0, 16)
+    pad_to(o, hdr)
+    o.extend(a.code)
+    o.extend(a.data)
+    return o
+}
+
+// ---------- Windows on ARM64 ----------
+//
+// x18 is Windows' (the thread's TEB) and is never touched. The program
+// keeps running on x28 as on Linux, on the thread's own stack: x28 starts
+// at sp, and each Windows call puts sp just below x28 (Windows code runs on
+// sp). The program's code is Win64 code: a call gives the arguments in rcx
+// rdx r8 r9 (x1 x2 x8 x9) and above 32 bytes at [rsp + 32]; Windows takes
+// x0..x7, then the stack. Win64 keeps rbx rbp rsi rdi r12..r15 and
+// xmm6..xmm15 across a call, which ARM64's convention doesn't (x3 x5..x7,
+// x12..x15, v6..v15 here), so a call saves and restores them.
+
+fn Asm.a64_win_entry(mut self) {
+    self.o_addi(28, 31, 0)
+    self.fk = AK_NONE
+}
+
+// str/ldr qt, [xn, #off] (off a multiple of 16)
+fn Asm.o_strq(mut self, int t, int n, int off) {
+    self.o_w(0x3D800000 | (int.long(off / 16) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+fn Asm.o_ldrq(mut self, int t, int n, int off) {
+    self.o_w(0x3DC00000 | (int.long(off / 16) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+// stp/ldp xt, xt2, [xn, #off]
+fn Asm.o_stp(mut self, int t, int t2, int n, int off) {
+    self.o_w(0xA9000000 | (int.long(off / 8) << 15) | (int.long(t2) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+fn Asm.o_ldp(mut self, int t, int t2, int n, int off) {
+    self.o_w(0xA9400000 | (int.long(off / 8) << 15) | (int.long(t2) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+// str/ldr dt, [xn, #off]
+fn Asm.o_strd(mut self, int t, int n, int off) {
+    self.o_w(0xFD000000 | (int.long(off / 8) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+fn Asm.o_ldrd(mut self, int t, int n, int off) {
+    self.o_w(0xFD400000 | (int.long(off / 8) << 10) | (int.long(n) << 5) | int.long(t))
+}
+
+const A64_WIN_SAVE := 224
+
+fn Asm.a_call_import(mut self, string name) {
+    n := self.win_n - 1
+    self.win_n = 0
+    if n < 0 {
+        n = win32_args(name)
+    }
+    if n < 0 {
+        n = 8
+    }
+    t := self.import_fn(name)
+    extra := max(n - 8, 0)
+    args := (8 * extra + 15) & ~15
+    // what Win64 keeps, below x28
+    self.o_subi(16, 28, A64_WIN_SAVE)
+    self.o_align16(16, 16)
+    int[] keep := [3, 5, 6, 7, 12, 13, 14, 15]
+    for k, r in keep {
+        self.o_str(r, 16, 8 * k)
+    }
+    for k in 0..10 {
+        self.o_strq(6 + k, 16, 64 + 16 * k)
+    }
+    // Windows' stack below that: arguments 9 and up
+    self.o_subi(31, 16, args)
+    for k in 0..extra {
+        self.o_ldr(17, 28, 32 + 8 * (k + 4))
+        self.o_str(17, 31, 8 * k)
+    }
+    self.o_mov(0, 1)
+    self.o_mov(1, 2)
+    self.o_mov(2, 8)
+    self.o_mov(3, 9)
+    for k in 0..min(4, max(n - 4, 0)) {
+        self.o_ldr(4 + k, 28, 32 + 8 * k)
+    }
+    // blr [the import's slot]
+    self.a_adr(16, TG_IMPORT, int.long(t), 0)
+    self.o_ldr(16, 16, 0)
+    self.o_w(0xD63F0000 | (16 << 5))
+    // (sp is kept by the callee)
+    self.o_addi(16, 31, args)
+    for k, r in keep {
+        self.o_ldr(r, 16, 8 * k)
+    }
+    for k in 0..10 {
+        self.o_ldrq(6 + k, 16, 64 + 16 * k)
+    }
+    self.fk = AK_NONE
+}
+
+// r = TEB[disp], r = TEB->TlsSlots[idx] (0x1480, as on x64)
+fn Asm.a_load_gs(mut self, int r, int disp) {
+    self.o_ldr(int(ar(r)), 18, disp)
+}
+
+fn Asm.a_load_gs_slot(mut self, int r, int idx) {
+    // add x16, x18, x(idx), lsl #3; ldr xr, [x16, #0x1480]
+    self.o_w(0x8B000000 | (ar(idx) << 16) | (3 << 10) | (18 << 5) | 16)
+    self.o_ldr(int(ar(r)), 16, 0x1480)
+}
+
+// The thunks Windows calls (win_callback): ARM64's convention outside
+// (x0..x3 the arguments, x19..x30 and d8..d15 kept), the program's inside:
+// a stack on x28, this thread's x87 state at x27 (on the thread's stack),
+// rcx rdx r8 r9 the arguments, rax the result.
+fn Asm.a64_cb_thunks(mut self) {
+    for k, t in self.cb_from {
+        if self.labels[t] < 0 {
+            self.a64_cb_thunk(t, self.cb_to[k])
+        }
+    }
+}
+
+fn Asm.a64_cb_thunk(mut self, int t, int l) {
+    self.bind(t)
+    self.o_subi(31, 31, 160)
+    for k in 0..6 {
+        self.o_stp(19 + 2 * k, 20 + 2 * k, 31, 16 * k)
+    }
+    for k in 0..8 {
+        self.o_strd(8 + k, 31, 96 + 8 * k)
+    }
+    self.o_subi(31, 31, 512)
+    self.o_addi(27, 31, 0)
+    // (the return address goes below the 32 bytes of shadow space)
+    self.o_subi(28, 31, 32)
+    self.o_mov(9, 3)
+    self.o_mov(8, 2)
+    self.o_mov(2, 1)
+    self.o_mov(1, 0)
+    self.fk = AK_NONE
+    self.a_call(l)
+    // (Windows calls inside moved sp)
+    self.o_addi(31, 27, 512)
+    for k in 0..6 {
+        self.o_ldp(19 + 2 * k, 20 + 2 * k, 31, 16 * k)
+    }
+    for k in 0..8 {
+        self.o_ldrd(8 + k, 31, 96 + 8 * k)
+    }
+    self.o_addi(31, 31, 160)
+    self.o_w(0xD65F03C0)
+    self.fk = AK_NONE
+}

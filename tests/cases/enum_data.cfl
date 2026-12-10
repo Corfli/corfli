@@ -1,0 +1,90 @@
+enum Expr {
+    Num(int)
+    Add(Expr, Expr)
+    Mul(Expr, Expr)
+    Neg(Expr)
+    Var(string)
+    Call(string, Expr[])
+    Nothing
+}
+
+fn eval(Expr e) -> int {
+    switch e {
+        case Num(n): return n
+        case Add(a, b): return eval(a) + eval(b)
+        case Mul(a, b): return eval(a) * eval(b)
+        case Neg(x): return -eval(x)
+        case Var(name): return name.len
+        case Call(name, args):
+            total := 0
+            for a in args {
+                total += eval(a)
+            }
+            return total
+        case Nothing: return 0
+    }
+}
+
+fn show(Expr e) -> string {
+    switch e {
+        case Num(n): return "{n}"
+        case Add(a, b): return "({show(a)} + {show(b)})"
+        case Mul(a, b): return "({show(a)} * {show(b)})"
+        case Neg(x): return "-{show(x)}"
+        case Var(name): return name
+        case Call(name, args): return "{name}({[show(a) for a in args].join(", ")})"
+        default: return "nothing"
+    }
+}
+
+e := Add(Num(2), Mul(Num(3), Neg(Var("abcd"))))
+print(show(e), "=", eval(e))
+c := Call("sum", [Num(1), e, Expr.Nothing, Expr.Num(10)])
+print(show(c), "=", eval(c))
+Expr[] list := [Num(1), Nothing, Var("x")]
+for x in list {
+    switch x {
+        case Num, Var: print("leaf", show(x))
+        case Nothing: print("nothing")
+        default: print("other")
+    }
+}
+print(e == e, Num(1) == Num(1), Num(1) == Num(2), list[1] == Expr.Nothing)
+// changing through a switch
+struct Holder { Expr e; int count }
+h := Holder(e = Num(5))
+switch h.e {
+    case Num(n):
+        h.e = Num(n + 1)
+        print(n, eval(h.e))
+    default: print("?")
+}
+// deep
+deep := Num(0)
+for i in 0..2000 {
+    deep = Add(deep, Num(i))
+}
+print(eval(deep))
+// printing
+enum Shape {
+    Dot
+    Circle(double)
+    Label(string, int)
+    Group(Shape[])
+    Framed(Shape)
+}
+struct Card { Shape s; int n }
+sh := Label("hi", 3)
+print(sh, Shape.Dot, Circle(1.5), Framed(sh), Group([sh, Shape.Dot]), Card(s = sh, n = 2))
+fn Shape.area(self) -> double {
+    switch self {
+        case Circle(r): return 3.0 * r * r
+        case Group(parts):
+            t := 0.0
+            for p in parts { t += p.area() }
+            return t
+        case Framed(inner): return inner.area()
+        default: return 0.0
+    }
+}
+print(Group([Circle(1.0), Framed(Circle(2.0)), Shape.Dot]).area())

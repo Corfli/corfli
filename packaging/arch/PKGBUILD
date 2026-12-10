@@ -1,0 +1,37 @@
+# Arch Linux package for Corfli, built from this repository.
+#   cd packaging/arch && makepkg -f
+#   sudo pacman -U corfli-*.pkg.tar.zst
+#
+# corfli is written in Corfli: tools/bootstrap.sh builds it with a corfli
+# that already works (the installed one, or the newest from the site) and
+# checks that it then builds itself the same way twice. The program it makes
+# needs nothing else on the system: no libc, no other library.
+pkgname=corfli
+pkgver=0.0.5
+pkgrel=1
+pkgdesc="Compiler and build tool for the Corfli programming language"
+arch=('x86_64')
+license=('unknown')
+depends=()
+makedepends=('curl')
+checkdepends=('python')
+# (its own ELF file, with no sections for strip to work on)
+options=('!debug' '!strip')
+
+_root="$(realpath "$startdir/../..")"
+
+build() {
+  cd "$_root"
+  sh tools/bootstrap.sh
+}
+
+check() {
+  cd "$_root"
+  python3 tests/run.py target/corfli
+}
+
+package() {
+  cd "$_root"
+  install -Dm755 target/corfli "$pkgdir/usr/bin/corfli"
+  install -Dm644 docs/*.md -t "$pkgdir/usr/share/doc/corfli/"
+}

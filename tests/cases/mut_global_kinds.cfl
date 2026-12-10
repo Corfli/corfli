@@ -1,0 +1,106 @@
+// globals of each kind passed as mut while the callee (or what it calls)
+// also reads and writes them directly
+enum Color { Red, Green, Blue }
+struct Doc {
+    string text
+    int n
+}
+int gi := 1
+int.long gl := 10
+double gf := 1.5
+bool gb := false
+string gs := "s"
+int[] glist := [1]
+Doc gd := Doc(text = "d")
+Color gc := Color.Red
+
+fn peek() -> string {
+    return "{gi} {gl} {gf} {gb} {gs} {glist} {gd.text} {gd.n} {gc}"
+}
+
+fn touch() {
+    gi += 100
+    gl += 1000
+    gf += 0.25
+    gb = !gb
+    gs += "T"
+    glist.add(7)
+    gd = Doc(text = "new", n = 50)
+    gc = Color.Blue
+}
+
+fn ints(mut int x) {
+    x = 5
+    print("in", gi)
+    touch()
+    print("after touch", x)
+    x += 1
+}
+fn longs(mut int.long x) {
+    x = 5
+    print("in", gl)
+    touch()
+    x += 1
+}
+fn floats(mut double x) {
+    x = 2.5
+    print("in", gf)
+    touch()
+    x += 1.0
+}
+fn bools(mut bool x) {
+    x = true
+    print("in", gb)
+    touch()
+    x = !x
+}
+fn strs(mut string x) {
+    x += "a"
+    print("in", gs)
+    touch()
+    x += "b"
+}
+fn lists(mut int[] x) {
+    x.add(2)
+    print("in", glist)
+    touch()
+    x.add(3)
+}
+fn docs(mut Doc x) {
+    x.n += 1
+    print("in", gd.n)
+    touch()
+    x.n += 1
+    x.text += "!"
+}
+fn docs2(mut Doc x) {
+    x = Doc(text = "whole", n = 9)
+    print("in", gd.text)
+    touch()
+    x.n += 1
+}
+fn colors(mut Color x) {
+    x = Color.Green
+    print("in", gc)
+    touch()
+    print("after", x)
+}
+
+ints(gi)
+print(peek())
+longs(gl)
+print(peek())
+floats(gf)
+print(peek())
+bools(gb)
+print(peek())
+strs(gs)
+print(peek())
+lists(glist)
+print(peek())
+docs(gd)
+print(peek())
+docs2(gd)
+print(peek())
+colors(gc)
+print(peek())

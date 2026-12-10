@@ -1,0 +1,39 @@
+struct timer {
+    int.long ns
+    double us
+    double ms
+    double s
+    string output
+    int.long started
+    bool running
+}
+
+fn timer.start(mut self) {
+    self.running = true
+    self.started = clock()
+}
+
+fn timer.stop(mut self) {
+    now := clock()
+    if self.running {
+        self.ns = now - self.started
+        self.running = false
+    }
+    self.us = double(self.ns) / 1000.0
+    self.ms = double(self.ns) / 1000000.0
+    self.s = double(self.ns) / 1000000000.0
+    self.output = __timer_text(self.ns)
+}
+
+fn __timer_text(int.long ns) -> string {
+    if ns < 1000 {
+        return "{ns} ns"
+    }
+    if ns < 1000000 {
+        return "{double(ns) / 1000.0:.3} µs"
+    }
+    if ns < 1000000000 {
+        return "{double(ns) / 1000000.0:.3} ms"
+    }
+    return "{double(ns) / 1000000000.0:.3} s"
+}

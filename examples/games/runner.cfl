@@ -1,0 +1,125 @@
+// Runner: jump the crates. Space (or up, or a click) jumps, and jumps
+// once more in the air. It speeds up; space starts over.
+include modules/corgame
+
+struct Crate {
+    double x
+    int w
+    int h
+}
+
+g := game_open(320, 180, "Runner", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+const FLOOR := 150
+
+Crate[] crates := []
+y := 134.0
+vy := 0.0
+jumps := 0
+alive := true
+far := 0.0
+best := 0.0
+speed := 130.0
+gap := 0.0
+
+fn reset() {
+    crates.clear()
+    y = 134.0
+    vy = 0.0
+    jumps = 0
+    alive = true
+    far = 0.0
+    speed = 130.0
+    gap = 200.0
+}
+reset()
+
+while g.running() {
+    jump := g.pressed("space") or g.pressed("up") or g.pressed("w") or g.clicked
+    if !alive and jump {
+        reset()
+        jump = false
+    }
+    if alive {
+        if jump and jumps < 2 {
+            vy = -250.0
+            if jumps == 1 {
+                vy = -210.0
+            }
+            jumps++
+        }
+        vy += 760 * g.dt
+        y += vy * g.dt
+        if y >= 134 {
+            y = 134.0
+            vy = 0.0
+            jumps = 0
+        }
+        speed = min(330.0, speed + 4 * g.dt)
+        far += speed * g.dt
+        best = max(best, far)
+        gap -= speed * g.dt
+        if gap <= 0 {
+            // the next one comes after room enough to land and jump
+            gap = double(random(int(speed * 0.75), int(speed * 1.5)))
+            crates.add(Crate(x = 330.0, w = random(10, 22), h = random(10, 30)))
+        }
+        n := 0
+        while n < crates.len {
+            crates[n].x -= speed * g.dt
+            c := crates[n]
+            if c.x < 52 and c.x + c.w > 42 and y + 16 > FLOOR - c.h {
+                alive = false
+            }
+            if c.x < -30 {
+                crates.remove(n)
+            } else {
+                n++
+            }
+        }
+    }
+
+    g.fill(rgb(28, 30, 48))
+    g.circle(260, 36, 14, rgb(240, 232, 200))
+    // far hills go by slowly, near ones faster
+    for k in 0..6 {
+        hx := k * 90 - int(far * 0.12) % 90
+        g.triangle(hx - 60, FLOOR, hx, 92, hx + 60, FLOOR, rgb(44, 48, 74))
+    }
+    for k in 0..9 {
+        hx := k * 50 - int(far * 0.35) % 50
+        g.triangle(hx - 30, FLOOR, hx, 122, hx + 30, FLOOR, rgb(58, 64, 96))
+    }
+    g.rect(0, FLOOR, 320, 30, rgb(70, 62, 60))
+    g.rect(0, FLOOR, 320, 2, rgb(150, 132, 110))
+    for k in 0..12 {
+        g.rect(k * 32 - int(far) % 32, FLOOR + 10, 10, 2, rgb(96, 86, 80))
+    }
+    for c in crates {
+        g.rect(int(c.x), FLOOR - c.h, c.w, c.h, rgb(190, 130, 70))
+        g.box(int(c.x), FLOOR - c.h, c.w, c.h, rgb(110, 70, 40))
+        g.line(int(c.x), FLOOR - c.h, int(c.x) + c.w - 1, FLOOR - 1, rgb(110, 70, 40))
+    }
+    py := int(y)
+    g.rect(42, py, 10, 12, rgb(250, 210, 90))
+    g.rect(49, py + 2, 2, 2, rgb(30, 30, 40))
+    if alive and jumps == 0 and int(far) / 12 % 2 == 0 {
+        g.rect(43, py + 12, 3, 4, rgb(250, 210, 90))
+        g.rect(49, py + 12, 3, 2, rgb(250, 210, 90))
+    } else {
+        g.rect(43, py + 12, 3, 2, rgb(250, 210, 90))
+        g.rect(49, py + 12, 3, 4, rgb(250, 210, 90))
+    }
+    g.text("{int(far) / 10} m", 4, 3, rgb(235, 235, 245))
+    g.text("best {int(best) / 10}", 240, 3, rgb(140, 145, 175))
+    if !alive {
+        g.text("bonk!", 160 - text_width("bonk!", 3) / 2, 50, rgb(255, 255, 255), 3)
+        g.text("space: again", 124, 90, rgb(160, 165, 190))
+    }
+    g.show()
+    g.tick(60)
+}

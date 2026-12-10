@@ -1,0 +1,1199 @@
+fn __sum_i(int xs) {
+    int.long t := 0
+    for x in xs { t += x }
+    return t
+}
+fn __sum_u(int xs) {
+    unsigned int.long t := 0
+    for x in xs { t += x }
+    return t
+}
+fn __sum_d(int xs) {
+    t := 0.0
+    for x in xs { t += x }
+    return t
+}
+fn __min(int xs) {
+    best := xs[0]
+    for x in xs {
+        if x < best { best = x }
+    }
+    return best
+}
+fn __max(int xs) {
+    best := xs[0]
+    for x in xs {
+        if x > best { best = x }
+    }
+    return best
+}
+fn __count(int xs, int v) {
+    n := 0
+    for x in xs {
+        if x == v { n++ }
+    }
+    return n
+}
+fn __sorted(int xs) {
+    out := xs.slice(0, xs.len)
+    out.sort()
+    return out
+}
+fn __reversed(int xs) {
+    out := xs.slice(0, xs.len)
+    out.reverse()
+    return out
+}
+fn __concat(int xs, int ys) {
+    out := xs.slice(0, xs.len)
+    for y in ys { out.add(y) }
+    return out
+}
+fn __delete(mut int xs, int v) {
+    i := xs.find(v)
+    if i < 0 { return false }
+    gone := xs.remove(i)
+    return true
+}
+fn __map_clear(mut int m) {
+ m.keys.clear()
+ m.values.clear()
+ m.slots.clear()
+ m.gone.clear()
+ m.dead = 0
+}
+fn __map_len(int m) {
+ return m.keys.len - m.dead
+}
+fn __map_keys(int m) {
+ if m.dead == 0 { return m.keys }
+ out := m.keys.slice(0, 0)
+ for i, k in m.keys {
+  if m.gone[i] == 0 { out.add(k) }
+ }
+ return out
+}
+// m.values[i] or m.keys[i] as a place to change: i counts the keys that are
+// left (like m.find gives it), this is where that one is kept
+fn __map_raw(int m, int.long i) {
+ if m.dead == 0 or i < 0 { return i }
+ int.long n := 0
+ for j in 0..m.keys.len {
+  if m.gone[j] == 0 {
+   if n == i { return int.long(j) }
+   n++
+  }
+ }
+ return int.long(m.keys.len)
+}
+fn __map_values(int m) {
+ if m.dead == 0 { return m.values }
+ out := m.values.slice(0, 0)
+ for i, v in m.values {
+  if m.gone[i] == 0 { out.add(v) }
+ }
+ return out
+}
+fn __map_find_s(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx > 0 and m.dead > 0 {
+  // where it is among the keys that are left, as m.keys shows them
+  at = 0
+  for i in 0..idx {
+   if m.gone[i] == 0 { at++ }
+  }
+  idx = at
+ }
+ return idx
+}
+fn __map_has_s(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ return idx >= 0
+}
+fn __map_at_s(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { fail("this map has no key {k}") }
+ return m.values[idx]
+}
+fn __map_idx_s(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { fail("this map has no key {k}") }
+ return idx
+}
+fn __map_get_s(int m, int k, int d) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { return d }
+ return m.values[idx]
+}
+fn __map_set_s(mut int m, int k, int v) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  m.values[idx] = v
+ } else {
+  m.keys.add(k)
+  m.values.add(v)
+  if m.dead > 0 { m.gone.add(0) }
+  if m.keys.len * 4 > n {
+   if n == 0 {
+    h = __hash(k)
+    t = int(h & 2147483647)
+   }
+   moved := m.dead > 0
+   re := [0].repeat(0)
+   if moved {
+    // the removed keys go: re[i] = key i's new index + 1
+    re = [0].repeat(m.keys.len)
+    j := 0
+    for i in 0..m.keys.len {
+     if m.gone[i] == 0 {
+      if j != i {
+       m.keys[j] = m.keys[i]
+       m.values[j] = m.values[i]
+      }
+      j++
+      re[i] = j
+     }
+    }
+    while m.keys.len > j {
+     m.keys.pop()
+     m.values.pop()
+    }
+    m.gone.clear()
+    m.dead = 0
+   }
+   // a bigger table, filled from the old pairs: no key is hashed again
+   nn := 16
+   while m.keys.len * 4 > nn { nn = nn * 2 }
+   ns := [0].repeat(nn)
+   i := 0
+   while i < n {
+    s = m.slots[i]
+    if s != 0 {
+     if moved { s = re[s - 1] }
+     u := m.slots[i + 1]
+     at = (u & ((nn >> 1) - 1)) << 1
+     while ns[at] != 0 { at = (at + 2) & (nn - 1) }
+     ns[at] = s
+     ns[at + 1] = u
+    }
+    i += 2
+   }
+   at = (t & ((nn >> 1) - 1)) << 1
+   while ns[at] != 0 { at = (at + 2) & (nn - 1) }
+   ns[at] = m.keys.len
+   ns[at + 1] = t
+   m.slots = ns
+  } else {
+   m.slots[at] = m.keys.len
+   m.slots[at + 1] = t
+  }
+ }
+}
+fn __map_from_s(int ks, int vs, int m0) {
+ m := m0
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ for q, k in ks {
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  m.values[idx] = vs[q]
+ } else {
+  m.keys.add(k)
+  m.values.add(vs[q])
+  if m.dead > 0 { m.gone.add(0) }
+  if m.keys.len * 4 > n {
+   if n == 0 {
+    h = __hash(k)
+    t = int(h & 2147483647)
+   }
+   moved := m.dead > 0
+   re := [0].repeat(0)
+   if moved {
+    // the removed keys go: re[i] = key i's new index + 1
+    re = [0].repeat(m.keys.len)
+    j := 0
+    for i in 0..m.keys.len {
+     if m.gone[i] == 0 {
+      if j != i {
+       m.keys[j] = m.keys[i]
+       m.values[j] = m.values[i]
+      }
+      j++
+      re[i] = j
+     }
+    }
+    while m.keys.len > j {
+     m.keys.pop()
+     m.values.pop()
+    }
+    m.gone.clear()
+    m.dead = 0
+   }
+   // a bigger table, filled from the old pairs: no key is hashed again
+   nn := 16
+   while m.keys.len * 4 > nn { nn = nn * 2 }
+   ns := [0].repeat(nn)
+   i := 0
+   while i < n {
+    s = m.slots[i]
+    if s != 0 {
+     if moved { s = re[s - 1] }
+     u := m.slots[i + 1]
+     at = (u & ((nn >> 1) - 1)) << 1
+     while ns[at] != 0 { at = (at + 2) & (nn - 1) }
+     ns[at] = s
+     ns[at + 1] = u
+    }
+    i += 2
+   }
+   at = (t & ((nn >> 1) - 1)) << 1
+   while ns[at] != 0 { at = (at + 2) & (nn - 1) }
+   ns[at] = m.keys.len
+   ns[at + 1] = t
+   m.slots = ns
+  } else {
+   m.slots[at] = m.keys.len
+   m.slots[at + 1] = t
+  }
+ }
+ }
+ return m
+}
+fn __map_remove_s(mut int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  i := at
+  j := at
+  while true {
+   j = (j + 2) & (n - 1)
+   s = m.slots[j]
+   if s == 0 { break }
+   r := (m.slots[j + 1] & ((n >> 1) - 1)) << 1
+   if (j > i and (r <= i or r > j)) or (j < i and r <= i and r > j) {
+    m.slots[i] = s
+    m.slots[i + 1] = m.slots[j + 1]
+    i = j
+   }
+  }
+  m.slots[i] = 0
+  if idx == m.keys.len - 1 {
+   m.keys.pop()
+   m.values.pop()
+   if m.dead > 0 { m.gone.pop() }
+  } else {
+   if m.dead == 0 { m.gone = [0].repeat(m.keys.len) }
+   m.gone[idx] = 1
+   m.dead += 1
+  }
+ }
+}
+fn __map_eq_s(int o, int m) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ t := 0
+ if o.keys.len - o.dead != m.keys.len - m.dead { return false }
+ for q, k in o.keys {
+  if o.dead > 0 and o.gone[q] != 0 { continue }
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = __hash(k)
+  t = int(h & 2147483647)
+  at = (t & ((n >> 1) - 1)) << 1
+  s = m.slots[at]
+  while s != 0 {
+   if m.slots[at + 1] == t and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 2) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+  if idx < 0 { return false }
+  if m.values[idx] != o.values[q] { return false }
+ }
+ return true
+}
+fn __map_find_i(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx > 0 and m.dead > 0 {
+  // where it is among the keys that are left, as m.keys shows them
+  at = 0
+  for i in 0..idx {
+   if m.gone[i] == 0 { at++ }
+  }
+  idx = at
+ }
+ return idx
+}
+fn __map_has_i(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ return idx >= 0
+}
+fn __map_at_i(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { fail("this map has no key {k}") }
+ return m.values[idx]
+}
+fn __map_idx_i(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { fail("this map has no key {k}") }
+ return idx
+}
+fn __map_get_i(int m, int k, int d) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { return d }
+ return m.values[idx]
+}
+fn __map_set_i(mut int m, int k, int v) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  m.values[idx] = v
+ } else {
+  m.keys.add(k)
+  m.values.add(v)
+  if m.dead > 0 { m.gone.add(0) }
+  if m.keys.len * 2 > n {
+   if m.dead > 0 {
+   j := 0
+   for i in 0..m.keys.len {
+    if m.gone[i] == 0 {
+     if j != i {
+      m.keys[j] = m.keys[i]
+      m.values[j] = m.values[i]
+     }
+     j++
+    }
+   }
+   while m.keys.len > j {
+    m.keys.pop()
+    m.values.pop()
+   }
+   m.gone.clear()
+   m.dead = 0
+  }
+  n = 8
+  while m.keys.len * 2 > n { n = n * 2 }
+  m.slots = [0].repeat(n)
+  for j, key in m.keys {
+   h = wrap_add(wrap_mul(int.long(key >> 1), 2), int.long(key & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+   at = int(h & (n - 1))
+   while m.slots[at] != 0 { at = (at + 1) & (n - 1) }
+   m.slots[at] = j + 1
+  }
+
+  } else {
+   m.slots[at] = m.keys.len
+  }
+ }
+}
+fn __map_from_i(int ks, int vs, int m0) {
+ m := m0
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ for q, k in ks {
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  m.values[idx] = vs[q]
+ } else {
+  m.keys.add(k)
+  m.values.add(vs[q])
+  if m.dead > 0 { m.gone.add(0) }
+  if m.keys.len * 2 > n {
+   if m.dead > 0 {
+   j := 0
+   for i in 0..m.keys.len {
+    if m.gone[i] == 0 {
+     if j != i {
+      m.keys[j] = m.keys[i]
+      m.values[j] = m.values[i]
+     }
+     j++
+    }
+   }
+   while m.keys.len > j {
+    m.keys.pop()
+    m.values.pop()
+   }
+   m.gone.clear()
+   m.dead = 0
+  }
+  n = 8
+  while m.keys.len * 2 > n { n = n * 2 }
+  m.slots = [0].repeat(n)
+  for j, key in m.keys {
+   h = wrap_add(wrap_mul(int.long(key >> 1), 2), int.long(key & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+   at = int(h & (n - 1))
+   while m.slots[at] != 0 { at = (at + 1) & (n - 1) }
+   m.slots[at] = j + 1
+  }
+
+  } else {
+   m.slots[at] = m.keys.len
+  }
+ }
+ }
+ return m
+}
+fn __map_remove_i(mut int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  i := at
+  j := at
+  while true {
+   j = (j + 1) & (n - 1)
+   s = m.slots[j]
+   if s == 0 { break }
+   h = wrap_add(wrap_mul(int.long(m.keys[s - 1] >> 1), 2), int.long(m.keys[s - 1] & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+   r := int(h & (n - 1))
+   if (j > i and (r <= i or r > j)) or (j < i and r <= i and r > j) {
+    m.slots[i] = s
+    i = j
+   }
+  }
+  m.slots[i] = 0
+  if idx == m.keys.len - 1 {
+   m.keys.pop()
+   m.values.pop()
+   if m.dead > 0 { m.gone.pop() }
+  } else {
+   if m.dead == 0 { m.gone = [0].repeat(m.keys.len) }
+   m.gone[idx] = 1
+   m.dead += 1
+  }
+ }
+}
+fn __map_eq_i(int o, int m) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ if o.keys.len - o.dead != m.keys.len - m.dead { return false }
+ for q, k in o.keys {
+  if o.dead > 0 and o.gone[q] != 0 { continue }
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = wrap_add(wrap_mul(int.long(k >> 1), 2), int.long(k & 1))
+ h = ((h & 4294967295) ^ ((h >> 32) * 2654435761 & 4294967295)) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+  if idx < 0 { return false }
+  if m.values[idx] != o.values[q] { return false }
+ }
+ return true
+}
+fn __map_find_c(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx > 0 and m.dead > 0 {
+  // where it is among the keys that are left, as m.keys shows them
+  at = 0
+  for i in 0..idx {
+   if m.gone[i] == 0 { at++ }
+  }
+  idx = at
+ }
+ return idx
+}
+fn __map_has_c(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ return idx >= 0
+}
+fn __map_at_c(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { fail("this map has no key {k}") }
+ return m.values[idx]
+}
+fn __map_idx_c(int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { fail("this map has no key {k}") }
+ return idx
+}
+fn __map_get_c(int m, int k, int d) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+ if idx < 0 { return d }
+ return m.values[idx]
+}
+fn __map_set_c(mut int m, int k, int v) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  m.values[idx] = v
+ } else {
+  m.keys.add(k)
+  m.values.add(v)
+  if m.dead > 0 { m.gone.add(0) }
+  if m.keys.len * 2 > n {
+   if m.dead > 0 {
+   j := 0
+   for i in 0..m.keys.len {
+    if m.gone[i] == 0 {
+     if j != i {
+      m.keys[j] = m.keys[i]
+      m.values[j] = m.values[i]
+     }
+     j++
+    }
+   }
+   while m.keys.len > j {
+    m.keys.pop()
+    m.values.pop()
+   }
+   m.gone.clear()
+   m.dead = 0
+  }
+  n = 8
+  while m.keys.len * 2 > n { n = n * 2 }
+  m.slots = [0].repeat(n)
+  for j, key in m.keys {
+   h = int.long(int(key))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+   at = int(h & (n - 1))
+   while m.slots[at] != 0 { at = (at + 1) & (n - 1) }
+   m.slots[at] = j + 1
+  }
+
+  } else {
+   m.slots[at] = m.keys.len
+  }
+ }
+}
+fn __map_from_c(int ks, int vs, int m0) {
+ m := m0
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ for q, k in ks {
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  m.values[idx] = vs[q]
+ } else {
+  m.keys.add(k)
+  m.values.add(vs[q])
+  if m.dead > 0 { m.gone.add(0) }
+  if m.keys.len * 2 > n {
+   if m.dead > 0 {
+   j := 0
+   for i in 0..m.keys.len {
+    if m.gone[i] == 0 {
+     if j != i {
+      m.keys[j] = m.keys[i]
+      m.values[j] = m.values[i]
+     }
+     j++
+    }
+   }
+   while m.keys.len > j {
+    m.keys.pop()
+    m.values.pop()
+   }
+   m.gone.clear()
+   m.dead = 0
+  }
+  n = 8
+  while m.keys.len * 2 > n { n = n * 2 }
+  m.slots = [0].repeat(n)
+  for j, key in m.keys {
+   h = int.long(int(key))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+   at = int(h & (n - 1))
+   while m.slots[at] != 0 { at = (at + 1) & (n - 1) }
+   m.slots[at] = j + 1
+  }
+
+  } else {
+   m.slots[at] = m.keys.len
+  }
+ }
+ }
+ return m
+}
+fn __map_remove_c(mut int m, int k) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+
+ if idx >= 0 {
+  i := at
+  j := at
+  while true {
+   j = (j + 1) & (n - 1)
+   s = m.slots[j]
+   if s == 0 { break }
+   h = int.long(int(m.keys[s - 1]))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+   r := int(h & (n - 1))
+   if (j > i and (r <= i or r > j)) or (j < i and r <= i and r > j) {
+    m.slots[i] = s
+    i = j
+   }
+  }
+  m.slots[i] = 0
+  if idx == m.keys.len - 1 {
+   m.keys.pop()
+   m.values.pop()
+   if m.dead > 0 { m.gone.pop() }
+  } else {
+   if m.dead == 0 { m.gone = [0].repeat(m.keys.len) }
+   m.gone[idx] = 1
+   m.dead += 1
+  }
+ }
+}
+fn __map_eq_c(int o, int m) {
+ int.long h := 0
+ idx := -1
+ n := 0
+ at := 0
+ s := 0
+ if o.keys.len - o.dead != m.keys.len - m.dead { return false }
+ for q, k in o.keys {
+  if o.dead > 0 and o.gone[q] != 0 { continue }
+ idx = -1
+ n = m.slots.len
+ if n > 0 {
+  h = int.long(int(k))
+ h = ((h ^ (h >> 32)) & 4294967295) * 165998001
+ h = h ^ (h >> 29)
+  at = int(h & (n - 1))
+  s = m.slots[at]
+  while s != 0 {
+   if s > 0 and m.keys[s - 1] == k {
+    idx = s - 1
+    break
+   }
+   at = (at + 1) & (n - 1)
+   s = m.slots[at]
+  }
+ }
+  if idx < 0 { return false }
+  if m.values[idx] != o.values[q] { return false }
+ }
+ return true
+}

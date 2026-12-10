@@ -1,0 +1,12 @@
+true true true false
+true 555-1234 5 13 555 1234
+true false
+["one", "two", "three"] 4
+1234/555 and 9876/666
+29 11 2026
+29.11.2026
+["a", "b", "c", "d"]
+["Hello", "HELLO", "hello"]
+["first", "second"]
+["שלום", "world"] שלום
+false a ( without its ) (at letter 4 of the pattern)

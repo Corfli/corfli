@@ -1,0 +1,1399 @@
+// sockets: TCP and UDP connections, servers, and looking names up (DNS).
+//
+//     s := tcp_connect("example.com", 80)     a connection (s.open says if it worked)
+//     s.send("hello\n")                       text out; s.send_bytes(b) for bytes
+//     s.read_line()                           one line in, without its \n
+//     s.read()                                the bytes that came (waits for some)
+//     s.read_text()                           the same, as text
+//     s.read_exact(n)   s.read_all()          exactly n bytes; everything until the end
+//     s.ready(ms)                             is there something to read? (waits up to ms)
+//     s.close()
+//
+//     server := tcp_listen(8080)              a server on that port
+//     client := server.accept()               the next one who connects (a Socket)
+//
+//     u := udp_open(9000)                     UDP: single packets, no connection
+//     u.send_to("192.168.1.5", 9000, bytes)
+//     data := u.receive()                     u.from_ip and u.from_port say who sent it
+//     u.reply(bytes)                          a packet back to that sender
+//
+//     dns_lookup("example.com")               its addresses: ["93.184.216.34"]
+//     dns_records("example.com", "MX")        other records: A AAAA MX TXT CNAME NS PTR
+//
+//     net_bytes("hi")   net_text(bytes)       text to UTF-8 bytes and back
+//     base64_text(bytes)   base64_bytes(s)    bytes to base64 text and back
+//     save_bytes(path, bytes)   load_bytes(path)     a file's bytes as they are
+//
+// Nothing here stops the program when the network fails: a socket that
+// couldn't connect has open == false and says why in s.error, and a read
+// that got nothing gives back an empty list. s.timeout is how long a
+// connect, read or send may take, in milliseconds (-1: as long as it takes).
+// With s.tasks = true, other tasks run while the socket waits.
+//
+// IPv4 for now. Both Linux and Windows; no library needed. socks.cfl (next
+// to this file) connects through SOCKS5, SOCKS4 and HTTP proxies. This copy
+// is yours: change it however you like.
+
+struct Socket {
+    int.long fd := -1
+    bool open
+    // the other side closed the connection
+    bool ended
+    bool udp
+    // other tasks run while this socket waits (it checks every millisecond)
+    bool tasks
+    string error
+    string host
+    string ip
+    int port
+    int timeout := 15000
+    // UDP: who the last packet came from
+    string from_ip
+    int from_port
+    // bytes read ahead, from `at` on
+    byte[] inbox
+    int at
+}
+
+// ---------- bytes ----------
+
+// Text as UTF-8 bytes.
+fn net_bytes(string s) -> byte[] {
+    byte[] out := []
+    for c in s {
+        v := int(c)
+        if v < 0x80 {
+            out.add(byte(v))
+        } else if v < 0x800 {
+            out.add(byte(0xC0 | v >> 6))
+            out.add(byte(0x80 | v & 63))
+        } else if v < 0x10000 {
+            out.add(byte(0xE0 | v >> 12))
+            out.add(byte(0x80 | v >> 6 & 63))
+            out.add(byte(0x80 | v & 63))
+        } else {
+            out.add(byte(0xF0 | v >> 18))
+            out.add(byte(0x80 | v >> 12 & 63))
+            out.add(byte(0x80 | v >> 6 & 63))
+            out.add(byte(0x80 | v & 63))
+        }
+    }
+    return out
+}
+
+// UTF-8 bytes as text, from `from` up to `to`. Bytes that aren't UTF-8
+// come out as '?'-like U+FFFD.
+fn net_text_part(byte[] b, int from, int upto) -> string {
+    out := ""
+    i := from
+    while i < upto {
+        v := int(b[i])
+        more := 0
+        if v < 0x80 {
+            more = 0
+        } else if v >= 0xC2 and v < 0xE0 {
+            v = v & 31
+            more = 1
+        } else if v >= 0xE0 and v < 0xF0 {
+            v = v & 15
+            more = 2
+        } else if v >= 0xF0 and v < 0xF5 {
+            v = v & 7
+            more = 3
+        } else {
+            v = 0xFFFD
+        }
+        i += 1
+        good := true
+        for k in 0..more {
+            if i < upto and int(b[i]) & 0xC0 == 0x80 {
+                v = v << 6 | int(b[i]) & 63
+                i += 1
+            } else {
+                good = false
+                break
+            }
+        }
+        if !good or v > 0x10FFFF or (v >= 0xD800 and v < 0xE000) {
+            v = 0xFFFD
+        }
+        out += "{char(v)}"
+    }
+    return out
+}
+
+fn net_text(byte[] b) -> string {
+    return net_text_part(b, 0, b.len)
+}
+
+// A number into b at `at`, low byte first (as the system reads them).
+fn net_put(mut byte[] b, int at, int.long v, int bytes) {
+    for k in 0..bytes {
+        b[at + k] = byte(v >> (8 * k) & 255)
+    }
+}
+
+// A pointer's size in Windows' structs (4 on 32-bit x86)
+fn net_ptr() -> int {
+    if arch == "x86" {
+        return 4
+    }
+    return 8
+}
+
+fn net_get(byte[] b, int at, int bytes) -> int.long {
+    int.long v := 0
+    for k in 0..bytes {
+        v = v | int.long(b[at + k]) << (8 * k)
+    }
+    return v
+}
+
+// Bytes as base64 text, and back (anything that isn't base64 is skipped).
+fn base64_text(byte[] b) -> string {
+    letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    out := ""
+    i := 0
+    while i < b.len {
+        v := int(b[i]) << 16
+        if i + 1 < b.len {
+            v = v | int(b[i + 1]) << 8
+        }
+        if i + 2 < b.len {
+            v = v | int(b[i + 2])
+        }
+        out += "{letters[v >> 18]}{letters[v >> 12 & 63]}"
+        if i + 1 < b.len {
+            out += "{letters[v >> 6 & 63]}"
+        } else {
+            out += "="
+        }
+        if i + 2 < b.len {
+            out += "{letters[v & 63]}"
+        } else {
+            out += "="
+        }
+        i += 3
+    }
+    return out
+}
+
+fn base64_bytes(string text) -> byte[] {
+    byte[] out := []
+    acc := 0
+    bits := 0
+    for ch in text {
+        v := -1
+        if ch >= 'A' and ch <= 'Z' {
+            v = ch - 'A'
+        } else if ch >= 'a' and ch <= 'z' {
+            v = ch - 'a' + 26
+        } else if ch >= '0' and ch <= '9' {
+            v = ch - '0' + 52
+        } else if ch == '+' or ch == '-' {
+            v = 62
+        } else if ch == '/' or ch == '_' {
+            v = 63
+        }
+        if v < 0 {
+            continue
+        }
+        acc = (acc << 6 | v) & 0xFFFFFF
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.add(byte(acc >> bits & 255))
+        }
+    }
+    return out
+}
+
+// Text as the system takes file names: UTF-8 with a 0 (Linux), UTF-16
+// with a 0 (Windows).
+fn net_path(string path) -> byte[] {
+    if os == "windows" {
+        byte[] out := []
+        for c in path {
+            v := int(c)
+            if v >= 0x10000 {
+                v -= 0x10000
+                hi := 0xD800 + (v >> 10)
+                lo := 0xDC00 + (v & 0x3FF)
+                out.extend([byte(hi & 255), byte(hi >> 8), byte(lo & 255), byte(lo >> 8)])
+            } else {
+                out.extend([byte(v & 255), byte(v >> 8)])
+            }
+        }
+        out.extend([0, 0])
+        return out
+    }
+    out := net_bytes(path)
+    out.add(0)
+    return out
+}
+
+// Writes bytes to a file as they are (write_file is for text). False if
+// the file can't be made.
+fn save_bytes(string path, byte[] data) -> bool {
+    name := net_path(path)
+    if os == "windows" {
+        h := unsafe win("CreateFileW", unsafe memory(name), 0x40000000, 0, 0, 2, 0x80, 0)
+        if h == -1 {
+            return false
+        }
+        done := 0
+        good := true
+        while done < data.len {
+            byte[] wrote := [0].repeat(8)
+            r := unsafe win("WriteFile", h, unsafe memory(data) + done, data.len - done, unsafe memory(wrote), 0) & 0xFFFFFFFF
+            n := int(net_get(wrote, 0, 4))
+            if r == 0 or n <= 0 {
+                good = false
+                break
+            }
+            done += n
+        }
+        unsafe win("CloseHandle", h)
+        return good
+    }
+    fd := unsafe sys(2, unsafe memory(name), 0x241, 0x1a4)
+    if fd < 0 {
+        return false
+    }
+    done := 0
+    good := true
+    while done < data.len {
+        r := unsafe sys(1, fd, unsafe memory(data) + done, data.len - done)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            good = false
+            break
+        }
+        done += int(r)
+    }
+    unsafe sys(3, fd)
+    return good
+}
+
+// A file's bytes as they are (read_file is for text). Empty if it can't
+// be read.
+fn load_bytes(string path) -> byte[] {
+    byte[] out := []
+    name := net_path(path)
+    byte[] buf := [0].repeat(65536)
+    if os == "windows" {
+        h := unsafe win("CreateFileW", unsafe memory(name), 0x80000000, 1, 0, 3, 0x80, 0)
+        if h == -1 {
+            return out
+        }
+        while true {
+            byte[] got := [0].repeat(8)
+            r := unsafe win("ReadFile", h, unsafe memory(buf), buf.len, unsafe memory(got), 0) & 0xFFFFFFFF
+            n := int(net_get(got, 0, 4))
+            if r == 0 or n <= 0 {
+                break
+            }
+            out.extend(buf.slice(0, n))
+        }
+        unsafe win("CloseHandle", h)
+        return out
+    }
+    fd := unsafe sys(2, unsafe memory(name), 0, 0)
+    if fd < 0 {
+        return out
+    }
+    while true {
+        r := unsafe sys(0, fd, unsafe memory(buf), buf.len)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            break
+        }
+        out.extend(buf.slice(0, int(r)))
+    }
+    unsafe sys(3, fd)
+    return out
+}
+
+fn net_is_ip(string s) -> bool {
+    parts := s.split(".")
+    if parts.len != 4 {
+        return false
+    }
+    for p in parts {
+        if p.len == 0 or p.len > 3 or !p.is_int() {
+            return false
+        }
+        n := int(p)
+        if n < 0 or n > 255 {
+            return false
+        }
+    }
+    return true
+}
+
+// An address the way the system takes it: family, port, the four numbers.
+fn net_addr(string ip, int port) -> byte[] {
+    byte[] a := [0].repeat(16)
+    a[0] = 2
+    a[2] = byte(port >> 8 & 255)
+    a[3] = byte(port & 255)
+    parts := ip.split(".")
+    if parts.len == 4 {
+        for k in 0..4 {
+            a[4 + k] = byte(int(parts[k]) & 255)
+        }
+    }
+    return a
+}
+
+fn net_addr_ip(byte[] a) -> string {
+    return "{a[4]}.{a[5]}.{a[6]}.{a[7]}"
+}
+
+fn net_addr_port(byte[] a) -> int {
+    return int(a[2]) << 8 | int(a[3])
+}
+
+// ---------- the system ----------
+
+// An environment variable's value ("" if it isn't set).
+fn net_env(string name) -> string {
+    if os == "windows" {
+        byte[] wide := []
+        for b in net_bytes(name) {
+            wide.add(b)
+            wide.add(0)
+        }
+        wide.extend([0, 0])
+        byte[] buf := [0].repeat(8192)
+        n := int(unsafe win("GetEnvironmentVariableW", unsafe memory(wide), unsafe memory(buf), 4096) & 0xFFFFFFFF)
+        out := ""
+        if n > 0 and n < 4096 {
+            for k in 0..n {
+                out += "{char(int(buf[2 * k]) | int(buf[2 * k + 1]) << 8)}"
+            }
+        }
+        return out
+    }
+    if !file_exists("/proc/self/environ") {
+        return ""
+    }
+    text := try read_file("/proc/self/environ")
+    if text == none {
+        return ""
+    }
+    for entry in text.value.split("\0") {
+        if entry.starts_with("{name}=") {
+            return entry.slice(name.len + 1, entry.len)
+        }
+    }
+    return ""
+}
+
+// What a failed call says, in words. Linux gives -errno, Windows its own
+// numbers (10000 and up).
+fn net_why(int.long code) -> string {
+    c := code
+    if c < 0 {
+        c = -c
+    }
+    switch c {
+        case 111, 10061:
+            return "nobody is listening there (connection refused)"
+        case 110, 10060:
+            return "no answer (timed out)"
+        case 113, 10065:
+            return "no way to reach that address"
+        case 101, 10051:
+            return "the network can't be reached"
+        case 104, 10054:
+            return "the other side dropped the connection"
+        case 32, 10053:
+            return "the connection is closed"
+        case 98, 10048:
+            return "the port is already in use"
+        case 13, 10013:
+            return "not allowed (ports below 1024 need admin rights)"
+        case 99, 10049:
+            return "this computer doesn't have that address"
+        case 24, 10024:
+            return "too many open sockets"
+    }
+    return "system error {c}"
+}
+
+// Windows: the last socket call's error.
+fn net_win_error() -> int.long {
+    return unsafe win("ws2_32.WSAGetLastError") & 0xFFFFFFFF
+}
+
+// Windows: sockets have to be switched on once (asking again is fine).
+fn net_start() {
+    if os == "windows" {
+        byte[] data := [0].repeat(512)
+        unsafe win("ws2_32.WSAStartup", 0x202, unsafe memory(data))
+    }
+}
+
+// Is fd ready to read (or to write)? 1 yes, 0 not within ms, -1 error.
+fn net_poll(int.long fd, bool writing, int ms) -> int {
+    if os == "windows" {
+        // WSAPOLLFD: the socket (pointer-sized), then the events
+        w := net_ptr()
+        byte[] p := [0].repeat(16)
+        net_put(p, 0, fd, w)
+        if writing {
+            net_put(p, w, 0x10, 2)
+        } else {
+            net_put(p, w, 0x300, 2)
+        }
+        r := unsafe win("ws2_32.WSAPoll", unsafe memory(p), 1, ms) & 0xFFFFFFFF
+        if r == 0xFFFFFFFF {
+            return -1
+        }
+        if r == 0 {
+            return 0
+        }
+        return 1
+    }
+    byte[] p := [0].repeat(8)
+    net_put(p, 0, fd, 4)
+    if writing {
+        p[4] = 4
+    } else {
+        p[4] = 1
+    }
+    r := unsafe sys(7, unsafe memory(p), 1, ms)
+    if r == -4 {
+        return 0
+    }
+    if r < 0 {
+        return -1
+    }
+    if r == 0 {
+        return 0
+    }
+    return 1
+}
+
+// Waits until fd can be read (or written), at most ms milliseconds (-1: as
+// long as it takes). With tasks, the other tasks run meanwhile.
+fn net_wait(int.long fd, bool writing, int ms, bool tasks) -> bool {
+    start := clock()
+    while true {
+        if tasks {
+            if net_poll(fd, writing, 0) != 0 {
+                return true
+            }
+            wait(1)
+        } else {
+            left := -1
+            if ms >= 0 {
+                left = ms - int((clock() - start) / 1000000)
+                if left < 0 {
+                    left = 0
+                }
+            }
+            if net_poll(fd, writing, left) != 0 {
+                return true
+            }
+        }
+        if ms >= 0 and (clock() - start) / 1000000 >= ms {
+            return false
+        }
+    }
+}
+
+fn net_close_fd(int.long fd) {
+    if fd < 0 {
+        return
+    }
+    if os == "windows" {
+        unsafe win("ws2_32.closesocket", fd)
+    } else {
+        unsafe sys(3, fd)
+    }
+}
+
+// A new socket that never blocks (-1 if the system won't give one).
+fn net_socket(bool udp) -> int.long {
+    net_start()
+    if os == "windows" {
+        int.long fd := 0
+        if udp {
+            fd = unsafe win("ws2_32.socket", 2, 2, 17)
+        } else {
+            fd = unsafe win("ws2_32.socket", 2, 1, 6)
+        }
+        if fd == -1 {
+            return -1
+        }
+        byte[] one := [1, 0, 0, 0]
+        unsafe win("ws2_32.ioctlsocket", fd, 0x8004667E, unsafe memory(one))
+        return fd
+    }
+    kind := 1
+    if udp {
+        kind = 2
+    }
+    fd := unsafe sys(41, 2, kind | 0x800 | 0x80000, 0)
+    if fd < 0 {
+        return -1
+    }
+    return fd
+}
+
+// Sets a socket option to 1 (level and name are the system's numbers).
+fn net_option(int.long fd, int level, int name) {
+    byte[] one := [1, 0, 0, 0]
+    if os == "windows" {
+        unsafe win("ws2_32.setsockopt", fd, level, name, unsafe memory(one), 4)
+    } else {
+        unsafe sys(54, fd, level, name, unsafe memory(one), 4)
+    }
+}
+
+// The error a connect that was still going ended with (0: it worked).
+fn net_connect_result(int.long fd) -> int.long {
+    byte[] e := [0].repeat(4)
+    byte[] n := [4, 0, 0, 0]
+    if os == "windows" {
+        unsafe win("ws2_32.getsockopt", fd, 0xFFFF, 0x1007, unsafe memory(e), unsafe memory(n))
+    } else {
+        unsafe sys(55, fd, 1, 4, unsafe memory(e), unsafe memory(n))
+    }
+    return net_get(e, 0, 4)
+}
+
+// ---------- TCP ----------
+
+// Connects s to one address. False (and s.error) if it can't.
+fn net_open(mut Socket s, string ip) -> bool {
+    fd := net_socket(false)
+    if fd < 0 {
+        s.error = "can't make a socket"
+        return false
+    }
+    addr := net_addr(ip, s.port)
+    waiting := false
+    if os == "windows" {
+        r := unsafe win("ws2_32.connect", fd, unsafe memory(addr), 16) & 0xFFFFFFFF
+        if r != 0 {
+            e := net_win_error()
+            if e != 10035 {
+                net_close_fd(fd)
+                s.error = "can't connect to {s.host}:{s.port}: {net_why(e)}"
+                return false
+            }
+            waiting = true
+        }
+    } else {
+        r := unsafe sys(42, fd, unsafe memory(addr), 16)
+        if r == -115 {
+            waiting = true
+        } else if r != 0 {
+            net_close_fd(fd)
+            s.error = "can't connect to {s.host}:{s.port}: {net_why(r)}"
+            return false
+        }
+    }
+    if waiting {
+        if !net_wait(fd, true, s.timeout, s.tasks) {
+            net_close_fd(fd)
+            s.error = "can't connect to {s.host}:{s.port}: no answer (timed out)"
+            return false
+        }
+        e := net_connect_result(fd)
+        if e != 0 {
+            net_close_fd(fd)
+            s.error = "can't connect to {s.host}:{s.port}: {net_why(e)}"
+            return false
+        }
+    }
+    // small sends go out at once
+    net_option(fd, 6, 1)
+    s.fd = fd
+    s.ip = ip
+    s.open = true
+    s.ended = false
+    s.error = ""
+    return true
+}
+
+// A TCP connection to host (a name or an address) on port.
+fn tcp_connect(string host, int port, int timeout := 15000) -> Socket {
+    s := Socket(host = host, port = port, timeout = timeout)
+    ips := dns_lookup(host)
+    if ips.len == 0 {
+        s.error = "can't find {host} (no such name, or no network)"
+        return s
+    }
+    for ip in ips {
+        if net_open(s, ip) {
+            break
+        }
+    }
+    return s
+}
+
+fn Socket.close(mut self) {
+    if self.fd >= 0 {
+        net_close_fd(self.fd)
+    }
+    self.fd = -1
+    self.open = false
+}
+
+// Sends every byte. False if the connection broke (see self.error).
+fn Socket.send_bytes(mut self, byte[] data) -> bool {
+    if !self.open {
+        if self.error == "" {
+            self.error = "the socket isn't open"
+        }
+        return false
+    }
+    sent := 0
+    while sent < data.len {
+        int.long r := 0
+        again := false
+        if os == "windows" {
+            r = unsafe win("ws2_32.send", self.fd, unsafe memory(data) + sent, data.len - sent, 0) & 0xFFFFFFFF
+            if r == 0xFFFFFFFF {
+                r = -net_win_error()
+                again = r == -10035
+            }
+        } else {
+            // sendmsg with MSG_NOSIGNAL: a closed connection is an error
+            // here, not a signal that ends the program
+            byte[] iov := [0].repeat(16)
+            net_put(iov, 0, unsafe memory(data) + sent, 8)
+            net_put(iov, 8, data.len - sent, 8)
+            byte[] msg := [0].repeat(56)
+            net_put(msg, 16, unsafe memory(iov), 8)
+            net_put(msg, 24, 1, 8)
+            r = unsafe sys(46, self.fd, unsafe memory(msg), 0x4000)
+            again = r == -11
+            if r == -4 {
+                continue
+            }
+        }
+        if again {
+            if !net_wait(self.fd, true, self.timeout, self.tasks) {
+                self.error = "sending took too long (timed out)"
+                return false
+            }
+            continue
+        }
+        if r <= 0 {
+            self.error = net_why(r)
+            self.close()
+            return false
+        }
+        sent += int(r)
+    }
+    return true
+}
+
+fn Socket.send(mut self, string text) -> bool {
+    return self.send_bytes(net_bytes(text))
+}
+
+// Bytes waiting in the read-ahead.
+fn Socket.buffered(self) -> int {
+    return self.inbox.len - self.at
+}
+
+// Reads what has come into the read-ahead (waiting for some if `block`).
+// False when nothing more came: timed out, closed, or broken.
+fn Socket.fill(mut self, bool block) -> bool {
+    if !self.open {
+        return false
+    }
+    if self.at > 0 and self.at == self.inbox.len {
+        self.inbox.clear()
+        self.at = 0
+    } else if self.at > 65536 {
+        self.inbox = self.inbox.slice(self.at, self.inbox.len)
+        self.at = 0
+    }
+    byte[] buf := [0].repeat(16384)
+    while true {
+        int.long r := 0
+        again := false
+        if os == "windows" {
+            r = unsafe win("ws2_32.recv", self.fd, unsafe memory(buf), buf.len, 0) & 0xFFFFFFFF
+            if r == 0xFFFFFFFF {
+                r = -net_win_error()
+                again = r == -10035
+            }
+        } else {
+            r = unsafe sys(0, self.fd, unsafe memory(buf), buf.len)
+            again = r == -11
+            if r == -4 {
+                continue
+            }
+        }
+        if again {
+            if !block {
+                return false
+            }
+            if !net_wait(self.fd, false, self.timeout, self.tasks) {
+                self.error = "nothing came (timed out)"
+                return false
+            }
+            continue
+        }
+        if r < 0 {
+            self.error = net_why(r)
+            self.close()
+            return false
+        }
+        if r == 0 {
+            self.ended = true
+            self.close()
+            return false
+        }
+        for k in 0..int(r) {
+            self.inbox.add(buf[k])
+        }
+        return true
+    }
+}
+
+// Is there something to read? Waits up to ms for it (0: only looks).
+fn Socket.ready(mut self, int ms := 0) -> bool {
+    if self.buffered() > 0 {
+        return true
+    }
+    if !self.open {
+        return false
+    }
+    if !net_wait(self.fd, false, ms, self.tasks) {
+        return false
+    }
+    return true
+}
+
+// The bytes that came: waits for at least one, gives back at most `max`.
+// Empty when the other side closed, the time ran out or it broke.
+fn Socket.read(mut self, int max := 65536) -> byte[] {
+    if self.buffered() == 0 {
+        self.fill(true)
+    }
+    n := self.buffered()
+    if n > max {
+        n = max
+    }
+    out := self.inbox.slice(self.at, self.at + n)
+    self.at += n
+    return out
+}
+
+fn Socket.read_text(mut self) -> string {
+    return net_text(self.read())
+}
+
+// Exactly n bytes (fewer only if the connection ended first).
+fn Socket.read_exact(mut self, int n) -> byte[] {
+    while self.buffered() < n {
+        if !self.fill(true) {
+            break
+        }
+    }
+    have := self.buffered()
+    if have > n {
+        have = n
+    }
+    out := self.inbox.slice(self.at, self.at + have)
+    self.at += have
+    return out
+}
+
+// Everything until the other side closes.
+fn Socket.read_all(mut self) -> byte[] {
+    while self.fill(true) {
+    }
+    out := self.inbox.slice(self.at, self.inbox.len)
+    self.at = self.inbox.len
+    return out
+}
+
+// One line, without its \n or \r\n. At the end of the connection: what's
+// left ("" when nothing is; check s.open or s.ended).
+fn Socket.read_line(mut self) -> string {
+    scan := self.at
+    while true {
+        while scan < self.inbox.len {
+            if self.inbox[scan] == 10 {
+                stop := scan
+                if stop > self.at and self.inbox[stop - 1] == 13 {
+                    stop -= 1
+                }
+                line := net_text_part(self.inbox, self.at, stop)
+                self.at = scan + 1
+                return line
+            }
+            scan += 1
+        }
+        before := self.at
+        if !self.fill(true) {
+            line := net_text_part(self.inbox, self.at, self.inbox.len)
+            self.at = self.inbox.len
+            return line
+        }
+        // (fill may have moved the read-ahead down)
+        scan -= before - self.at
+    }
+}
+
+// A server: connections to this computer's port come to it. host says
+// which of the computer's addresses ("127.0.0.1": only programs on this
+// computer; "0.0.0.0": anyone who can reach it).
+fn tcp_listen(int port, string host := "0.0.0.0") -> Socket {
+    s := Socket(host = host, port = port)
+    fd := net_socket(false)
+    if fd < 0 {
+        s.error = "can't make a socket"
+        return s
+    }
+    addr := net_addr(host, port)
+    int.long r := 0
+    if os == "windows" {
+        r = unsafe win("ws2_32.bind", fd, unsafe memory(addr), 16) & 0xFFFFFFFF
+        if r != 0 {
+            r = -net_win_error()
+        } else {
+            r = unsafe win("ws2_32.listen", fd, 128) & 0xFFFFFFFF
+            if r != 0 {
+                r = -net_win_error()
+            }
+        }
+    } else {
+        // the port can be used again right after the program ends
+        net_option(fd, 1, 2)
+        r = unsafe sys(49, fd, unsafe memory(addr), 16)
+        if r == 0 {
+            r = unsafe sys(50, fd, 128)
+        }
+    }
+    if r != 0 {
+        net_close_fd(fd)
+        s.error = "can't listen on port {port}: {net_why(r)}"
+        return s
+    }
+    if port == 0 {
+        s.port = net_local_port(fd)
+    }
+    s.fd = fd
+    s.open = true
+    return s
+}
+
+// The port the system gave a socket (after asking for port 0: any free one).
+fn net_local_port(int.long fd) -> int {
+    byte[] a := [0].repeat(16)
+    byte[] n := [16, 0, 0, 0]
+    if os == "windows" {
+        unsafe win("ws2_32.getsockname", fd, unsafe memory(a), unsafe memory(n))
+    } else {
+        unsafe sys(51, fd, unsafe memory(a), unsafe memory(n))
+    }
+    return net_addr_port(a)
+}
+
+// The next connection to a server, as a Socket of its own. Waits up to ms
+// (-1: until one comes); if none came, the Socket it gives has open == false.
+fn Socket.accept(mut self, int ms := -1) -> Socket {
+    c := Socket(timeout = self.timeout, tasks = self.tasks)
+    if !self.open {
+        c.error = "the server isn't listening"
+        return c
+    }
+    start := clock()
+    while true {
+        byte[] a := [0].repeat(16)
+        byte[] n := [16, 0, 0, 0]
+        int.long fd := -1
+        again := false
+        if os == "windows" {
+            fd = unsafe win("ws2_32.accept", self.fd, unsafe memory(a), unsafe memory(n))
+            if fd == -1 {
+                e := net_win_error()
+                again = e == 10035
+                if !again {
+                    c.error = net_why(e)
+                    return c
+                }
+            } else {
+                byte[] one := [1, 0, 0, 0]
+                unsafe win("ws2_32.ioctlsocket", fd, 0x8004667E, unsafe memory(one))
+            }
+        } else {
+            fd = unsafe sys(288, self.fd, unsafe memory(a), unsafe memory(n), 0x800 | 0x80000)
+            if fd == -11 or fd == -4 or fd == -103 {
+                again = true
+            } else if fd < 0 {
+                c.error = net_why(fd)
+                return c
+            }
+        }
+        if !again {
+            net_option(fd, 6, 1)
+            c.fd = fd
+            c.open = true
+            c.ip = net_addr_ip(a)
+            c.host = c.ip
+            c.port = net_addr_port(a)
+            return c
+        }
+        left := -1
+        if ms >= 0 {
+            left = ms - int((clock() - start) / 1000000)
+            if left <= 0 {
+                c.error = "nobody connected (timed out)"
+                return c
+            }
+        }
+        net_wait(self.fd, false, left, self.tasks)
+    }
+}
+
+// ---------- UDP ----------
+
+// A UDP socket. port 0: any free port (fine for only sending and getting
+// answers; s.port says which it got); a number: packets sent to that port
+// of this computer arrive.
+fn udp_open(int port := 0, string host := "0.0.0.0") -> Socket {
+    s := Socket(host = host, port = port, udp = true)
+    fd := net_socket(true)
+    if fd < 0 {
+        s.error = "can't make a socket"
+        return s
+    }
+    addr := net_addr(host, port)
+    int.long r := 0
+    if os == "windows" {
+        r = unsafe win("ws2_32.bind", fd, unsafe memory(addr), 16) & 0xFFFFFFFF
+        if r != 0 {
+            r = -net_win_error()
+        }
+    } else {
+        if port != 0 {
+            net_option(fd, 1, 2)
+        }
+        r = unsafe sys(49, fd, unsafe memory(addr), 16)
+    }
+    if r != 0 {
+        net_close_fd(fd)
+        s.error = "can't use port {port}: {net_why(r)}"
+        return s
+    }
+    if port == 0 {
+        s.port = net_local_port(fd)
+    }
+    s.fd = fd
+    s.open = true
+    return s
+}
+
+// One packet to an address (a name is looked up first).
+fn Socket.send_to(mut self, string host, int port, byte[] data) -> bool {
+    if !self.open {
+        return false
+    }
+    ip := host
+    if !net_is_ip(host) {
+        ips := dns_lookup(host)
+        if ips.len == 0 {
+            self.error = "can't find {host}"
+            return false
+        }
+        ip = ips[0]
+    }
+    addr := net_addr(ip, port)
+    int.long r := 0
+    if os == "windows" {
+        r = unsafe win("ws2_32.sendto", self.fd, unsafe memory(data), data.len, 0, unsafe memory(addr), 16) & 0xFFFFFFFF
+        if r == 0xFFFFFFFF {
+            r = -net_win_error()
+        }
+    } else {
+        byte[] iov := [0].repeat(16)
+        net_put(iov, 0, unsafe memory(data), 8)
+        net_put(iov, 8, data.len, 8)
+        byte[] msg := [0].repeat(56)
+        net_put(msg, 0, unsafe memory(addr), 8)
+        net_put(msg, 8, 16, 4)
+        net_put(msg, 16, unsafe memory(iov), 8)
+        net_put(msg, 24, 1, 8)
+        r = unsafe sys(46, self.fd, unsafe memory(msg), 0x4000)
+    }
+    if r < 0 {
+        self.error = net_why(r)
+        return false
+    }
+    return true
+}
+
+// One packet back to whoever sent the last one that came.
+fn Socket.reply(mut self, byte[] data) -> bool {
+    ip := self.from_ip
+    port := self.from_port
+    return self.send_to(ip, port, data)
+}
+
+// The next packet (waits up to self.timeout); empty if none came. Who
+// sent it is in self.from_ip and self.from_port.
+fn Socket.receive(mut self, int max := 65536) -> byte[] {
+    byte[] none := []
+    if !self.open {
+        return none
+    }
+    byte[] buf := [0].repeat(max)
+    byte[] a := [0].repeat(16)
+    while true {
+        int.long r := 0
+        again := false
+        if os == "windows" {
+            byte[] n := [16, 0, 0, 0]
+            r = unsafe win("ws2_32.recvfrom", self.fd, unsafe memory(buf), max, 0, unsafe memory(a), unsafe memory(n)) & 0xFFFFFFFF
+            if r == 0xFFFFFFFF {
+                r = -net_win_error()
+                again = r == -10035
+            }
+        } else {
+            byte[] iov := [0].repeat(16)
+            net_put(iov, 0, unsafe memory(buf), 8)
+            net_put(iov, 8, max, 8)
+            byte[] msg := [0].repeat(56)
+            net_put(msg, 0, unsafe memory(a), 8)
+            net_put(msg, 8, 16, 4)
+            net_put(msg, 16, unsafe memory(iov), 8)
+            net_put(msg, 24, 1, 8)
+            r = unsafe sys(47, self.fd, unsafe memory(msg), 0)
+            again = r == -11
+            if r == -4 {
+                continue
+            }
+        }
+        if again {
+            if !net_wait(self.fd, false, self.timeout, self.tasks) {
+                self.error = "nothing came (timed out)"
+                return none
+            }
+            continue
+        }
+        if r < 0 {
+            self.error = net_why(r)
+            return none
+        }
+        self.from_ip = net_addr_ip(a)
+        self.from_port = net_addr_port(a)
+        return buf.slice(0, int(r))
+    }
+}
+
+// ---------- DNS ----------
+
+// The lines of a text file ([] if it isn't there).
+fn net_file_lines(string path) -> string[] {
+    string[] none := []
+    if !file_exists(path) {
+        return none
+    }
+    text := try read_file(path)
+    if text == none {
+        return none
+    }
+    return text.value.lines()
+}
+
+// The DNS servers this computer asks (Linux: from /etc/resolv.conf).
+fn dns_servers() -> string[] {
+    string[] servers := []
+    for line in net_file_lines("/etc/resolv.conf") {
+        words := line.words()
+        if words.len >= 2 and words[0] == "nameserver" and net_is_ip(words[1]) {
+            servers.add(words[1])
+        }
+    }
+    if servers.len == 0 {
+        servers.add("1.1.1.1")
+        servers.add("8.8.8.8")
+    }
+    return servers
+}
+
+// A name's IPv4 addresses ([] if it has none or can't be looked up). An
+// address stays as it is.
+fn dns_lookup(string host) -> string[] {
+    if net_is_ip(host) {
+        return [host]
+    }
+    name := host.lower()
+    if name == "localhost" {
+        return ["127.0.0.1"]
+    }
+    if os == "windows" {
+        return net_win_lookup(name)
+    }
+    for line in net_file_lines("/etc/hosts") {
+        text := line
+        hash := text.find("#")
+        if hash >= 0 {
+            text = text.slice(0, hash)
+        }
+        words := text.words()
+        if words.len >= 2 and net_is_ip(words[0]) {
+            for k in 1..words.len {
+                if words[k].lower() == name {
+                    return [words[0]]
+                }
+            }
+        }
+    }
+    for server in dns_servers() {
+        found := dns_ask(server, name, 1)
+        if found.len > 0 {
+            return found
+        }
+    }
+    string[] none := []
+    return none
+}
+
+// Windows looks names up itself (getaddrinfo), with its own cache.
+fn net_win_lookup(string name) -> string[] {
+    string[] out := []
+    net_start()
+    host := net_bytes(name)
+    host.add(0)
+    byte[] hints := [0].repeat(48)
+    net_put(hints, 4, 2, 4)
+    net_put(hints, 8, 1, 4)
+    byte[] res := [0].repeat(8)
+    r := unsafe win("ws2_32.getaddrinfo", unsafe memory(host), 0, unsafe memory(hints), unsafe memory(res)) & 0xFFFFFFFF
+    if r != 0 {
+        return out
+    }
+    first := net_get(res, 0, 8)
+    at := first
+    while at != 0 and out.len < 16 {
+        byte[] info := [0].repeat(48)
+        unsafe win("RtlMoveMemory", unsafe memory(info), at, 48)
+        // addrinfo: 4 ints, then ai_addrlen, ai_canonname, ai_addr, ai_next
+        // (each pointer-sized)
+        w := net_ptr()
+        addr := net_get(info, 16 + 2 * w, w)
+        if net_get(info, 4, 4) == 2 and addr != 0 {
+            byte[] a := [0].repeat(16)
+            unsafe win("RtlMoveMemory", unsafe memory(a), addr, 16)
+            ip := net_addr_ip(a)
+            if !(ip in out) {
+                out.add(ip)
+            }
+        }
+        at = net_get(info, 16 + 3 * w, w)
+    }
+    unsafe win("ws2_32.freeaddrinfo", first)
+    return out
+}
+
+fn dns_kind(string kind) -> int {
+    switch kind.upper() {
+        case "A":
+            return 1
+        case "NS":
+            return 2
+        case "CNAME":
+            return 5
+        case "PTR":
+            return 12
+        case "MX":
+            return 15
+        case "TXT":
+            return 16
+        case "AAAA":
+            return 28
+    }
+    return 0
+}
+
+// A name inside a DNS answer, starting at `at` (names can point back into
+// the packet to save room).
+fn dns_name(byte[] p, int at) -> string {
+    out := ""
+    i := at
+    hops := 0
+    while i < p.len and hops < 64 {
+        n := int(p[i])
+        if n == 0 {
+            break
+        }
+        if n & 0xC0 == 0xC0 {
+            if i + 1 >= p.len {
+                break
+            }
+            i = (n & 63) << 8 | int(p[i + 1])
+            hops += 1
+            continue
+        }
+        if i + 1 + n > p.len {
+            break
+        }
+        if out.len > 0 {
+            out += "."
+        }
+        out += net_text_part(p, i + 1, i + 1 + n)
+        i += 1 + n
+    }
+    return out
+}
+
+// Where the name that starts at `at` ends.
+fn dns_skip(byte[] p, int at) -> int {
+    i := at
+    while i < p.len {
+        n := int(p[i])
+        if n == 0 {
+            return i + 1
+        }
+        if n & 0xC0 == 0xC0 {
+            return i + 2
+        }
+        i += 1 + n
+    }
+    return i
+}
+
+// Asks one DNS server for a name's records of one kind (the number: 1 is
+// A, see dns_kind). Each answer as text.
+fn dns_ask(string server, string name, int kind, int timeout := 3000) -> string[] {
+    string[] out := []
+    id := random(0, 65535)
+    byte[] q := [byte(id >> 8), byte(id & 255), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    for label in name.split(".") {
+        b := net_bytes(label)
+        if b.len == 0 {
+            continue
+        }
+        if b.len > 63 {
+            return out
+        }
+        q.add(byte(b.len))
+        q.extend(b)
+    }
+    q.extend([0, byte(kind >> 8), byte(kind & 255), 0, 1])
+    u := udp_open()
+    if !u.open {
+        return out
+    }
+    u.timeout = timeout
+    for attempt in 0..2 {
+        if !u.send_to(server, 53, q) {
+            break
+        }
+        p := u.receive(4096)
+        if p.len < 12 or int(p[0]) << 8 | int(p[1]) != id {
+            continue
+        }
+        if int(p[3]) & 15 != 0 {
+            break
+        }
+        questions := int(p[4]) << 8 | int(p[5])
+        answers := int(p[6]) << 8 | int(p[7])
+        at := 12
+        for k in 0..questions {
+            at = dns_skip(p, at) + 4
+        }
+        for k in 0..answers {
+            at = dns_skip(p, at)
+            if at + 10 > p.len {
+                break
+            }
+            got := int(p[at]) << 8 | int(p[at + 1])
+            n := int(p[at + 8]) << 8 | int(p[at + 9])
+            at += 10
+            if at + n > p.len {
+                break
+            }
+            if got == kind {
+                switch kind {
+                    case 1:
+                        if n == 4 {
+                            out.add("{p[at]}.{p[at + 1]}.{p[at + 2]}.{p[at + 3]}")
+                        }
+                    case 28:
+                        if n == 16 {
+                            parts := ""
+                            for g in 0..8 {
+                                v := int(p[at + 2 * g]) << 8 | int(p[at + 2 * g + 1])
+                                if g > 0 {
+                                    parts += ":"
+                                }
+                                parts += net_hex(v)
+                            }
+                            out.add(parts)
+                        }
+                    case 15:
+                        out.add("{int(p[at]) << 8 | int(p[at + 1])} {dns_name(p, at + 2)}")
+                    case 16:
+                        text := ""
+                        i := at
+                        while i < at + n {
+                            len := int(p[i])
+                            text += net_text_part(p, i + 1, min(i + 1 + len, at + n))
+                            i += 1 + len
+                        }
+                        out.add(text)
+                    default:
+                        out.add(dns_name(p, at))
+                }
+            }
+            at += n
+        }
+        break
+    }
+    u.close()
+    return out
+}
+
+fn net_hex(int v) -> string {
+    digits := "0123456789abcdef"
+    if v == 0 {
+        return "0"
+    }
+    out := ""
+    n := v
+    while n > 0 {
+        out = "{digits[n & 15]}" + out
+        n = n >> 4
+    }
+    return out
+}
+
+// A name's records of a kind: "A" (addresses), "AAAA" (IPv6 addresses),
+// "MX" (mail servers, as "10 mail.example.com"), "TXT", "CNAME", "NS",
+// "PTR". [] if there are none. Asks the computer's DNS servers directly.
+fn dns_records(string name, string kind) -> string[] {
+    string[] none := []
+    k := dns_kind(kind)
+    if k == 0 {
+        return none
+    }
+    servers := dns_servers()
+    if os == "windows" {
+        servers = ["1.1.1.1", "8.8.8.8"]
+    }
+    for server in servers {
+        found := dns_ask(server, name.lower(), k)
+        if found.len > 0 {
+            return found
+        }
+    }
+    return none
+}

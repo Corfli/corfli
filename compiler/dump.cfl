@@ -1,0 +1,290 @@
+// Tokens and trees as text, one line each, to check this compiler against
+// the Rust one (`corfli __tokens` and `corfli __ast` print the same).
+include load.cfl
+
+fn hex(string s) -> string {
+    digits := "0123456789abcdef"
+    out := ""
+    for b in to_bytes(s) {
+        out += "{digits[int(b) >> 4]}{digits[int(b) & 15]}"
+    }
+    return out
+}
+
+fn dump_tokens(byte[] text) {
+    lx := lexer_new(text, 0, 0)
+    lx.run()
+    t := lx.out
+    for i in 0..t.kinds.len {
+        k := t.kinds[i]
+        line := "{sp(t.spans[i])} {k}"
+        switch k {
+            case T.Ident, T.Float, T.Path: line += " {hex(t.text(i))}"
+            case T.Int, T.Char: line += " {t.num(i)}"
+            case T.Str:
+                for at in t.piece_start(i)..t.piece_end(i) {
+                    switch t.pieces[at] {
+                        case Text(text): line += " T:{hex(text)}"
+                        case Code(code, off, fmt):
+                            line += " E:{off}:{hex(code)}"
+                            if fmt != none {
+                                f := fmt.value
+                                line += ":{f.align},{f.zero},{f.width},{f.prec}"
+                            }
+                    }
+                }
+        }
+        print(line)
+    }
+    for e in lx.errors {
+        print("error {sp(e.span)} {e.msg}")
+    }
+}
+
+fn sp(int.long s) -> string {
+    return "{span_lo(s)}-{span_hi(s)}"
+}
+
+fn dump_ty(TypeSyn t) -> string {
+    return "(ty {sp(t.span)} {hex(t.text())})"
+}
+
+fn dump_expr(Expr e) -> string {
+    at := sp(e.span)
+    switch e.kind {
+        case Int(v): return "(int {at} {v})"
+        case Float(text): return "(float {at} {hex(text)})"
+        case Char(c): return "(char {at} {c})"
+        case Bool(b): return "(bool {at} {b})"
+        case Str(parts):
+            out := "(str {at}"
+            for p in parts {
+                switch p {
+                    case Lit(text): out += " t:{hex(text)}"
+                    case Val(x, fmt):
+                        out += " (val {dump_expr(x)}"
+                        if fmt != none {
+                            f := fmt.value
+                            out += " f:{f.align},{f.zero},{f.width},{f.prec}"
+                        }
+                        out += ")"
+                }
+            }
+            return out + ")"
+        case Ident(name): return "(id {at} {name})"
+        case Unary(op, x): return "(un {at} {op} {dump_expr(x)})"
+        case Binary(op, l, r): return "(bin {at} {op} {dump_expr(l)} {dump_expr(r)})"
+        case Call(callee, args):
+            out := "(call {at} {dump_expr(callee)}"
+            for a in args {
+                out += " (arg"
+                if a.named {
+                    out += " {a.name}@{sp(a.name_span)}"
+                }
+                out += " {dump_expr(a.value)})"
+            }
+            return out + ")"
+        case Field(base, name, nsp): return "(field {at} {dump_expr(base)} {name} {sp(nsp)})"
+        case Await(x): return "(await {at} {dump_expr(x)})"
+        case Try(x): return "(try {at} {dump_expr(x)})"
+        case Thread(x): return "(thread {at} {dump_expr(x)})"
+        case Unsafe(x): return "(unsafe {at} {dump_expr(x)})"
+        case List(items):
+            out := "(list {at}"
+            for x in items {
+                out += " {dump_expr(x)}"
+            }
+            return out + ")"
+        case MapLit(keys, values):
+            out := "(map {at}"
+            for i, x in keys {
+                out += " {dump_expr(x)} {dump_expr(values[i])}"
+            }
+            return out + ")"
+        case Tuple(items):
+            out := "(tuple {at}"
+            for x in items {
+                out += " {dump_expr(x)}"
+            }
+            return out + ")"
+        case ListComp(c):
+            out := "(comp {at} {dump_expr(c.item)} {c.var} {sp(c.var_span)} {dump_expr(c.iter)}"
+            if c.end != none {
+                out += " (end {dump_expr(c.end.value)} {c.inclusive})"
+            }
+            if c.cond != none {
+                out += " (if {dump_expr(c.cond.value)})"
+            }
+            return out + ")"
+        case Index(base, i): return "(index {at} {dump_expr(base)} {dump_expr(i)})"
+        case Type(t): return "(type {at} {dump_ty(t)})"
+    }
+}
+
+fn dump_block(Block b) -> string {
+    out := "(block {sp(b.span)}"
+    for s in b.stmts {
+        out += " {dump_stmt(s)}"
+    }
+    return out + ")"
+}
+
+fn dump_stmt(Stmt s) -> string {
+    at := sp(s.span)
+    switch s.kind {
+        case Decl(ty, name, nsp, value):
+            out := "(decl {at}"
+            if ty != none {
+                out += " {dump_ty(ty.value)}"
+            }
+            out += " {name} {sp(nsp)}"
+            if value != none {
+                out += " {dump_expr(value.value)}"
+            }
+            return out + ")"
+        case Assign(target, op, value):
+            o := "-"
+            if op != none {
+                o = "{op.value}"
+            }
+            return "(assign {at} {dump_expr(target)} {o} {dump_expr(value)})"
+        case IncDec(target, inc): return "(incdec {at} {dump_expr(target)} {inc})"
+        case Unpack(names, value):
+            out := "(unpack {at}"
+            for n in names {
+                out += " {n.name}@{sp(n.span)}"
+            }
+            return out + " {dump_expr(value)})"
+        case ExprStmt(e): return "(expr {at} {dump_expr(e)})"
+        case If(arms, els):
+            out := "(if {at}"
+            for a in arms {
+                out += " (arm {dump_expr(a.cond)} {dump_block(a.body)})"
+            }
+            if els != none {
+                out += " (else {dump_block(els.value)})"
+            }
+            return out + ")"
+        case While(cond, body): return "(while {at} {dump_expr(cond)} {dump_block(body)})"
+        case For(var, vsp, start, end, inclusive, body):
+            return "(for {at} {var} {sp(vsp)} {dump_expr(start)} {dump_expr(end)} {inclusive} {dump_block(body)})"
+        case ForEach(index, var, vsp, list, body):
+            out := "(foreach {at}"
+            if index != none {
+                out += " {index.value.name}@{sp(index.value.span)}"
+            }
+            return out + " {var} {sp(vsp)} {dump_expr(list)} {dump_block(body)})"
+        case Switch(subject, cases, dflt):
+            out := "(switch {at}"
+            if subject != none {
+                out += " {dump_expr(subject.value)}"
+            }
+            for c in cases {
+                out += " (case"
+                for p in c.pats {
+                    switch p {
+                        case Value(e): out += " (value {dump_expr(e)})"
+                        case Range(a, b): out += " (range {dump_expr(a)} {dump_expr(b)})"
+                    }
+                }
+                out += " {dump_block(c.body)})"
+            }
+            if dflt != none {
+                out += " (default {dump_block(dflt.value)})"
+            }
+            return out + ")"
+        case Break: return "(break {at})"
+        case Continue: return "(continue {at})"
+        case Fallthrough: return "(fallthrough {at})"
+        case Return(e):
+            if e != none {
+                return "(return {at} {dump_expr(e.value)})"
+            }
+            return "(return {at})"
+    }
+}
+
+fn dump_item(Item it, Block[] bodies) -> string {
+    switch it {
+        case Fn(d):
+            out := "(fn {d.name} {sp(d.name_span)} {d.vis} {d.is_async}"
+            if d.recv != none {
+                r := d.recv.value
+                out += " (recv {r.name} {sp(r.span)} {r.is_mut})"
+            }
+            for p in d.params {
+                out += " (param {p.name} {sp(p.span)} {dump_ty(p.ty)} {p.is_mut}"
+                if p.dflt != none {
+                    out += " {dump_expr(p.dflt.value)}"
+                }
+                out += ")"
+            }
+            if d.ret != none {
+                out += " (ret {dump_ty(d.ret.value)})"
+            }
+            return out + " {dump_block(bodies[d.body_at])})"
+        case Include(path, span): return "(include {hex(path)} {sp(span)})"
+        case Const(d):
+            out := "(const {d.name} {sp(d.span)} {d.vis}"
+            if d.ty != none {
+                out += " {dump_ty(d.ty.value)}"
+            }
+            return out + " {dump_expr(d.value)})"
+        case Struct(d):
+            out := "(struct {d.name} {sp(d.span)}"
+            for f in d.fields {
+                out += " (field {f.name} {sp(f.span)} {dump_ty(f.ty)}"
+                if f.dflt != none {
+                    out += " {dump_expr(f.dflt.value)}"
+                }
+                out += ")"
+            }
+            return out + ")"
+        case Enum(d):
+            out := "(enum {d.name} {sp(d.span)}"
+            for m in d.members {
+                out += " (member {m.name} {sp(m.span)}"
+                for t in m.carried {
+                    out += " {dump_ty(t)}"
+                }
+                out += ")"
+            }
+            return out + ")"
+    }
+}
+
+fn dump_ast(byte[] text) {
+    ast, errors := parse_file(text, 0)
+    for it in ast.items {
+        print(dump_item(it, ast.bodies))
+    }
+    print("--")
+    for s in ast.top {
+        print(dump_stmt(s))
+    }
+    for e in errors {
+        print("error {sp(e.span)} {e.msg}")
+        if e.label != "" {
+            print("| label {e.label}")
+        }
+        for n in e.notes {
+            print("| note {n}")
+        }
+    }
+}
+
+// What the loader makes of a program: its files and includes.
+fn dump_files(string entry) {
+    root := path_parent(entry)
+    l := load(entry, root)
+    for i, s in l.srcs {
+        inc := [("{x}") for x in l.includes[i]].join(",")
+        print("file {i} {s.display} {s.text.len} bytes, {l.files[i].items.len} items, includes {inc}")
+    }
+    for e in l.diags {
+        print("error {span_file(e.span)}:{sp(e.span)} {e.msg}")
+        for n in e.notes {
+            print("| note {n}")
+        }
+    }
+}

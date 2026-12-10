@@ -1,0 +1,1411 @@
+// Register allocation (regalloc.rs): leave SSA (phis become parallel
+// copies on edges), work out exactly where each value is alive, let copies
+// share a register when their values never live at the same time, then give
+// registers out in order, spilling the values used least.
+include optimize.cfl
+
+// ---------- registers (x86.rs R) ----------
+
+const R_RAX := 0
+const R_RCX := 1
+const R_RDX := 2
+const R_RBX := 3
+const R_RSP := 4
+const R_RBP := 5
+const R_RSI := 6
+const R_RDI := 7
+const R_R8 := 8
+const R_R9 := 9
+const R_R10 := 10
+const R_R11 := 11
+const R_R12 := 12
+const R_R13 := 13
+const R_R14 := 14
+const R_R15 := 15
+
+fn reg_name(int r) -> string {
+    return ["Rax", "Rcx", "Rdx", "Rbx", "Rsp", "Rbp", "Rsi", "Rdi", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"][r]
+}
+
+// Changed by calls; used for values that don't live across one. rcx and
+// rdx go last: a value alive where a shift by a variable uses cl can't sit
+// in rcx, nor one alive where a divide uses rdx in rdx (see Gen.em_bin).
+fn caller_regs() -> int[] {
+    return [R_RSI, R_RDI, R_R8, R_R9, R_R10, R_RCX, R_RDX]
+}
+
+// Kept by calls (and saved by the function that uses them).
+fn callee_regs() -> int[] {
+    return [R_RBX, R_R12, R_R13, R_R14, R_R15, R_RBP]
+}
+
+fn arg_regs() -> int[] {
+    return [R_RDI, R_RSI, R_RDX, R_RCX, R_R8, R_R9]
+}
+
+// ---------- where values live ----------
+
+const LOC_NONE := 0
+const LOC_REG := 1
+const LOC_XMM := 2
+const LOC_SPILL := 3
+const LOC_CONST := 4
+const LOC_ADDR := 5
+
+// reg: r is the register; xmm: r is 0..13; spill: r is the slot;
+// const: k; addr: addr
+struct Loc {
+    int kind
+    int r
+    int.long k
+    Addr addr
+}
+
+fn loc_reg(int r) -> Loc {
+    return Loc(kind = LOC_REG, r = r)
+}
+
+fn loc_spill(int s) -> Loc {
+    return Loc(kind = LOC_SPILL, r = s)
+}
+
+// xmm registers values get (xmm14 and xmm15 are for instructions)
+const XMMS := 14
+// the first xmm register a call that keeps_upper_xmm leaves alone
+const KEPT_XMM := 8
+
+struct Alloc {
+    Loc[] loc
+    int[] order
+    int[] saved
+}
+
+// ---------- live ranges ----------
+
+// Where each value is alive: (start, end) pairs, sorted, apart. Value v's
+// are the n[v] pairs from off[v] on in s and e.
+struct Ranges {
+    int[] s
+    int[] e
+    int[] off
+    int[] n
+}
+
+// Sorts v's pairs and joins those that touch, in place. (They come almost
+// in order: block after block, backwards inside a block.)
+fn Ranges.normalize(mut self, int v) {
+    n := self.n[v]
+    if n <= 1 {
+        return
+    }
+    o := self.off[v]
+    for x in o + 1..o + n {
+        s := self.s[x]
+        e := self.e[x]
+        j := x
+        while j > o and (self.s[j - 1] > s or (self.s[j - 1] == s and self.e[j - 1] > e)) {
+            self.s[j] = self.s[j - 1]
+            self.e[j] = self.e[j - 1]
+            j -= 1
+        }
+        if j != x {
+            self.s[j] = s
+            self.e[j] = e
+        }
+    }
+    m := o + 1
+    for x in o + 1..o + n {
+        if self.s[x] <= self.e[m - 1] + 1 {
+            self.e[m - 1] = max(self.e[m - 1], self.e[x])
+        } else {
+            self.s[m] = self.s[x]
+            self.e[m] = self.e[x]
+            m += 1
+        }
+    }
+    self.n[v] = m - o
+}
+
+// Are a and b alive at the same time somewhere?
+fn Ranges.overlap(self, int a, int b) -> bool {
+    i := self.off[a]
+    ie := i + self.n[a]
+    j := self.off[b]
+    je := j + self.n[b]
+    while i < ie and j < je {
+        if self.e[i] < self.s[j] {
+            i += 1
+        } else if self.e[j] < self.s[i] {
+            j += 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// a is alive wherever a or b was: the two in order, written after all the
+// others.
+fn Ranges.join(mut self, int a, int b) {
+    i := self.off[a]
+    ie := i + self.n[a]
+    j := self.off[b]
+    je := j + self.n[b]
+    start := self.s.len
+    while i < ie or j < je {
+        s := 0
+        e := 0
+        if j >= je or (i < ie and (self.s[i] < self.s[j] or (self.s[i] == self.s[j] and self.e[i] <= self.e[j]))) {
+            s = self.s[i]
+            e = self.e[i]
+            i += 1
+        } else {
+            s = self.s[j]
+            e = self.e[j]
+            j += 1
+        }
+        m := self.s.len
+        if m > start and s <= self.e[m - 1] + 1 {
+            self.e[m - 1] = max(self.e[m - 1], e)
+        } else {
+            self.s.add(s)
+            self.e.add(e)
+        }
+    }
+    self.off[a] = start
+    self.n[a] = self.s.len - start
+}
+
+// Runtime routines that never touch xmm8..xmm13.
+fn keeps_upper_xmm(Inst i) -> bool {
+    if i.ck != CK_RT {
+        return false
+    }
+    k := rt_kind(i.cf)
+    return k == RT_MSIN or k == RT_MCOS or k == RT_MTAN or k == RT_MFLOOR or k == RT_MCEIL or k == RT_MROUND or k == RT_MATAN or k == RT_MATAN2 or k == RT_MLOG or k == RT_MLOG2 or k == RT_MLOG10 or k == RT_MEXP or k == RT_MPOW or k == RT_MABSF
+}
+
+// Does a call happen while the value is alive (and not just at its edge)?
+// Is the value alive at one of these instructions: read by it (at `at`),
+// made by it (at + 1) or passing by? The points are in order.
+fn Ranges.touches(self, int v, int[] pts) -> bool {
+    for k in self.off[v]..self.off[v] + self.n[v] {
+        lo := 0
+        hi := pts.len
+        while lo < hi {
+            mid := (lo + hi) / 2
+            if pts[mid] + 1 < self.s[k] {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < pts.len and pts[lo] <= self.e[k] {
+            return true
+        }
+    }
+    return false
+}
+
+// An instruction that uses cl for its count: rcx is taken there.
+fn takes_rcx(Inst i) -> bool {
+    return i.op == I_BIN and (i.sub == OP_SHL or i.sub == OP_SHR or i.sub == OP_SAR) and i.b.is_v
+}
+
+// A divide or a multiply's high half: rdx (with rax) is taken there.
+fn takes_rdx(Inst i) -> bool {
+    if i.op != I_BIN {
+        return false
+    }
+    o := i.sub
+    return o == OP_SDIV or o == OP_SREM or o == OP_UDIV or o == OP_UREM or o == OP_SDIV32 or o == OP_SREM32 or o == OP_UDIV32 or o == OP_UREM32 or o == OP_MULHIS or o == OP_MULHIU
+}
+
+fn Ranges.crosses(self, int v, int[] calls) -> bool {
+    for k in self.off[v]..self.off[v] + self.n[v] {
+        s := self.s[k]
+        // the first call past s
+        lo := 0
+        hi := calls.len
+        while lo < hi {
+            mid := (lo + hi) / 2
+            if calls[mid] <= s {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < calls.len and calls[lo] < self.e[k] {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------- leaving SSA ----------
+
+// An edge from a block with several exits to a block with phis gets its
+// own block, so the copies for the phis have somewhere to go.
+fn split_critical(mut LFunc f) {
+    n := f.blocks.len
+    for p in 0..n {
+        ss := sorted_unique(f.blocks[p].term.succs())
+        if ss.len < 2 {
+            continue
+        }
+        for s in ss {
+            if f.blocks[s].phis.len == 0 {
+                continue
+            }
+            e := f.new_block()
+            f.blocks[e].term = t_jmp(s)
+            f.blocks[e].preds = [p]
+            pt := f.blocks[p].term
+            pt.retarget(s, e)
+            f.blocks[p].term = pt
+            for q in 0..f.blocks[s].preds.len {
+                if f.blocks[s].preds[q] == p {
+                    f.blocks[s].preds[q] = e
+                }
+            }
+            for pk in 0..f.blocks[s].phis.len {
+                for pj in 0..f.blocks[s].phis[pk].from.len {
+                    if f.blocks[s].phis[pk].from[pj] == p {
+                        f.blocks[s].phis[pk].from[pj] = e
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn remove_phis(mut LFunc f) {
+    for s in 0..f.blocks.len {
+        if f.blocks[s].phis.len == 0 {
+            continue
+        }
+        phis := f.blocks[s].phis
+        f.blocks[s].phis.clear()
+        preds := f.blocks[s].preds
+        for p in preds {
+            int[] ds := []
+            int[] vs := []
+            for ph in phis {
+                v := phi_from(ph, p)
+                if v >= 0 {
+                    ds.add(ph.d)
+                    vs.add(v)
+                }
+            }
+            if ds.len > 0 {
+                f.blocks[p].insts.add(Inst(op = I_PARCOPY, d = -1, dsts = ds, args = vs))
+            }
+        }
+    }
+}
+
+// How many loops each block is in.
+fn loop_depth(LFunc f, int[] order) -> int[] {
+    int[] sb1 := []
+    idom := dominators(f, order)
+    int[] depth := [0].repeat(f.blocks.len)
+    // the last loop each block was counted in
+    int[] seen := [-1].repeat(f.blocks.len)
+    loops := 0
+    int[] stack := []
+    for s in order {
+        f.blocks[s].term.succs_into(sb1)
+        for h in sb1 {
+            if idom[h] >= 0 and dominates(idom, h, s) {
+                seen[h] = loops
+                depth[h] += 1
+                stack.add(s)
+                while stack.len > 0 {
+                    x := stack.pop()
+                    if seen[x] != loops {
+                        seen[x] = loops
+                        depth[x] += 1
+                        stack.extend(f.blocks[x].preds)
+                    }
+                }
+                loops += 1
+            }
+        }
+    }
+    return depth
+}
+
+// ---------- spilling where it's crowded ----------
+
+// Puts ks in order of ratio[k], smallest first; equal ones stay as they
+// were (a merge sort).
+priv fn sort_by_ratio(mut int[] ks, double[] ratio) {
+    n := ks.len
+    int[] tmp := [0].repeat(n)
+    width := 1
+    while width < n {
+        lo := 0
+        while lo < n {
+            mid := min(lo + width, n)
+            hi := min(lo + 2 * width, n)
+            a := lo
+            b := mid
+            t := lo
+            while a < mid and b < hi {
+                if ratio[ks[b]] < ratio[ks[a]] {
+                    tmp[t] = ks[b]
+                    b += 1
+                } else {
+                    tmp[t] = ks[a]
+                    a += 1
+                }
+                t += 1
+            }
+            while a < mid {
+                tmp[t] = ks[a]
+                a += 1
+                t += 1
+            }
+            while b < hi {
+                tmp[t] = ks[b]
+                b += 1
+                t += 1
+            }
+            lo = hi
+        }
+        for x in 0..n {
+            ks[x] = tmp[x]
+        }
+        width *= 2
+    }
+}
+
+// Where more values are alive than there are registers, some must live on
+// the stack: picked by how little each is used for how much of that
+// crowding it covers. Returns the values left for registers.
+// (crossing: whether each value is alive across a call)
+fn crowded(int[] todo, Ranges ranges, int.long[] weight, bool[] crossing, int np, mut Loc[] loc, mut LFunc f) -> int[] {
+    regs := caller_regs().len + callee_regs().len
+    kept := callee_regs().len
+    // too few values to crowd any place
+    nx := 0
+    for v in todo {
+        if crossing[v] {
+            nx += 1
+        }
+    }
+    if todo.len <= regs and nx <= kept {
+        return todo
+    }
+    // how many are alive at each position (from +1/-1 at range ends)
+    int[] all := [0].repeat(np + 2)
+    int[] across := [0].repeat(np + 2)
+    for v in todo {
+        for j in ranges.off[v]..ranges.off[v] + ranges.n[v] {
+            all[ranges.s[j]] += 1
+            all[ranges.e[j] + 1] -= 1
+            if crossing[v] {
+                across[ranges.s[j]] += 1
+                across[ranges.e[j] + 1] -= 1
+            }
+        }
+    }
+    over := all[0] > regs or across[0] > kept
+    for i in 1..all.len {
+        all[i] += all[i - 1]
+        across[i] += across[i - 1]
+        if all[i] > regs or across[i] > kept {
+            over = true
+        }
+    }
+    if !over {
+        return todo
+    }
+    // the crowded positions (how many are alive at each: sa, and across a
+    // call: sx), and how many of them come before each position: for a
+    // value that doesn't cross a call (too many alive), and for one that
+    // does (or too many of those)
+    int[] sa := []
+    int[] sx := []
+    int[] over_n := [0].repeat(np + 3)
+    int[] over_x := [0].repeat(np + 3)
+    for i in 0..all.len {
+        n := over_n[i]
+        if all[i] > regs {
+            n += 1
+        }
+        if all[i] > regs or across[i] > kept {
+            sa.add(all[i])
+            sx.add(across[i])
+        }
+        over_n[i + 1] = n
+        over_x[i + 1] = sa.len
+    }
+    // (how many positions are still crowded)
+    left_over := sa.len
+    double[] ratio := []
+    int[] ok := []
+    for k in 0..todo.len {
+        v := todo[k]
+        c := 0
+        if crossing[v] {
+            for j in ranges.off[v]..ranges.off[v] + ranges.n[v] {
+                c += over_x[ranges.e[j] + 1] - over_x[ranges.s[j]]
+            }
+        } else {
+            for j in ranges.off[v]..ranges.off[v] + ranges.n[v] {
+                c += over_n[ranges.e[j] + 1] - over_n[ranges.s[j]]
+            }
+        }
+        if c > 0 {
+            ratio.add(double(weight[v]) / double(c))
+            ok.add(k)
+        }
+    }
+    // by ratio, then by place
+    int[] by := [0].repeat(ok.len)
+    for x in 0..ok.len {
+        by[x] = x
+    }
+    sort_by_ratio(by, ratio)
+    bool[] out := [false].repeat(todo.len)
+    for bx in by {
+        if left_over == 0 {
+            break
+        }
+        k := ok[bx]
+        v := todo[k]
+        x := crossing[v]
+        // does it still cover a crowded position? (only those matter, and
+        // no other position gets crowded later)
+        covers := false
+        for j in ranges.off[v]..ranges.off[v] + ranges.n[v] {
+            for q in over_x[ranges.s[j]]..over_x[ranges.e[j] + 1] {
+                if sa[q] > regs or (x and sx[q] > kept) {
+                    covers = true
+                    break
+                }
+            }
+            if covers {
+                break
+            }
+        }
+        if !covers {
+            continue
+        }
+        out[k] = true
+        loc[v].kind = LOC_SPILL
+        loc[v].r = f.slot(1)
+        for j in ranges.off[v]..ranges.off[v] + ranges.n[v] {
+            for q in over_x[ranges.s[j]]..over_x[ranges.e[j] + 1] {
+                was := sa[q] > regs or sx[q] > kept
+                sa[q] -= 1
+                if x {
+                    sx[q] -= 1
+                }
+                if was and !(sa[q] > regs or sx[q] > kept) {
+                    left_over -= 1
+                }
+            }
+        }
+    }
+    int[] left := []
+    for k, v in todo {
+        if !out[k] {
+            left.add(v)
+        }
+    }
+    return left
+}
+
+// ---------- giving out registers ----------
+
+priv fn uf_root(mut int[] g, int start) -> int {
+    v := start
+    while g[v] != v {
+        g[v] = g[g[v]]
+        v = g[v]
+    }
+    return v
+}
+
+priv fn is_fop(Inst i) -> bool {
+    return i.op == I_BIN and (i.sub == OP_FADD or i.sub == OP_FSUB or i.sub == OP_FMUL or i.sub == OP_FDIV)
+}
+
+fn allocate(mut LFunc f) -> Alloc {
+    int[] ub13 := []
+    int[] db12 := []
+    int[] ub11 := []
+    int[] sb10 := []
+    int[] ub9 := []
+    int[] db8 := []
+    int[] ub7 := []
+    int[] ub6 := []
+    int[] ub5 := []
+    int[] ub4 := []
+    int[] ub3 := []
+    int[] db2 := []
+    split_critical(f)
+    remove_phis(f)
+    order := rpo(f)
+    nv := f.nv
+    nb := f.blocks.len
+    Loc[] loc := [Loc()].repeat(nv)
+    args := arg_regs()
+    caller := caller_regs()
+    callee := callee_regs()
+
+    // One walk over the code for all of these:
+    // values that are cheaper to rebuild than to keep
+    bool[] remat := [false].repeat(nv)
+    // doubles: what double arithmetic makes, and values made only by
+    // copies of doubles
+    bool[] fl := [false].repeat(nv)
+    bool[] vector := [false].repeat(nv)
+    int[][] copy_srcs := [[]].repeat(nv)
+    bool[] other_def := [false].repeat(nv)
+    bool[] is_const := [false].repeat(nv)
+    bool[] loads := [false].repeat(nv)
+    // (is there anything that reads a double; a constant too big to rebuild)
+    float_reads := false
+    big_consts := false
+    // positions: uses at even numbers, definitions right after
+    int[] bstart := [0].repeat(nb)
+    int[] bend := [0].repeat(nb)
+    int[] calls := []
+    int[] xcalls := []
+    int[] kcalls := []
+    int[] rcx_pts := []
+    int[] rdx_pts := []
+    // registers a value would like: where an argument goes, or arrives
+    int[] hint := [-1].repeat(nv)
+    // (a double op's result likes its first operand's register)
+    int[] pref := [-1].repeat(nv)
+    p := 0
+    for b in order {
+        bstart[b] = p
+        p += 2
+        for i in f.blocks[b].insts {
+            o := i.op
+            fop := is_fop(i)
+            if o == I_CONST and i.imm >= I32_MIN and i.imm <= I32_MAX {
+                loc[i.d].kind = LOC_CONST
+                loc[i.d].k = i.imm
+                remat[i.d] = true
+            } else if o == I_LEA and (i.addr.base == A_SLOT or i.addr.base == A_RIP) {
+                loc[i.d] = Loc(kind = LOC_ADDR, addr = i.addr)
+                remat[i.d] = true
+            }
+            if fop or (o == I_UN and (i.sub == U_I2F or i.sub == U_FSQRT)) {
+                fl[i.d] = true
+            } else if o == I_VLOAD2 or o == I_VADD or o == I_VZERO or o == I_VLOADF or o == I_VBINF or o == I_VSPLATF or o == I_VPACKF {
+                fl[i.d] = true
+                vector[i.d] = true
+            } else if o == I_VLO or o == I_VHI {
+                fl[i.d] = true
+            } else if o == I_PARCOPY {
+                for k in 0..i.dsts.len {
+                    copy_srcs[i.dsts[k]].add(i.args[k])
+                }
+            } else if o == I_COPY {
+                copy_srcs[i.d].add(i.a)
+            } else if o == I_CONST {
+                is_const[i.d] = true
+                other_def[i.d] = true
+                if !remat[i.d] {
+                    big_consts = true
+                }
+            } else {
+                i.defs_into(db2)
+                for d in db2 {
+                    other_def[d] = true
+                }
+            }
+            if o == I_LOAD {
+                loads[i.d] = true
+            }
+            if fop {
+                pref[i.d] = i.a
+                float_reads = true
+            } else if o == I_FCMP or (o == I_UN and (i.sub == U_F2I or i.sub == U_FSQRT)) {
+                float_reads = true
+            }
+            if takes_rcx(i) {
+                rcx_pts.add(p)
+            }
+            if takes_rdx(i) {
+                rdx_pts.add(p)
+            }
+            if o == I_CALL {
+                calls.add(p)
+                if keeps_upper_xmm(i) {
+                    kcalls.add(p)
+                } else {
+                    xcalls.add(p)
+                }
+                for k in 0..min(i.args.len, 6) {
+                    a := i.args[k]
+                    if args[k] in caller and hint[a] < 0 {
+                        hint[a] = args[k]
+                    }
+                }
+            } else if o == I_PARAM and i.msg < 6 {
+                hint[i.d] = args[i.msg]
+            }
+            p += 2
+        }
+        bend[b] = p
+        p += 2
+    }
+    // an 8-byte load that only double arithmetic uses is a double too
+    // (nothing to find where no double is read)
+    if float_reads {
+        only_float := loads
+        bool[] float_read := [false].repeat(nv)
+        for b in order {
+            for i in f.blocks[b].insts {
+                int[] fu := []
+                if is_fop(i) {
+                    fu.add(i.a)
+                    if i.b.is_v {
+                        fu.add(i.b.v)
+                    }
+                } else if i.op == I_FCMP {
+                    fu.add(i.a)
+                    fu.add(i.b.v)
+                } else if i.op == I_UN and (i.sub == U_F2I or i.sub == U_FSQRT) {
+                    fu.add(i.a)
+                }
+                for u in fu {
+                    float_read[u] = true
+                }
+                int[] either := []
+                if i.op == I_STORE and i.b.is_v {
+                    either.add(i.b.v)
+                } else if i.op == I_BIN and i.sub == OP_XOR and !i.b.is_v and i.b.i == -9223372036854775807 - 1 {
+                    either.add(i.a)
+                }
+                i.uses_into(ub3)
+                for u in ub3 {
+                    if !(u in fu) and !(u in either) {
+                        only_float[u] = false
+                    }
+                }
+            }
+            f.blocks[b].term.uses_into(ub4)
+            for u in ub4 {
+                only_float[u] = false
+            }
+        }
+        for v in 0..nv {
+            if loads[v] and only_float[v] and float_read[v] {
+                fl[v] = true
+            }
+        }
+    }
+    bool[] maybe := [false].repeat(nv)
+    for v in 0..nv {
+        maybe[v] = !fl[v] and !other_def[v] and copy_srcs[v].len > 0
+    }
+    changed := true
+    while changed {
+        changed = false
+        for v in 0..nv {
+            if maybe[v] {
+                for s in copy_srcs[v] {
+                    if !(fl[s] or maybe[s] or is_const[s] or loads[s]) {
+                        maybe[v] = false
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    changed = true
+    while changed {
+        changed = false
+        for v in 0..nv {
+            if maybe[v] and !fl[v] {
+                for s in copy_srcs[v] {
+                    if fl[s] {
+                        fl[v] = true
+                        changed = true
+                        break
+                    }
+                }
+            }
+            if fl[v] and !vector[v] {
+                for s in copy_srcs[v] {
+                    if vector[s] {
+                        vector[v] = true
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    // a constant only double arithmetic uses is read from memory there
+    // (the ones that fit 32 bits are rebuilt anyway)
+    if big_consts {
+        double_only := is_const
+        for b in order {
+            for i in f.blocks[b].insts {
+                int[] float_use := []
+                if is_fop(i) {
+                    float_use.add(i.a)
+                    if i.b.is_v {
+                        float_use.add(i.b.v)
+                    }
+                } else if i.op == I_FCMP {
+                    float_use.add(i.a)
+                    float_use.add(i.b.v)
+                } else if (i.op == I_UN and (i.sub == U_F2I or i.sub == U_FSQRT)) or i.op == I_VSPLATF {
+                    float_use.add(i.a)
+                } else if i.op == I_VPACKF {
+                    float_use.add(i.a)
+                    float_use.add(i.b.v)
+                } else if i.op == I_PARCOPY {
+                    for k in 0..i.dsts.len {
+                        if fl[i.dsts[k]] {
+                            float_use.add(i.args[k])
+                        }
+                    }
+                } else if i.op == I_COPY and fl[i.d] {
+                    float_use.add(i.a)
+                }
+                i.uses_into(ub5)
+                for u in ub5 {
+                    if !(u in float_use) {
+                        double_only[u] = false
+                    }
+                }
+            }
+            f.blocks[b].term.uses_into(ub6)
+            for u in ub6 {
+                double_only[u] = false
+            }
+        }
+        for b in order {
+            for i in f.blocks[b].insts {
+                if i.op == I_CONST and double_only[i.d] and !remat[i.d] {
+                    loc[i.d] = Loc(kind = LOC_CONST, k = i.imm)
+                    remat[i.d] = true
+                }
+            }
+        }
+    }
+
+    // which values are alive on entry to each block. Only a value read in
+    // some block before anything there makes it can be alive between
+    // blocks: those get the bits (bit_of: each one's, or -1)
+    int[] bit_of := [-1].repeat(nv)
+    int[] bit_vals := []
+    // the last block that made each value so far, and that read it first
+    int[] made_in := [-1].repeat(nv)
+    int[] read_in := [-1].repeat(nv)
+    // (block, value) pairs: read before made there; made there
+    int[] gen_b := []
+    int[] gen_v := []
+    int[] kill_b := []
+    int[] kill_v := []
+    for b in order {
+        for i in f.blocks[b].insts {
+            i.uses_into(ub7)
+            for u in ub7 {
+                if !remat[u] and made_in[u] != b and read_in[u] != b {
+                    read_in[u] = b
+                    if bit_of[u] < 0 {
+                        bit_of[u] = bit_vals.len
+                        bit_vals.add(u)
+                    }
+                    gen_b.add(b)
+                    gen_v.add(u)
+                }
+            }
+            i.defs_into(db8)
+            for d in db8 {
+                if made_in[d] != b {
+                    made_in[d] = b
+                    kill_b.add(b)
+                    kill_v.add(d)
+                }
+            }
+        }
+        f.blocks[b].term.uses_into(ub9)
+        for u in ub9 {
+            if !remat[u] and made_in[u] != b and read_in[u] != b {
+                read_in[u] = b
+                if bit_of[u] < 0 {
+                    bit_of[u] = bit_vals.len
+                    bit_vals.add(u)
+                }
+                gen_b.add(b)
+                gen_v.add(u)
+            }
+        }
+    }
+    // (sets of values as bits: block b's words start at b * nw)
+    nw := (bit_vals.len + 63) / 64
+    int.long one := 1
+    int.long[] gen := [int.long(0)].repeat(nb * nw)
+    int.long[] kill := [int.long(0)].repeat(nb * nw)
+    for k in 0..gen_b.len {
+        g := bit_of[gen_v[k]]
+        w := gen_b[k] * nw + g / 64
+        gen[w] = gen[w] | (one << (g % 64))
+    }
+    for k in 0..kill_b.len {
+        g := bit_of[kill_v[k]]
+        if g >= 0 {
+            w := kill_b[k] * nw + g / 64
+            kill[w] = kill[w] | (one << (g % 64))
+        }
+    }
+    int.long[] live_in := [int.long(0)].repeat(nb * nw)
+    int.long[] live_out := [int.long(0)].repeat(nb * nw)
+    changed = true
+    while changed {
+        changed = false
+        oi := order.len - 1
+        while oi >= 0 {
+            b := order[oi]
+            oi -= 1
+            base := b * nw
+            for w in 0..nw {
+                live_out[base + w] = 0
+            }
+            f.blocks[b].term.succs_into(sb10)
+            for s in sb10 {
+                sbase := s * nw
+                for w in 0..nw {
+                    live_out[base + w] = live_out[base + w] | live_in[sbase + w]
+                }
+            }
+            for w in 0..nw {
+                was := live_in[base + w]
+                now := was | (live_out[base + w] & ~kill[base + w]) | gen[base + w]
+                if now != was {
+                    changed = true
+                    live_in[base + w] = now
+                }
+            }
+        }
+    }
+
+    // exact live ranges, and how much each value is used
+    depth := loop_depth(f, order)
+    // (the pairs as they come: value, start, end)
+    int[] pv := []
+    int[] ps := []
+    int[] pe := []
+    int.long[] weight := [int.long(0)].repeat(nv)
+    bool[] used := [false].repeat(nv)
+    // the values alive at the point reached in the block (walked backwards),
+    // each with the end of the range it has open; a range opens at the
+    // block's start unless a definition closes it first
+    bool[] is_open := [false].repeat(nv)
+    int[] open_e := [0].repeat(nv)
+    int[] opened := []
+    for b in order {
+        int.long w := 1
+        for x in 0..min(depth[b], 6) {
+            w *= 8
+        }
+        if opened.len > 0 {
+            opened.clear()
+        }
+        for wi in 0..nw {
+            // (the word's bits from the lowest, a whole empty byte at once)
+            x := live_out[b * nw + wi]
+            bit := 0
+            while x != 0 {
+                if x & 255 == 0 {
+                    x = (x >> 8) & 72057594037927935
+                    bit += 8
+                    continue
+                }
+                if x & 1 != 0 {
+                    v := bit_vals[wi * 64 + bit]
+                    is_open[v] = true
+                    open_e[v] = bend[b]
+                    opened.add(v)
+                    used[v] = true
+                }
+                x = (x >> 1) & 9223372036854775807
+                bit += 1
+            }
+        }
+        f.blocks[b].term.uses_into(ub11)
+        for u in ub11 {
+            if remat[u] {
+                continue
+            }
+            used[u] = true
+            weight[u] += w
+            if !is_open[u] {
+                is_open[u] = true
+                opened.add(u)
+            }
+            open_e[u] = bend[b]
+        }
+        k := f.blocks[b].insts.len - 1
+        while k >= 0 {
+            i := f.blocks[b].insts[k]
+            at := bstart[b] + 2 + 2 * k
+            k -= 1
+            i.defs_into(db12)
+            for d in db12 {
+                if remat[d] {
+                    continue
+                }
+                weight[d] += w
+                if is_open[d] {
+                    pv.add(d)
+                    ps.add(at + 1)
+                    pe.add(open_e[d])
+                    is_open[d] = false
+                } else {
+                    pv.add(d)
+                    ps.add(at + 1)
+                    pe.add(at + 1)
+                }
+            }
+            i.uses_into(ub13)
+            for u in ub13 {
+                if remat[u] {
+                    continue
+                }
+                used[u] = true
+                weight[u] += w
+                if !is_open[u] {
+                    is_open[u] = true
+                    open_e[u] = at
+                    opened.add(u)
+                }
+            }
+        }
+        for v in opened {
+            if is_open[v] {
+                pv.add(v)
+                ps.add(bstart[b])
+                pe.add(open_e[v])
+                is_open[v] = false
+            }
+        }
+    }
+    // each value's pairs together, in the order they came
+    ranges := Ranges(s = [0].repeat(pv.len), e = [0].repeat(pv.len), off = [0].repeat(nv), n = [0].repeat(nv))
+    for v in pv {
+        ranges.n[v] += 1
+    }
+    int[] fill := [0].repeat(nv)
+    np := 0
+    for v in 0..nv {
+        ranges.off[v] = np
+        fill[v] = np
+        np += ranges.n[v]
+    }
+    for k, v in pv {
+        ranges.s[fill[v]] = ps[k]
+        ranges.e[fill[v]] = pe[k]
+        fill[v] += 1
+    }
+    for v in 0..nv {
+        ranges.normalize(v)
+    }
+
+    // a copy's two ends share a register when they're never alive together
+    int[] group := identity_alias(nv)
+    int[] cd_l := []
+    int[] cs_l := []
+    int.long[] cw_l := []
+    for b in order {
+        int.long w := 1
+        for x in 0..min(depth[b], 6) {
+            w *= 8
+        }
+        for i in f.blocks[b].insts {
+            if i.op == I_PARCOPY {
+                for k in 0..i.dsts.len {
+                    cd_l.add(i.dsts[k])
+                    cs_l.add(i.args[k])
+                    cw_l.add(w)
+                }
+            }
+        }
+    }
+    // copies inside loops first: those matter most (stable)
+    int[] corder := [0].repeat(cd_l.len)
+    for k in 0..cd_l.len {
+        corder[k] = k
+    }
+    for x in 1..corder.len {
+        j := x
+        while j > 0 and cw_l[corder[j - 1]] < cw_l[corder[j]] {
+            t := corder[j - 1]
+            corder[j - 1] = corder[j]
+            corder[j] = t
+            j -= 1
+        }
+    }
+    for ci in corder {
+        d := cd_l[ci]
+        s := cs_l[ci]
+        cw := cw_l[ci]
+        if remat[s] or remat[d] or !used[d] or !used[s] or fl[d] != fl[s] {
+            continue
+        }
+        rd := uf_root(group, d)
+        rs := uf_root(group, s)
+        if rd == rs or ranges.overlap(rd, rs) {
+            continue
+        }
+        if fl[d] and ranges.crosses(rd, xcalls) != ranges.crosses(rs, xcalls) {
+            continue
+        }
+        if !fl[d] {
+            xd := ranges.crosses(rd, calls)
+            xs := ranges.crosses(rs, calls)
+            other := rd
+            if xd {
+                other = rs
+            }
+            if xd != xs and cw * 8 <= weight[other] {
+                continue
+            }
+        }
+        group[rs] = rd
+        ranges.join(rd, rs)
+        weight[rd] += weight[rs]
+        if hint[rd] < 0 {
+            hint[rd] = hint[rs]
+        }
+    }
+
+    // give out registers, earliest start first
+    int[] roots := [0].repeat(nv)
+    for v in 0..nv {
+        roots[v] = uf_root(group, v)
+    }
+    int.long[] tkeys := []
+    for v in 0..nv {
+        if roots[v] == v and used[v] and !remat[v] and ranges.n[v] > 0 {
+            tkeys.add(int.long(ranges.s[ranges.off[v]]) * 4294967296 + int.long(v))
+        }
+    }
+    tkeys.sort()
+    int[] xtodo := []
+    int[] todo := []
+    for key in tkeys {
+        v := int(key % 4294967296)
+        if fl[v] {
+            xtodo.add(v)
+        } else {
+            todo.add(v)
+        }
+    }
+    // vectors take their registers first: they can't be spilled
+    int[] xv := []
+    int[] xn := []
+    for v in xtodo {
+        if vector[v] {
+            xv.add(v)
+        } else {
+            xn.add(v)
+        }
+    }
+    xv.extend(xn)
+    xtodo = xv
+    int[][] xocc := [[]].repeat(XMMS)
+    for v in xtodo {
+        if ranges.crosses(v, xcalls) {
+            loc[v] = loc_spill(f.slot(1))
+            continue
+        }
+        low := 0
+        if ranges.crosses(v, kcalls) {
+            low = KEPT_XMM
+        }
+        chosen := -1
+        if pref[v] >= 0 {
+            wl := loc[roots[pref[v]]]
+            if wl.kind == LOC_XMM and xmm_fits(xocc, ranges, v, wl.r, low) {
+                chosen = wl.r
+            }
+        }
+        if chosen < 0 {
+            for x in low..XMMS {
+                if xmm_fits(xocc, ranges, v, x, low) {
+                    chosen = x
+                    break
+                }
+            }
+        }
+        if chosen < 0 {
+            int.long best_cost := 0
+            best := -1
+            for x in low..XMMS {
+                int.long cost := 0
+                for o in xocc[x] {
+                    if ranges.overlap(o, v) {
+                        if vector[o] {
+                            cost = sat_add(cost, 4611686018427387903)
+                        } else {
+                            cost = sat_add(cost, weight[o])
+                        }
+                    }
+                }
+                if best < 0 or cost < best_cost {
+                    best = x
+                    best_cost = cost
+                }
+            }
+            if best >= 0 and best_cost < weight[v] {
+                int[] keep := []
+                int[] out := []
+                for o in xocc[best] {
+                    if ranges.overlap(o, v) {
+                        out.add(o)
+                    } else {
+                        keep.add(o)
+                    }
+                }
+                xocc[best] = keep
+                for o in out {
+                    loc[o] = loc_spill(f.slot(1))
+                }
+                chosen = best
+            }
+        }
+        if chosen >= 0 {
+            xocc[chosen].add(v)
+            loc[v] = Loc(kind = LOC_XMM, r = chosen)
+        } else {
+            loc[v] = loc_spill(f.slot(1))
+        }
+    }
+    // a value copied at the same moment as others would rather not sit
+    // where one of the others goes
+    int[][] beside := [[]].repeat(nv)
+    for b in order {
+        for i in f.blocks[b].insts {
+            if i.op == I_PARCOPY {
+                for k in 0..i.dsts.len {
+                    s := i.args[k]
+                    for k2 in 0..i.dsts.len {
+                        if i.args[k2] != s {
+                            beside[roots[s]].add(roots[i.dsts[k2]])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all := caller
+    all.extend(callee)
+    bool[] crossing := [false].repeat(nv)
+    for v in todo {
+        crossing[v] = ranges.crosses(v, calls)
+    }
+    todo = crowded(todo, ranges, weight, crossing, p + 2, loc, f)
+    int[][] occupants := [[]].repeat(16)
+    // those of them that may still be alive for the values to come
+    int[][] active := [[]].repeat(16)
+    int[] saved := []
+    int[] cands := []
+    int[] taken := []
+    for v in todo {
+        cands.clear()
+        if crossing[v] {
+            cands.extend(callee)
+        } else {
+            no_rcx := rcx_pts.len > 0 and ranges.touches(v, rcx_pts)
+            no_rdx := rdx_pts.len > 0 and ranges.touches(v, rdx_pts)
+            if no_rcx or no_rdx {
+                for r in all {
+                    if !(r == R_RCX and no_rcx) and !(r == R_RDX and no_rdx) {
+                        cands.add(r)
+                    }
+                }
+            } else {
+                cands.extend(all)
+            }
+        }
+        taken.clear()
+        for d in beside[v] {
+            if loc[d].kind == LOC_REG {
+                taken.add(loc[d].r)
+            }
+        }
+        chosen := -1
+        if hint[v] >= 0 and hint[v] in cands and reg_free(active, ranges, v, hint[v]) {
+            chosen = hint[v]
+        }
+        if chosen < 0 {
+            for r in cands {
+                if !(r in taken) and reg_free(active, ranges, v, r) {
+                    chosen = r
+                    break
+                }
+            }
+        }
+        if chosen < 0 and taken.len > 0 {
+            for r in cands {
+                if reg_free(active, ranges, v, r) {
+                    chosen = r
+                    break
+                }
+            }
+        }
+        if chosen < 0 {
+            // evict from the register whose overlapping values cost least
+            int.long best_cost := 0
+            best := -1
+            for r in cands {
+                int.long cost := 0
+                for o in active[r] {
+                    if ranges.overlap(o, v) {
+                        cost += weight[o]
+                    }
+                }
+                if best < 0 or cost < best_cost {
+                    best = r
+                    best_cost = cost
+                }
+            }
+            if best >= 0 and best_cost < weight[v] {
+                int[] keep := []
+                int[] out := []
+                for o in occupants[best] {
+                    if ranges.overlap(o, v) {
+                        out.add(o)
+                    } else {
+                        keep.add(o)
+                    }
+                }
+                occupants[best] = keep
+                active[best] = keep
+                for o in out {
+                    loc[o].kind = LOC_SPILL
+                    loc[o].r = f.slot(1)
+                }
+                chosen = best
+            }
+        }
+        if chosen >= 0 {
+            occupants[chosen].add(v)
+            active[chosen].add(v)
+            loc[v].kind = LOC_REG
+            loc[v].r = chosen
+            if chosen in callee and !(chosen in saved) {
+                saved.add(chosen)
+            }
+        } else {
+            loc[v].kind = LOC_SPILL
+            loc[v].r = f.slot(1)
+        }
+    }
+    // (values that share a register: none of them is a constant or an
+    // address, so the place is all there is to copy)
+    for v in 0..nv {
+        r := roots[v]
+        if r != v and !remat[v] {
+            loc[v].kind = loc[r].kind
+            loc[v].r = loc[r].r
+        }
+    }
+    // a callee-saved register only counts if a value still sits in it
+    int[] kept_saved := []
+    for r in callee {
+        if !(r in saved) {
+            continue
+        }
+        for o in occupants[r] {
+            if loc[o].kind == LOC_REG and loc[o].r == r {
+                kept_saved.add(r)
+                break
+            }
+        }
+    }
+    return Alloc(loc = loc, order = order, saved = kept_saved)
+}
+
+priv fn xmm_fits(int[][] xocc, Ranges ranges, int v, int x, int low) -> bool {
+    if x < low {
+        return false
+    }
+    for o in xocc[x] {
+        if ranges.overlap(o, v) {
+            return false
+        }
+    }
+    return true
+}
+
+// Is register r free all through v's life? Values come by where they
+// start, so one that ended before v starts is done with for good: dropped.
+priv fn reg_free(mut int[][] active, Ranges ranges, int v, int r) -> bool {
+    start := ranges.s[ranges.off[v]]
+    j := 0
+    while j < active[r].len {
+        o := active[r][j]
+        if ranges.e[ranges.off[o] + ranges.n[o] - 1] < start {
+            last := active[r].pop()
+            if j < active[r].len {
+                active[r][j] = last
+            }
+            continue
+        }
+        if ranges.overlap(o, v) {
+            return false
+        }
+        j += 1
+    }
+    return true
+}
+
+// ---------- the text form, with where each value lives ----------
+
+fn loc_text(int x, Loc[] loc) -> string {
+    if x < loc.len {
+        l := loc[x]
+        if l.kind == LOC_REG {
+            return "v{x}@{reg_name(l.r)}"
+        }
+        if l.kind == LOC_SPILL {
+            return "v{x}@s{l.r}"
+        }
+    }
+    return "v{x}"
+}
+
+fn lfunc_dump_at(LFunc f, string name, string[] rnames, string[] rshapes, Loc[] loc) -> string {
+    string[] out := ["fn {name}:"]
+    for bi, b in f.blocks {
+        if b.term.kind == TM_UNREACHABLE and b.insts.len == 0 and b.preds.len == 0 {
+            continue
+        }
+        out.add(" b{bi} preds {int_list_text(b.preds)}")
+        for ph in b.phis {
+            string[] args := []
+            for k in 0..ph.from.len {
+                args.add("b{ph.from[k]}:{loc_text(ph.vals[k], loc)}")
+            }
+            out.add("   {loc_text(ph.d, loc)} = phi {quoted_list(args)}")
+        }
+        for i in b.insts {
+            ds := [loc_text(x, loc) for x in i.defs()].join(",")
+            us := [loc_text(x, loc) for x in i.uses()].join(",")
+            out.add("   {ds} = {inst_kind_text(i, rnames, rshapes)} ({us})")
+        }
+        out.add("   -> {term_text(b.term)} uses {quoted_list([loc_text(x, loc) for x in b.term.uses()])}")
+    }
+    return out.join("\n") + "\n"
+}
+
+priv fn quoted_list(string[] xs) -> string {
+    return "[" + [("\"{x}\"") for x in xs].join(", ") + "]"
+}

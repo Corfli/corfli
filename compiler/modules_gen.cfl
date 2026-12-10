@@ -1,0 +1,77 @@
+// The modules that come with corfli (modules.rs): their files are built
+// into the compiler, for `corfli add` and `corfli fix <module>`.
+include osfs.cfl
+include toml.cfl
+
+const MOD_CONFIG_CONFIG_CFL := embed_file("../modules/config/config.cfl")
+const MOD_CONFIG_EXAMPLE_CFL := embed_file("../modules/config/example.cfl")
+const MOD_CORGAME_CORGAME_CFL := embed_file("../modules/corgame/corgame.cfl")
+const MOD_CORGAME_EXAMPLE_CFL := embed_file("../modules/corgame/example.cfl")
+const MOD_CORGAME_X11_CFL := embed_file("../modules/corgame/x11.cfl")
+const MOD_CORGAME_FBDEV_CFL := embed_file("../modules/corgame/fbdev.cfl")
+const MOD_CORGAME_WIN32_CFL := embed_file("../modules/corgame/win32.cfl")
+const MOD_CORINST_CORINST_CFL := embed_file("../modules/corinst/corinst.cfl")
+const MOD_CORINST_EXAMPLE_CFL := embed_file("../modules/corinst/example.cfl")
+const MOD_CORINST_PAK_CFL := embed_file("../modules/corinst/pak.cfl")
+const MOD_CORINST_SYS_CFL := embed_file("../modules/corinst/sys.cfl")
+const MOD_CORINST_WIN_CFL := embed_file("../modules/corinst/win.cfl")
+const MOD_CORINST_WIZARD_CFL := embed_file("../modules/corinst/wizard.cfl")
+const MOD_CORINST_NIX_CFL := embed_file("../modules/corinst/nix.cfl")
+const MOD_CORINST_PACK_CFL := embed_file("../modules/corinst/pack.cfl")
+const MOD_CORINST_EXAMPLE_PAK := embed_file("../modules/corinst/example.pak")
+const MOD_CSV_CSV_CFL := embed_file("../modules/csv/csv.cfl")
+const MOD_CSV_EXAMPLE_CFL := embed_file("../modules/csv/example.cfl")
+const MOD_GUI_GUI_CFL := embed_file("../modules/gui/gui.cfl")
+const MOD_GUI_EXAMPLE_CFL := embed_file("../modules/gui/example.cfl")
+const MOD_GUI_FONT_CFL := embed_file("../modules/gui/font.cfl")
+const MOD_GUI_X11_CFL := embed_file("../modules/gui/x11.cfl")
+const MOD_GUI_WIN32_CFL := embed_file("../modules/gui/win32.cfl")
+const MOD_GUI_BYTES_CFL := embed_file("../modules/gui/bytes.cfl")
+const MOD_HASH_HASH_CFL := embed_file("../modules/hash/hash.cfl")
+const MOD_HASH_EXAMPLE_CFL := embed_file("../modules/hash/example.cfl")
+const MOD_HASH_CIPHER_CFL := embed_file("../modules/hash/cipher.cfl")
+const MOD_HTTP_HTTP_CFL := embed_file("../modules/http/http.cfl")
+const MOD_HTTP_EXAMPLE_CFL := embed_file("../modules/http/example.cfl")
+const MOD_HTTP_TLS_CFL := embed_file("../modules/http/tls.cfl")
+const MOD_HTTP_X509_CFL := embed_file("../modules/http/x509.cfl")
+const MOD_HTTP_BIG_CFL := embed_file("../modules/http/big.cfl")
+const MOD_NUMBERS_NUMBERS_CFL := embed_file("../modules/numbers/numbers.cfl")
+const MOD_NUMBERS_EXAMPLE_CFL := embed_file("../modules/numbers/example.cfl")
+const MOD_PROTOCOLS_PROTOCOLS_CFL := embed_file("../modules/protocols/protocols.cfl")
+const MOD_PROTOCOLS_EXAMPLE_CFL := embed_file("../modules/protocols/example.cfl")
+const MOD_SOCKETS_SOCKETS_CFL := embed_file("../modules/sockets/sockets.cfl")
+const MOD_SOCKETS_EXAMPLE_CFL := embed_file("../modules/sockets/example.cfl")
+const MOD_SOCKETS_SOCKS_CFL := embed_file("../modules/sockets/socks.cfl")
+const MOD_STATS_STATS_CFL := embed_file("../modules/stats/stats.cfl")
+const MOD_STATS_EXAMPLE_CFL := embed_file("../modules/stats/example.cfl")
+const MOD_TABLE_TABLE_CFL := embed_file("../modules/table/table.cfl")
+const MOD_TABLE_EXAMPLE_CFL := embed_file("../modules/table/example.cfl")
+const MOD_TEXT_TEXT_CFL := embed_file("../modules/text/text.cfl")
+const MOD_TEXT_EXAMPLE_CFL := embed_file("../modules/text/example.cfl")
+const MOD_REGEX_REGEX_CFL := embed_file("../modules/regex/regex.cfl")
+const MOD_REGEX_EXAMPLE_CFL := embed_file("../modules/regex/example.cfl")
+
+struct Module {
+    string name
+    string[] names
+    string[] texts
+}
+
+fn builtin_modules() -> Module[] {
+    Module[] out := []
+    out.add(Module(name = "config", names = ["config.cfl", "example.cfl"], texts = [MOD_CONFIG_CONFIG_CFL, MOD_CONFIG_EXAMPLE_CFL]))
+    out.add(Module(name = "corgame", names = ["corgame.cfl", "example.cfl", "x11.cfl", "win32.cfl", "fbdev.cfl"], texts = [MOD_CORGAME_CORGAME_CFL, MOD_CORGAME_EXAMPLE_CFL, MOD_CORGAME_X11_CFL, MOD_CORGAME_WIN32_CFL, MOD_CORGAME_FBDEV_CFL]))
+    out.add(Module(name = "corinst", names = ["corinst.cfl", "example.cfl", "pak.cfl", "sys.cfl", "win.cfl", "wizard.cfl", "nix.cfl", "pack.cfl", "example.pak"], texts = [MOD_CORINST_CORINST_CFL, MOD_CORINST_EXAMPLE_CFL, MOD_CORINST_PAK_CFL, MOD_CORINST_SYS_CFL, MOD_CORINST_WIN_CFL, MOD_CORINST_WIZARD_CFL, MOD_CORINST_NIX_CFL, MOD_CORINST_PACK_CFL, MOD_CORINST_EXAMPLE_PAK]))
+    out.add(Module(name = "csv", names = ["csv.cfl", "example.cfl"], texts = [MOD_CSV_CSV_CFL, MOD_CSV_EXAMPLE_CFL]))
+    out.add(Module(name = "gui", names = ["gui.cfl", "example.cfl", "font.cfl", "x11.cfl", "win32.cfl", "bytes.cfl"], texts = [MOD_GUI_GUI_CFL, MOD_GUI_EXAMPLE_CFL, MOD_GUI_FONT_CFL, MOD_GUI_X11_CFL, MOD_GUI_WIN32_CFL, MOD_GUI_BYTES_CFL]))
+    out.add(Module(name = "hash", names = ["hash.cfl", "example.cfl", "cipher.cfl"], texts = [MOD_HASH_HASH_CFL, MOD_HASH_EXAMPLE_CFL, MOD_HASH_CIPHER_CFL]))
+    out.add(Module(name = "http", names = ["http.cfl", "example.cfl", "tls.cfl", "x509.cfl", "big.cfl"], texts = [MOD_HTTP_HTTP_CFL, MOD_HTTP_EXAMPLE_CFL, MOD_HTTP_TLS_CFL, MOD_HTTP_X509_CFL, MOD_HTTP_BIG_CFL]))
+    out.add(Module(name = "numbers", names = ["numbers.cfl", "example.cfl"], texts = [MOD_NUMBERS_NUMBERS_CFL, MOD_NUMBERS_EXAMPLE_CFL]))
+    out.add(Module(name = "protocols", names = ["protocols.cfl", "example.cfl"], texts = [MOD_PROTOCOLS_PROTOCOLS_CFL, MOD_PROTOCOLS_EXAMPLE_CFL]))
+    out.add(Module(name = "regex", names = ["regex.cfl", "example.cfl"], texts = [MOD_REGEX_REGEX_CFL, MOD_REGEX_EXAMPLE_CFL]))
+    out.add(Module(name = "sockets", names = ["sockets.cfl", "example.cfl", "socks.cfl"], texts = [MOD_SOCKETS_SOCKETS_CFL, MOD_SOCKETS_EXAMPLE_CFL, MOD_SOCKETS_SOCKS_CFL]))
+    out.add(Module(name = "stats", names = ["stats.cfl", "example.cfl"], texts = [MOD_STATS_STATS_CFL, MOD_STATS_EXAMPLE_CFL]))
+    out.add(Module(name = "table", names = ["table.cfl", "example.cfl"], texts = [MOD_TABLE_TABLE_CFL, MOD_TABLE_EXAMPLE_CFL]))
+    out.add(Module(name = "text", names = ["text.cfl", "example.cfl"], texts = [MOD_TEXT_TEXT_CFL, MOD_TEXT_EXAMPLE_CFL]))
+    return out
+}

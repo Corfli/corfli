@@ -1,0 +1,17 @@
+use basic
+struct V {
+    x = 0.0
+    y = 0.0
+    z = 0.0
+}
+fun add(a, b) {
+    return V(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+fun main() {
+    acc = V(0.0, 0.0, 0.0)
+    step = V(0.5, 0.25, 0.125)
+    for (i in 0 to 20000000) {
+        acc = add(acc, step)
+    }
+    printl(acc.x, acc.y, acc.z)
+}

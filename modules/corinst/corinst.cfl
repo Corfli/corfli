@@ -1,0 +1,1737 @@
+// corinst: installers that pack your files into the program you build
+//
+// Pack your files once, build a setup program around the pack, and the
+// program you build is the installer: it unpacks the files where they go,
+// and it's also the uninstaller it leaves behind.
+//
+//   corfli run modules/corinst/pack.cfl -- -o hello.pak --version 1.0 out/hello.exe
+//
+//   // setup.cfl, built with: corfli build -w setup.cfl
+//   include modules/corinst
+//   s := Installer(name = "Hello", program = "hello.exe")
+//   s.files(embed_file("hello.pak"))
+//   s.run()
+//
+// On Windows it's the classic setup wizard (welcome, license, folder,
+// options, progress, finish), for the user who runs it (no administrator
+// rights) or for everyone; it shows up in Settings > Apps with an
+// uninstaller. On Linux it asks the same in the terminal.
+//
+// What's here:
+//   Pack()                    p.add(name, file)  p.add_folder(name, folder)
+//                             p.add_text(name, text)  p.add_bytes(name, bytes)
+//                             p.icon(".ico file")  p.set(key, value)  p.save(path)
+//   unpack(pak, folder)       just the files into a folder, no questions
+//   pak_read(pak)             a pack's files and notes, to use as you like
+//   Installer(...)            the installer: see the fields below
+//   s.files(pak)              a pack to install (embed_file("x.pak"))
+//   s.offer(id, label, on)    a box on the options page; built in: "desktop",
+//                             "path", "start_menu"; yours: s.picked(id) after
+//   s.run()                   everything, then ends the program (exit code 0
+//                             installed, 1 failed, 2 cancelled)
+//   s.start() s.install() s.finish()   the same in steps, for your own in between
+//   s.added(path)             a file your code made: the uninstaller removes it
+//
+// Setup takes /S (no questions), /D=folder, --all-users / --just-me,
+// --set id=on|off, --<id> / --no-<id>, --uninstall, --help.
+
+include pak.cfl
+include wizard.cfl
+include nix.cfl
+
+// How much the installer asks.
+enum Ask {
+    // the classic pages, one after another
+    wizard
+    // one question (install it?), then the progress and done
+    confirm
+    // nothing: it installs straight away (still saying when it fails)
+    nothing
+}
+
+// Who it's installed for.
+enum Scope {
+    // the person running it: no administrator rights needed
+    user
+    // everyone on the computer (Program Files, /opt): needs them
+    machine
+    // a page asks
+    choose
+}
+
+struct InstallOption {
+    string id
+    string label
+    bool on
+}
+
+struct Installer {
+    // ----- what it installs -----
+    // the name shown everywhere; the version (default: the pack's notes)
+    string name
+    string version
+    string publisher
+    // the name the system knows it by (Settings > Apps, file names);
+    // default: the name without spaces
+    string id
+    // a web page about it (Settings > Apps links to it)
+    string url
+    // the main program among the files ("hello.exe", "bin/hello"): the
+    // shortcuts start it, and the last page offers to
+    string program
+    // ----- what it asks -----
+    Ask ask
+    Scope scope
+    bool welcome := true
+    // a license to accept before installing ("": none); RTF works too
+    string license
+    bool choose_folder := true
+    bool options_page := true
+    bool ready_page := true
+    // where it goes ("": %LOCALAPPDATA%\Programs\<name>, Program Files,
+    // ~/.local/share/<id> or /opt/<id>); %VARIABLES% and ~ work
+    string folder
+    // a Start menu entry for `program`, without asking (offer
+    // "start_menu" to ask)
+    bool start_menu := true
+    // offer to start `program` on the last page
+    bool launch := true
+    // Linux: `program` runs in a terminal (its menu entry opens one)
+    bool terminal
+    // ----- the words and the look -----
+    // the window's title (default "<name> Setup")
+    string title
+    // what the first page says, and what the last page adds
+    string welcome_text
+    string finish_text
+    // grey text at the bottom left ("" for none)
+    string branding := "corinst"
+    // the color of the first and last pages' panel, as 0xRRGGBB
+    int accent := 0x2F6DB5
+    // the uninstaller's file name (default uninstall.exe / uninstall)
+    string uninstaller
+    // ----- what happened (read these after start / install) -----
+    // the folder it went into
+    string dir
+    bool machine
+    // no questions (/S)
+    bool quiet
+    // this run removes it (the uninstaller, or --uninstall)
+    bool removing
+    // it was installed already: then this is the version that was
+    bool upgrade
+    string old_version
+    // 0 done, 1 failed, 2 cancelled
+    int code
+    string error
+    // arguments corinst didn't know, for your code
+    string[] rest
+    // ----- inside -----
+    string[] packs
+    Pak[] paks
+    InstallOption[] options
+    string[] log
+    string[] old_log
+    string[] made
+    string[] extra
+    CiWin ui
+    bool resume
+    bool want_launch
+    bool launch_flag
+    bool helped
+    byte[] ico
+    int shown := -1
+    int.long un_size
+}
+
+// ---------- what your setup says ----------
+
+// A pack to install (the text of a .pak file: embed_file("hello.pak")).
+fn Installer.files(mut self, string pak) {
+    self.packs.add(pak)
+}
+
+// A box on the options page. "desktop" (a desktop shortcut), "path" (the
+// folder on the PATH) and "start_menu" (a Start menu entry) corinst does
+// itself; for others, look at s.picked(id) after s.start(). In a label, &
+// marks the key that ticks it (Alt+that letter); && is an & itself.
+fn Installer.offer(mut self, string id, string label := "", bool on := true) {
+    for k, o in self.options {
+        if o.id == id {
+            self.options[k].on = on
+            if label != "" {
+                self.options[k].label = label
+            }
+            return
+        }
+    }
+    self.options.add(InstallOption(id = id, label = label, on = on))
+}
+
+// Whether an option's box was ticked (false: not offered, or not ticked).
+fn Installer.picked(self, string id) -> bool {
+    for o in self.options {
+        if o.id == id {
+            return o.on
+        }
+    }
+    return false
+}
+
+fn Installer.offered(self, string id) -> bool {
+    for o in self.options {
+        if o.id == id {
+            return true
+        }
+    }
+    return false
+}
+
+// A file your own code made in the install: the uninstaller removes it too.
+fn Installer.added(mut self, string path) {
+    self.extra.add(path)
+}
+
+// Everything: asks, installs, says it's done, and ends the program with
+// its exit code (0 installed or removed, 1 failed, 2 cancelled).
+fn Installer.run(mut self) {
+    if self.start() {
+        if self.install() {
+            self.finish()
+        } else {
+            self.failed()
+        }
+    }
+    self.ui.close()
+    exit(self.code)
+}
+
+// ---------- names, places, defaults ----------
+
+fn ci_id_of(string name) -> string {
+    out := ""
+    for c in name {
+        if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' {
+            out += "{c}"
+        }
+    }
+    if out == "" {
+        return "app"
+    }
+    return out
+}
+
+fn ci_size_text(int.long n) -> string {
+    if n < 1024 {
+        return "{n} bytes"
+    }
+    if n < 1024 * 1024 {
+        return "{(n + 1023) / 1024} KB"
+    }
+    tenths := (n * 10 + 1024 * 1024 - 1) / (1024 * 1024)
+    return "{tenths / 10}.{tenths % 10} MB"
+}
+
+// yyyymmdd for a time in seconds since 1970.
+fn ci_date(int.long secs) -> string {
+    z := secs / 86400 + 719468
+    era := z / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    d := doy - (153 * mp + 2) / 5 + 1
+    m := mp + 3
+    if mp >= 10 {
+        m = mp - 9
+    }
+    y := yoe + era * 400
+    if m <= 2 {
+        y += 1
+    }
+    return "{y:04}{m:02}{d:02}"
+}
+
+// A label without its keyboard marks: "Add to the &PATH" -> "Add to the
+// PATH" (&& is an & itself).
+fn ci_plain(string label) -> string {
+    out := ""
+    amp := false
+    for c in label {
+        if c == '&' and !amp {
+            amp = true
+            continue
+        }
+        amp = false
+        out += "{c}"
+    }
+    return out
+}
+
+fn ci_known_label(string id, string name) -> string {
+    switch id {
+        case "desktop":
+            return "Create a desktop shortcut"
+        case "start_menu":
+            if os == "windows" {
+                return "Create a Start menu entry"
+            }
+            return "Add it to the applications menu"
+        case "path":
+            return "Add {name.replace("&", "&&")} to the PATH (so it runs from any terminal)"
+        default:
+            return id
+    }
+}
+
+// The Apps key in the registry, and its root.
+fn Installer.apps_key(self) -> (int.long, string) {
+    if self.machine {
+        return CI_HKLM, CI_APPS + self.id
+    }
+    return CI_HKCU, CI_APPS + self.id
+}
+
+fn Installer.default_folder(self) -> string {
+    if self.folder != "" {
+        if os == "windows" {
+            return ci_trim_sep(ci_expand(self.folder))
+        }
+        return ci_trim_sep(ci_nix_home(self.folder))
+    }
+    if os == "windows" {
+        if self.machine {
+            pf := ci_expand("%ProgramFiles%")
+            return ci_join(pf, self.name)
+        }
+        local := ci_known(0x1C)
+        if local == "" {
+            local = ci_expand("%LOCALAPPDATA%")
+        }
+        return ci_join(ci_join(local, "Programs"), self.name)
+    }
+    if self.machine {
+        return "/opt/" + self.id.lower()
+    }
+    data := env("XDG_DATA_HOME")
+    if data == "" {
+        data = ci_join(ci_home(), ".local/share")
+    }
+    return ci_join(data, self.id.lower())
+}
+
+// The packs' notes and icon, and every default filled in.
+fn Installer.prepare(mut self) -> bool {
+    if self.packs.len == 0 {
+        self.error = "this setup has no files in it (give it a pack: s.files(embed_file(\"x.pak\")))"
+        return false
+    }
+    for text in self.packs {
+        k := pak_open(text)
+        // (just far enough for the notes and the list, and the icon)
+        while !k.done and k.error == "" and !k.head {
+            k.step(4096)
+        }
+        if k.error != "" {
+            self.error = k.error
+            return false
+        }
+        icon := k.file(".corinst/icon.ico")
+        if icon != none and self.ico.len == 0 {
+            while !k.done and !k.has(icon.value) {
+                k.step(65536)
+            }
+            if k.error == "" {
+                self.ico = k.data(icon.value)
+            }
+        }
+        if self.name == "" {
+            self.name = k.note("name")
+        }
+        if self.version == "" {
+            self.version = k.note("version")
+        }
+        if self.publisher == "" {
+            self.publisher = k.note("publisher")
+        }
+        self.paks.add(k)
+    }
+    if self.name == "" {
+        self.name = "the program"
+    }
+    if self.id == "" {
+        self.id = ci_id_of(self.name)
+    }
+    if self.title == "" {
+        self.title = "{self.name} Setup"
+    }
+    if self.uninstaller == "" {
+        if os == "windows" {
+            self.uninstaller = "uninstall.exe"
+        } else {
+            self.uninstaller = "uninstall"
+        }
+    }
+    for k, o in self.options {
+        if o.label == "" {
+            self.options[k].label = ci_known_label(o.id, self.name)
+        }
+    }
+    return true
+}
+
+// The name and version together ("Hello 1.2").
+fn Installer.full_name(self) -> string {
+    if self.version == "" {
+        return self.name
+    }
+    return "{self.name} {self.version}"
+}
+
+// How many bytes the installed files come to (with the uninstaller).
+fn Installer.files_size(self) -> int.long {
+    total := self.un_size
+    for k in self.paks {
+        total += k.size()
+    }
+    return total
+}
+
+// How much disk space the install takes: the files and the uninstaller
+// (a copy of this program).
+fn Installer.space(self) -> int.long {
+    total := max(ci_size(ci_self()), 0)
+    for k in self.paks {
+        total += k.size()
+    }
+    return total
+}
+
+// How many bytes the packs unpack to.
+fn Installer.need(self) -> int.long {
+    total := int.long(0)
+    for k in self.paks {
+        total += k.total
+    }
+    return total
+}
+
+// ---------- arguments ----------
+
+fn ci_opt_id(string s) -> string {
+    return s.replace("-", "_")
+}
+
+fn Installer.set_option(mut self, string id, bool on) -> bool {
+    for k, o in self.options {
+        if ci_opt_id(o.id) == ci_opt_id(id) {
+            self.options[k].on = on
+            return true
+        }
+    }
+    return false
+}
+
+fn Installer.read_args(mut self) {
+    i := 0
+    while i < args.len {
+        a := args[i]
+        low := a.lower()
+        i += 1
+        if low == "/s" or low == "/silent" or low == "/verysilent" or low == "/quiet" or low == "/q" or low == "--quiet" or low == "-q" or low == "--silent" {
+            self.quiet = true
+        } else if low.starts_with("/d=") {
+            self.folder = a.slice(3, a.len).replace("\"", "")
+            self.choose_folder = false
+        } else if low.starts_with("/dir=") {
+            self.folder = a.slice(5, a.len).replace("\"", "")
+            self.choose_folder = false
+        } else if low == "--dir" and i < args.len {
+            self.folder = args[i]
+            self.choose_folder = false
+            i += 1
+        } else if low == "--uninstall" or low == "/uninstall" {
+            self.removing = true
+        } else if low == "--all-users" or low == "/allusers" {
+            self.scope = Scope.machine
+        } else if low == "--just-me" or low == "/currentuser" {
+            self.scope = Scope.user
+        } else if low == "--resume" {
+            self.resume = true
+        } else if low == "--launch" {
+            self.launch_flag = true
+        } else if low == "--set" and i < args.len {
+            kv := args[i].split("=")
+            i += 1
+            if kv.len == 2 {
+                v := kv[1].lower()
+                self.set_option(kv[0], v == "on" or v == "1" or v == "yes" or v == "true")
+            }
+        } else if low == "/?" or low == "--help" or low == "-h" or low == "/help" {
+            self.helped = true
+        } else if low.starts_with("--no-") and self.set_option(low.slice(5, low.len), false) {
+            // (an option turned off)
+        } else if low.starts_with("--") and self.set_option(low.slice(2, low.len), true) {
+            // (an option turned on)
+        } else {
+            self.rest.add(a)
+        }
+    }
+}
+
+fn Installer.usage(self) -> string {
+    me := ci_name(ci_self())
+    text := "{self.title}\n\n{me} [/S] [/D=folder] [--all-users | --just-me]"
+    for o in self.options {
+        text += " [--no-{o.id.replace("_", "-")}]"
+    }
+    text += "\n{me} --uninstall [/S]\n\n"
+    text += "/S  install without asking anything\n/D=folder  where it goes\n"
+    text += "--all-users  for everyone on the computer (administrator rights)\n--just-me  for you only\n"
+    if self.options.len > 0 {
+        text += "--set id=on|off  an option:"
+        for o in self.options {
+            text += " {o.id}"
+        }
+        text += "\n"
+    }
+    text += "\nExit code 0: done, 1: it failed, 2: cancelled."
+    return text
+}
+
+// ---------- telling the person ----------
+
+fn Installer.tell(self, string text, bool bad) {
+    if self.quiet {
+        if bad {
+            ci_err(text)
+        }
+        return
+    }
+    if os == "windows" {
+        // MB_ICONERROR or MB_ICONINFORMATION
+        flags := 0x40
+        if bad {
+            flags = 0x10
+        }
+        h := int.long(0)
+        if self.ui.open {
+            h = self.ui.hwnd
+        }
+        ci_box(h, self.title, text, flags)
+        return
+    }
+    ci_line("")
+    ci_nix_text(text)
+    ci_line("")
+}
+
+fn Installer.failed(mut self) {
+    if self.code == 2 {
+        return
+    }
+    self.code = 1
+    if self.error == "" {
+        self.error = "something went wrong"
+    }
+    if os == "windows" and self.ui.open and !self.quiet {
+        self.finish_page(false)
+        return
+    }
+    self.tell("{self.name} couldn't be installed: {self.error}", true)
+}
+
+// ---------- what's installed already ----------
+
+fn ci_log_read(string file) -> string[] {
+    got := try read_file(file)
+    if got == none {
+        return []
+    }
+    return got.value.lines()
+}
+
+// Finds an earlier install: where, which version, how its options were.
+fn Installer.find_old(mut self) {
+    found := false
+    dir := ""
+    version := ""
+    opts := ""
+    if os == "windows" {
+        for root in [CI_HKCU, CI_HKLM] {
+            ok, d := ci_reg_get(root, CI_APPS + self.id, "InstallLocation")
+            if ok and d != "" and !found {
+                found = true
+                dir = d
+                if root == CI_HKLM {
+                    self.machine = true
+                }
+                okv, v := ci_reg_get(root, CI_APPS + self.id, "DisplayVersion")
+                version = v
+                oko, o := ci_reg_get(root, CI_APPS + self.id, "CorinstOptions")
+                opts = o
+            }
+        }
+    } else {
+        for m in [false, true] {
+            rec := ci_nix_record(self.id, m)
+            if !found and ci_kind(rec) == 1 {
+                for line in ci_log_read(rec) {
+                    kv := line.split("=")
+                    if kv.len < 2 {
+                        continue
+                    }
+                    value := line.slice(kv[0].len + 1, line.len)
+                    switch kv[0] {
+                        case "dir":
+                            dir = value
+                        case "version":
+                            version = value
+                        case "options":
+                            opts = value
+                        default:
+                    }
+                }
+                if dir != "" {
+                    found = true
+                    self.machine = m
+                }
+            }
+        }
+    }
+    if !found {
+        return
+    }
+    self.upgrade = true
+    self.old_version = version
+    if self.folder == "" {
+        self.folder = dir
+        // (an update goes where it was: no need to ask)
+        self.choose_folder = false
+    }
+    for pair in opts.split(",") {
+        kv := pair.split("=")
+        if kv.len == 2 {
+            self.set_option(kv[0], kv[1] == "1")
+        }
+    }
+    self.old_log = ci_log_read(ci_join(dir, self.log_name()))
+}
+
+fn Installer.log_name(self) -> string {
+    if os == "windows" {
+        return "uninstall.dat"
+    }
+    return ".uninstall.dat"
+}
+
+// ---------- starting ----------
+
+// Reads the arguments and asks everything: true when it should install
+// now. As the uninstaller (or with --uninstall) it removes the program
+// instead, and gives false (see .removing and .code).
+fn Installer.start(mut self) -> bool {
+    self.code = 0
+    if !self.prepare() {
+        self.code = 1
+        self.tell(self.error, true)
+        return false
+    }
+    // an earlier install's place and choices first: the arguments go over them
+    self.find_old()
+    self.read_args()
+    me := ci_name(ci_self()).lower()
+    un := self.uninstaller.lower()
+    if me == un {
+        self.removing = true
+    }
+    if self.helped {
+        if os == "windows" {
+            ci_box(0, self.title, self.usage(), 0x40)
+        } else {
+            ci_line(self.usage())
+        }
+        self.code = 0
+        return false
+    }
+    if self.removing {
+        self.remove()
+        return false
+    }
+    // the ask the setup was built with; /S over all
+    if self.quiet {
+        self.ask = Ask.nothing
+    }
+    switch self.scope {
+        case Scope.machine:
+            self.machine = true
+        case Scope.user:
+            if !self.upgrade {
+                self.machine = false
+            }
+        default:
+    }
+    if self.machine and !self.admin_or_elevate("") {
+        return false
+    }
+    self.dir = self.default_folder()
+    switch self.ask {
+        case Ask.wizard:
+            if os == "windows" {
+                return self.win_pages()
+            }
+            return self.nix_pages()
+        case Ask.confirm:
+            q := "Install {self.full_name()}?\n\nIt goes in {self.dir}."
+            if self.upgrade {
+                q = "Update {self.name} to {self.version}?\n\nIt's in {self.dir}."
+            }
+            if os == "windows" {
+                // MB_YESNO | MB_ICONQUESTION
+                if ci_box(0, self.title, q, 0x4 | 0x20) != 6 {
+                    self.code = 2
+                    return false
+                }
+                return self.open_progress()
+            }
+            ci_nix_title(self.title)
+            ci_nix_text(q)
+            if !ci_nix_yes("  Install it?", true) {
+                self.code = 2
+                return false
+            }
+            return true
+        default:
+            if os == "windows" and !self.quiet {
+                return self.open_progress()
+            }
+            return true
+    }
+    return true
+}
+
+// For everyone needs administrator rights (root on Linux): true when this
+// run has them; else, on Windows, setup runs again as administrator (with
+// these extra arguments) and this one ends with its code.
+fn Installer.admin_or_elevate(mut self, string more) -> bool {
+    if os == "windows" {
+        if ci_is_admin() {
+            return true
+        }
+        string[] parts := []
+        for a in args {
+            parts.add(ci_quote(a))
+        }
+        if !parts.contains("--all-users") {
+            parts.add("--all-users")
+        }
+        if more != "" {
+            parts.add(more)
+        }
+        h := int.long(0)
+        if self.ui.open {
+            h = self.ui.hwnd
+            ci_show(h, false)
+        }
+        r := ci_elevate(parts.join(" "), h)
+        self.ui.close()
+        if r < 0 {
+            self.code = 2
+            if !self.quiet {
+                ci_box(0, self.title, "Installing {self.name} for everyone needs administrator rights, and Windows didn't get them.", 0x30)
+            }
+        } else {
+            self.code = int(r)
+        }
+        return false
+    }
+    if ci_root() {
+        return true
+    }
+    self.code = 1
+    self.error = "installing for everyone needs root: run it with sudo"
+    self.tell(self.error, true)
+    return false
+}
+
+// ---------- the wizard (Windows) ----------
+
+fn Installer.open_ui(mut self) -> bool {
+    if self.ui.open {
+        return true
+    }
+    t := self.title
+    ico := self.ico
+    accent := self.accent
+    brand := self.branding
+    if !self.ui.start(t, ico, accent, brand) {
+        self.error = "Windows didn't open the setup window"
+        self.code = 1
+        return false
+    }
+    return true
+}
+
+// The window, straight on the progress page (for Ask.confirm and nothing).
+fn Installer.open_progress(mut self) -> bool {
+    if !self.open_ui() {
+        self.tell(self.error, true)
+        return false
+    }
+    self.progress_page()
+    self.ui.ready(0)
+    return true
+}
+
+fn Installer.pages(self) -> string[] {
+    string[] list := []
+    if self.welcome and !self.resume {
+        list.add("welcome")
+    }
+    if self.license != "" and !self.resume {
+        list.add("license")
+    }
+    if self.scope == Scope.choose and !self.resume and !self.upgrade {
+        list.add("scope")
+    }
+    if self.choose_folder {
+        list.add("folder")
+    }
+    if self.options_page and self.options.len > 0 {
+        list.add("options")
+    }
+    if self.ready_page {
+        list.add("ready")
+    }
+    return list
+}
+
+// Asks, page by page: true to install, false when cancelled.
+fn Installer.win_pages(mut self) -> bool {
+    if !self.open_ui() {
+        self.tell(self.error, true)
+        return false
+    }
+    list := self.pages()
+    if list.len == 0 {
+        self.progress_page()
+        self.ui.ready(0)
+        return true
+    }
+    at := 0
+    accepted := false
+    while true {
+        page := list[at]
+        last := at == list.len - 1
+        nxt := "&Next >"
+        if last {
+            nxt = "&Install"
+        }
+        self.show_page(page, accepted)
+        self.ui.buttons(nxt, at > 0, page != "license" or accepted, true)
+        self.ui.ready(self.focus_for(page))
+        while true {
+            ev := self.ui.wait()
+            if ev == CI_EV_CHANGE {
+                if page == "license" {
+                    accepted = ci_checked(self.ui.checks[0])
+                    ci_enable(self.ui.next, accepted)
+                }
+                continue
+            }
+            if ev == CI_EV_BROWSE {
+                self.browse()
+                continue
+            }
+            if ev == CI_EV_CANCEL or ev == CI_EV_CLOSE {
+                if !self.ui.open or self.sure_to_quit() {
+                    self.code = 2
+                    return false
+                }
+                continue
+            }
+            if ev == CI_EV_BACK and at > 0 {
+                self.take_page(page)
+                at -= 1
+                break
+            }
+            if ev == CI_EV_NEXT {
+                if !self.take_page(page) {
+                    continue
+                }
+                if page == "scope" and self.machine and !self.admin_or_elevate("--resume") {
+                    return false
+                }
+                if last {
+                    self.progress_page()
+                    return true
+                }
+                at += 1
+                break
+            }
+        }
+    }
+    return false
+}
+
+fn Installer.focus_for(self, string page) -> int.long {
+    if page == "folder" {
+        return self.ui.edit
+    }
+    return 0
+}
+
+fn Installer.sure_to_quit(mut self) -> bool {
+    // MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2
+    a := self.ui.ask("Setup isn't finished. If you quit now, {self.name} won't be installed.\n\nYou can run Setup again another time to install it.\n\nQuit Setup?", 0x4 | 0x20 | 0x100)
+    return a == 6
+}
+
+fn Installer.show_page(mut self, string page, bool accepted) {
+    n := self.name
+    switch page {
+        case "welcome":
+            text := self.welcome_text
+            if text == "" {
+                if self.upgrade and self.old_version != "" and self.old_version != self.version {
+                    text = "{n} {self.old_version} is installed. This updates it to {self.version}.\n\nClose {n} if it's running before you go on."
+                } else if self.upgrade {
+                    text = "{self.full_name()} is installed already. This installs it again.\n\nClose {n} if it's running before you go on."
+                } else {
+                    text = "This installs {self.full_name()} on your computer.\n\nIt's best to close other programs before you go on."
+                }
+            }
+            text += "\n\nClick Next to go on, or Cancel to quit Setup."
+            v := self.version
+            self.ui.outer("Welcome to the {n} Setup", text, n, v)
+        case "license":
+            self.ui.inner("License Agreement", "Please read this before installing {n}.")
+            self.ui.text("Please read the following license agreement. You have to accept it to install {n}.", 40, 68, 420, 30)
+            lic := self.license
+            self.ui.reader(lic, 40, 100, 420, 152)
+            self.ui.radio("I &accept the agreement", accepted, true, 40, 260, 420)
+            self.ui.radio("I &do not accept the agreement", !accepted, false, 40, 282, 420)
+        case "scope":
+            self.ui.inner("Who It's For", "Install {n} for you, or for everyone on this computer.")
+            self.ui.text("Who should be able to use {n}?", 40, 74, 420, 20)
+            self.ui.radio("&Just me (no administrator rights needed)", !self.machine, true, 40, 104, 420)
+            self.ui.radio("&Everyone on this computer (needs administrator rights)", self.machine, false, 40, 128, 420)
+        case "folder":
+            self.ui.inner("Where It Goes", "Choose the folder to install {n} in.")
+            self.ui.text("Setup will install {n} in this folder.\n\nTo go on, click Next. To pick another folder, click Browse.", 40, 72, 420, 52)
+            d := self.dir
+            self.ui.folder_box(d, 134)
+            space := ci_size_text(self.space())
+            self.ui.text("It needs {space} of disk space.", 40, CI_H - 84, 420, 18)
+        case "options":
+            self.ui.inner("Options", "What else should Setup do?")
+            self.ui.text("Choose what else Setup should do while it installs {n}, then click Next.", 40, 72, 420, 30)
+            y := 108
+            for o in self.options {
+                label := o.label
+                self.ui.checkbox(label, o.on, 40, y, 420)
+                y += 24
+            }
+        case "ready":
+            self.ui.inner("Ready to Install", "Setup is ready to install {n} on your computer.")
+            self.ui.text("Click Install to go on, or Back to change something.", 40, 72, 420, 20)
+            summary := "Folder:\n      {self.dir}"
+            if self.machine {
+                summary += "\n\nFor everyone on this computer"
+            }
+            string[] chosen := []
+            for o in self.options {
+                if o.on {
+                    chosen.add("      " + ci_plain(o.label))
+                }
+            }
+            if chosen.len > 0 {
+                summary += "\n\nAlso:\n" + chosen.join("\n")
+            }
+            self.ui.text(summary, 40, 104, 420, 170)
+        default:
+    }
+}
+
+// Reads what a page was set to; false (staying on it) when it isn't right.
+fn Installer.take_page(mut self, string page) -> bool {
+    switch page {
+        case "scope":
+            self.machine = ci_checked(self.ui.checks[1])
+            self.dir = self.default_folder()
+        case "folder":
+            d := ci_trim_sep(ci_expand(ci_window_text(self.ui.edit)))
+            if d.len < 3 or !(d[1] == ':' or d.starts_with("\\\\")) {
+                self.ui.ask("Please type a full folder path, like C:\\Programs\\{self.name}.", 0x30)
+                return false
+            }
+            if d.contains("*") or d.contains("?") or d.contains("<") or d.contains(">") or d.contains("|") or d.slice(2, d.len).contains(":") {
+                self.ui.ask("A folder's name can't have * ? < > | or : in it.", 0x30)
+                return false
+            }
+            if !ci_same(d, self.dir) and ci_kind(d) == 2 and ci_list(d).len > 0 {
+                if self.ui.ask("The folder\n\n{d}\n\nhas files in it already. Install {self.name} there anyway?", 0x4 | 0x30) != 6 {
+                    return false
+                }
+            }
+            self.dir = d
+        case "options":
+            for k, o in self.options {
+                if k < self.ui.checks.len {
+                    self.options[k].on = ci_checked(self.ui.checks[k])
+                }
+            }
+        default:
+    }
+    return true
+}
+
+// The Browse button: Windows' folder picker, and the program's own folder
+// name added to the one picked (the way setups do).
+fn Installer.browse(mut self) {
+    picked := self.ui.pick_folder("Choose the folder to install {self.name} in:")
+    if picked == "" {
+        return
+    }
+    leaf := ci_name(self.default_folder())
+    d := ci_trim_sep(picked)
+    if !ci_same(ci_name(d), leaf) {
+        d = ci_join(d, leaf)
+    }
+    ci_set_text(self.ui.edit, d)
+}
+
+fn Installer.progress_page(mut self) {
+    n := self.name
+    if self.upgrade {
+        self.ui.inner("Updating", "Please wait while Setup updates {n}.")
+    } else {
+        self.ui.inner("Installing", "Please wait while Setup installs {n} on your computer.")
+    }
+    self.ui.text("Unpacking the files...", 40, 80, 420, 18)
+    self.ui.progress(40, 104, 420)
+    self.ui.buttons("&Next >", false, false, true)
+}
+
+fn Installer.status(mut self, string text) {
+    if os == "windows" and self.ui.open and self.ui.page.len > 0 {
+        ci_set_text(self.ui.page[0], text)
+    }
+}
+
+// Shows progress (0 to 1000) and takes in what the person does: false when
+// they chose to stop.
+fn Installer.progress(mut self, int permille) -> bool {
+    if os == "windows" {
+        if !self.ui.open {
+            return true
+        }
+        self.ui.set_progress(permille)
+        ev := self.ui.poll()
+        if ev == CI_EV_CANCEL or ev == CI_EV_CLOSE {
+            if !self.ui.open {
+                return false
+            }
+            return !self.sure_to_quit()
+        }
+        return true
+    }
+    if !self.quiet and permille / 10 != self.shown {
+        self.shown = permille / 10
+        ci_nix_bar(permille)
+    }
+    return true
+}
+
+fn Installer.finish_page(mut self, bool ok) {
+    n := self.name
+    v := self.version
+    if !ok {
+        self.ui.outer("{n} Wasn't Installed", "Setup couldn't install {n}:\n\n{self.error}\n\nClick Finish to close Setup.", n, v)
+        self.ui.buttons("&Finish", false, true, false)
+        self.ui.ready(0)
+        self.ui.wait()
+        return
+    }
+    text := "Setup has installed {n} on your computer."
+    if self.upgrade {
+        text = "Setup has updated {n}."
+    }
+    if self.finish_text != "" {
+        text += "\n\n" + self.finish_text
+    }
+    text += "\n\nClick Finish to close Setup."
+    self.ui.outer("{n} Is Ready", text, n, v)
+    offer := self.launch and self.program != ""
+    if offer {
+        self.ui.checkbox("&Start {n.replace("&", "&&")} now", true, CI_SIDE + 16, 272, CI_W - CI_SIDE - 34)
+    }
+    self.ui.buttons("&Finish", false, true, false)
+    self.ui.ready(0)
+    while true {
+        ev := self.ui.wait()
+        if ev == CI_EV_NEXT or ev == CI_EV_CLOSE or ev == CI_EV_CANCEL {
+            break
+        }
+    }
+    if offer and self.ui.checks.len > 0 {
+        self.want_launch = ci_checked(self.ui.checks[0])
+    }
+}
+
+// ---------- the questions (Linux) ----------
+
+fn Installer.nix_pages(mut self) -> bool {
+    n := self.name
+    ci_nix_title(self.title)
+    if self.welcome and !self.resume {
+        text := self.welcome_text
+        if text == "" {
+            if self.upgrade and self.old_version != "" and self.old_version != self.version {
+                text = "{n} {self.old_version} is installed. This updates it to {self.version}."
+            } else {
+                text = "This installs {self.full_name()}."
+            }
+        }
+        ci_nix_text(text)
+        ci_line("")
+    }
+    if self.license != "" {
+        ci_nix_text("The license:")
+        ci_line("")
+        for line in self.license.lines() {
+            ci_line("    " + line)
+        }
+        ci_line("")
+        if !ci_nix_yes("  Do you accept the license?", false) {
+            self.code = 2
+            return false
+        }
+    }
+    if self.scope == Scope.choose and !self.upgrade {
+        self.machine = ci_nix_yes("  Install it for everyone on this computer (needs root)?", false)
+        if self.machine and !self.admin_or_elevate("") {
+            return false
+        }
+        self.dir = self.default_folder()
+    }
+    if self.choose_folder {
+        d := ci_nix_line("  Install it in", ci_nix_short(self.dir))
+        self.dir = ci_trim_sep(ci_nix_home(d))
+        if !self.dir.starts_with("/") {
+            self.dir = ci_join(env("PWD"), self.dir)
+        }
+    }
+    if self.options_page {
+        for k, o in self.options {
+            self.options[k].on = ci_nix_yes("  " + ci_plain(o.label) + "?", o.on)
+        }
+    }
+    if self.ready_page and (self.choose_folder or self.options.len > 0 or self.license != "") {
+        if !ci_nix_yes("  Install {n} in {ci_nix_short(self.dir)} now?", true) {
+            self.code = 2
+            return false
+        }
+    }
+    ci_line("")
+    return true
+}
+
+// ---------- installing ----------
+
+// Writes a file, even over one that's running: on Windows that one's
+// moved aside first (name.old, gone next time), on Linux replaced whole.
+fn Installer.put(mut self, string path, byte[] data, bool runnable) -> string {
+    existed := ci_kind(path) == 1
+    if os == "linux" {
+        tmp := path + ".corinst-new"
+        err := ci_write(tmp, data, runnable = runnable)
+        if err != "" {
+            return err
+        }
+        if !ci_rename(tmp, path) {
+            ci_remove_file(tmp)
+            return "couldn't write {path}"
+        }
+    } else {
+        err := ci_write(path, data)
+        if err != "" and existed {
+            old := path + ".old"
+            ci_remove_file(old)
+            if ci_rename(path, old) {
+                err = ci_write(path, data)
+                self.log.add("file\t{old}")
+            }
+        }
+        if err != "" {
+            return err
+        }
+    }
+    if !existed {
+        self.made.add(path)
+    }
+    return ""
+}
+
+fn Installer.put_retrying(mut self, string path, byte[] data, bool runnable) -> bool {
+    while true {
+        err := self.put(path, data, runnable)
+        if err == "" {
+            return true
+        }
+        if self.quiet or os != "windows" or !self.ui.open {
+            self.error = err
+            return false
+        }
+        // MB_RETRYCANCEL | MB_ICONWARNING
+        if self.ui.ask("{err}\n\nClick Retry to try again, or Cancel to stop.", 0x5 | 0x30) != 4 {
+            self.error = err
+            return false
+        }
+    }
+    return false
+}
+
+// Takes back what this run wrote (when it was stopped or failed).
+fn Installer.roll_back(mut self) {
+    k := self.made.len - 1
+    while k >= 0 {
+        p := self.made[k]
+        if ci_kind(p) == 2 {
+            ci_remove_dir(p)
+        } else {
+            ci_remove_file(p)
+        }
+        k -= 1
+    }
+    self.made.clear()
+    ci_remove_dir(self.dir)
+}
+
+// Makes a folder and the ones it's in, remembering the new ones.
+fn Installer.make_dirs(mut self, string d) -> bool {
+    if d == "" or ci_kind(d) == 2 {
+        return true
+    }
+    up := ci_parent(d)
+    if up != "" and up != d and !self.make_dirs(up) {
+        return false
+    }
+    if !ci_make_dir(d) {
+        return false
+    }
+    self.made.add(d)
+    self.log.add("dir\t{d}")
+    return true
+}
+
+// Installs: unpacks the files into .dir, then the shortcuts, the PATH, the
+// entry in Settings > Apps and the uninstaller. True when it all worked;
+// else what's written is taken back and .error says why.
+fn Installer.install(mut self) -> bool {
+    if self.dir == "" {
+        self.dir = self.default_folder()
+    }
+    self.log.clear()
+    self.made.clear()
+    // what earlier updates moved aside
+    if os == "windows" {
+        for line in self.old_log {
+            if line.starts_with("file\t") and line.ends_with(".old") {
+                ci_remove_file(line.slice(5, line.len))
+            }
+        }
+    }
+    // 1. unpack (0-40%)
+    total := self.need()
+    done := int.long(0)
+    for k in 0..self.paks.len {
+        while !self.paks[k].done {
+            self.paks[k].step(1 << 18)
+            now := done + self.paks[k].raw.len
+            if !self.progress(int(now * 400 / max(total, 1))) {
+                self.code = 2
+                return false
+            }
+        }
+        if self.paks[k].error != "" {
+            self.error = self.paks[k].error
+            return false
+        }
+        done += self.paks[k].total
+    }
+    // 2. the files (40-90%)
+    top := self.dir
+    if !self.make_dirs(top) {
+        self.error = "couldn't make the folder {top}"
+        return false
+    }
+    size := self.need()
+    written := int.long(0)
+    for k in 0..self.paks.len {
+        for f in self.paks[k].files {
+            if f.setup_only {
+                continue
+            }
+            path := ci_join(self.dir, ci_native(f.name))
+            if f.folder {
+                if !self.make_dirs(path) {
+                    self.error = "couldn't make the folder {path}"
+                    self.roll_back()
+                    return false
+                }
+                continue
+            }
+            if !self.make_dirs(ci_parent(path)) {
+                self.error = "couldn't make the folder {ci_parent(path)}"
+                self.roll_back()
+                return false
+            }
+            self.status("Installing {f.name}")
+            data := self.paks[k].data(f)
+            if !self.put_retrying(path, data, f.runnable) {
+                self.roll_back()
+                return false
+            }
+            self.log.add("file\t{path}")
+            written += f.size
+            if !self.progress(400 + int(written * 500 / max(size, 1))) {
+                self.code = 2
+                self.roll_back()
+                return false
+            }
+        }
+    }
+    // 3. the uninstaller: a copy of this program
+    self.status("Making the uninstaller")
+    un := ci_join(self.dir, self.uninstaller)
+    me := ci_self()
+    if !ci_same(me, un) {
+        got := try read_bytes(me)
+        if got == none {
+            self.error = "couldn't read {me} to make the uninstaller"
+            self.roll_back()
+            return false
+        }
+        self.un_size = got.value.len
+        if !self.put_retrying(un, got.value, true) {
+            self.roll_back()
+            return false
+        }
+    }
+    self.log.add("file\t{un}")
+    self.progress(920)
+    // 4. the rest: shortcuts, PATH, Settings > Apps (nothing to take back
+    // past here: the files are in)
+    self.status("Finishing")
+    if os == "windows" {
+        self.win_extras()
+    } else {
+        self.nix_extras()
+    }
+    for p in self.extra {
+        self.log.add("file\t{p}")
+    }
+    self.write_log()
+    self.progress(1000)
+    self.code = 0
+    return true
+}
+
+// The uninstall list: this install's lines, then an earlier one's that
+// aren't in it (an update keeps what the older version put down).
+fn Installer.write_log(mut self) {
+    scope := "user"
+    if self.machine {
+        scope = "machine"
+    }
+    string[] lines := ["corinst 1\t{scope}\t{self.id}"]
+    for l in self.log {
+        if !lines.contains(l) {
+            lines.add(l)
+        }
+    }
+    for l in self.old_log {
+        if !l.starts_with("corinst ") and !lines.contains(l) {
+            lines.add(l)
+        }
+    }
+    file := ci_join(self.dir, self.log_name())
+    ci_write(file, to_bytes(lines.join("\n") + "\n"))
+}
+
+fn Installer.option_text(self) -> string {
+    string[] parts := []
+    for o in self.options {
+        v := "0"
+        if o.on {
+            v = "1"
+        }
+        parts.add("{o.id}={v}")
+    }
+    return parts.join(",")
+}
+
+fn Installer.main_program(self) -> string {
+    if self.program == "" {
+        return ""
+    }
+    return ci_join(self.dir, ci_native(self.program))
+}
+
+fn Installer.win_extras(mut self) {
+    exe := self.main_program()
+    n := self.name
+    // shortcuts: Programs (CSIDL_PROGRAMS / COMMON_PROGRAMS), desktop
+    // (CSIDL_DESKTOPDIRECTORY / COMMON_DESKTOPDIRECTORY)
+    menu := self.start_menu
+    if self.offered("start_menu") {
+        menu = self.picked("start_menu")
+    }
+    if exe != "" {
+        if menu {
+            csidl := 2
+            if self.machine {
+                csidl = 0x17
+            }
+            where := ci_known(csidl)
+            if where != "" {
+                lnk := ci_join(where, n + ".lnk")
+                if ci_make_link(lnk, exe, "", self.dir, n, exe) {
+                    self.log.add("link\t{lnk}")
+                }
+            }
+        }
+        if self.picked("desktop") {
+            csidl := 0x10
+            if self.machine {
+                csidl = 0x19
+            }
+            where := ci_known(csidl)
+            if where != "" {
+                lnk := ci_join(where, n + ".lnk")
+                if ci_make_link(lnk, exe, "", self.dir, n, exe) {
+                    self.log.add("link\t{lnk}")
+                }
+            }
+        }
+    }
+    if self.picked("path") {
+        if ci_path_add(self.dir, self.machine) {
+            ci_announce_env()
+        }
+        self.log.add("path\t{self.dir}")
+    } else if self.offered("path") {
+        // (an update with the box unticked takes it off)
+        if ci_path_remove(self.dir, self.machine) {
+            ci_announce_env()
+        }
+    }
+    // Settings > Apps
+    root, key := self.apps_key()
+    hk := ci_reg_open(root, key)
+    if hk != 0 {
+        un := ci_join(self.dir, self.uninstaller)
+        icon := un
+        if exe != "" {
+            icon = exe
+        }
+        ci_reg_text(hk, "DisplayName", n)
+        if self.version != "" {
+            ci_reg_text(hk, "DisplayVersion", self.version)
+        }
+        if self.publisher != "" {
+            ci_reg_text(hk, "Publisher", self.publisher)
+        }
+        if self.url != "" {
+            ci_reg_text(hk, "URLInfoAbout", self.url)
+        }
+        ci_reg_text(hk, "DisplayIcon", icon + ",0")
+        ci_reg_text(hk, "InstallLocation", self.dir)
+        ci_reg_text(hk, "UninstallString", "\"{un}\"")
+        ci_reg_text(hk, "QuietUninstallString", "\"{un}\" /S")
+        ci_reg_text(hk, "InstallDate", ci_date(ci_now()))
+        ci_reg_text(hk, "CorinstOptions", self.option_text())
+        ci_reg_number(hk, "EstimatedSize", (self.files_size() + 1023) / 1024)
+        ci_reg_number(hk, "NoModify", 1)
+        ci_reg_number(hk, "NoRepair", 1)
+        ci_reg_close(hk)
+        prefix := "HKCU"
+        if self.machine {
+            prefix = "HKLM"
+        }
+        self.log.add("key\t{prefix}\\{key}")
+    }
+}
+
+fn Installer.nix_extras(mut self) {
+    exe := self.main_program()
+    n := self.name
+    menu := self.start_menu
+    if self.offered("start_menu") {
+        menu = self.picked("start_menu")
+    }
+    entry := ci_nix_entry(n, exe, self.dir, self.terminal)
+    if exe != "" and menu {
+        apps := ci_nix_apps(self.machine)
+        self.make_dirs(apps)
+        f := ci_join(apps, self.id.lower() + ".desktop")
+        if ci_write(f, to_bytes(entry)) == "" {
+            self.log.add("file\t{f}")
+        }
+    }
+    if exe != "" and self.picked("desktop") {
+        d := ci_nix_desktop_dir()
+        if d != "" {
+            f := ci_join(d, self.id.lower() + ".desktop")
+            if ci_write(f, to_bytes(entry), runnable = true) == "" {
+                self.log.add("file\t{f}")
+            }
+        }
+    }
+    if self.picked("path") {
+        for f in ci_nix_profiles(self.id.lower(), self.machine) {
+            if ci_nix_path_add(f, n, self.dir) {
+                self.log.add("profile\t{f}")
+            }
+        }
+    } else if self.offered("path") {
+        for f in ci_nix_profiles(self.id.lower(), self.machine) {
+            ci_nix_path_remove(f, n, self.dir)
+        }
+    }
+    rec := ci_nix_record(self.id, self.machine)
+    self.make_dirs(ci_parent(rec))
+    text := "name={n}\nversion={self.version}\ndir={self.dir}\noptions={self.option_text()}\n"
+    if ci_write(rec, to_bytes(text)) == "" {
+        self.log.add("record\t{rec}")
+    }
+}
+
+// ---------- the end ----------
+
+// The last page (or the last words): done.
+fn Installer.finish(mut self) {
+    exe := self.main_program()
+    if os == "windows" {
+        if self.ui.open and self.ask == Ask.wizard {
+            self.finish_page(true)
+        } else if self.ui.open {
+            self.ui.close()
+            if self.ask == Ask.confirm {
+                ci_box(0, self.title, "{self.full_name()} is installed.", 0x40)
+            }
+        }
+        self.ui.close()
+        if exe != "" and (self.want_launch or self.launch_flag) {
+            ci_open(exe)
+        }
+        return
+    }
+    if self.quiet {
+        return
+    }
+    ci_line("")
+    ci_line("")
+    ci_nix_text("{self.full_name()} is installed in {ci_nix_short(self.dir)}.")
+    if self.finish_text != "" {
+        ci_nix_text(self.finish_text)
+    }
+    if self.picked("path") and !ci_nix_on_path(self.dir) {
+        ci_nix_text("Its folder goes on the PATH in new terminals.")
+    }
+    if exe != "" {
+        ci_nix_text("Start it with: {ci_nix_short(exe)}")
+    }
+    ci_nix_text("To remove it: {ci_nix_short(ci_join(self.dir, self.uninstaller))}")
+    ci_line("")
+}
+
+// ---------- removing ----------
+
+// Removes what an install put down (the list it left), asking first.
+fn Installer.remove(mut self) {
+    // where: the uninstaller's own folder, else where Settings > Apps says
+    dir := ""
+    me := ci_self()
+    if ci_kind(ci_join(ci_parent(me), self.log_name())) == 1 {
+        dir = ci_parent(me)
+    } else {
+        self.find_old()
+        if self.upgrade {
+            dir = self.folder
+        }
+    }
+    if dir == "" {
+        self.code = 1
+        self.error = "{self.name} isn't installed"
+        self.tell(self.error, true)
+        return
+    }
+    self.dir = dir
+    lines := ci_log_read(ci_join(dir, self.log_name()))
+    if lines.len > 0 {
+        head := lines[0].split("\t")
+        if head.len >= 2 and head[1] == "machine" {
+            self.machine = true
+        }
+    }
+    if lines.len == 0 {
+        // no list: the files this program's packs have, its own entries
+        lines = self.guess_log(dir)
+    }
+    if self.machine and !self.admin_or_elevate("--uninstall") {
+        return
+    }
+    if !self.quiet {
+        q := "Remove {self.name} from this computer?\n\nThat deletes it from {dir}. Files you made with it elsewhere stay."
+        ok := true
+        if os == "windows" {
+            // MB_YESNO | MB_ICONQUESTION
+            ok = ci_box(0, "Remove {self.name}", q, 0x4 | 0x20) == 6
+        } else {
+            ci_nix_title("Remove {self.name}")
+            ci_nix_text(q)
+            ok = ci_nix_yes("  Remove it?", false)
+        }
+        if !ok {
+            self.code = 2
+            return
+        }
+    }
+    string[] stuck := []
+    string[] dirs := []
+    env_changed := false
+    un := ci_join(dir, self.uninstaller)
+    k := lines.len
+    while k > 0 {
+        k -= 1
+        line := lines[k]
+        tab := line.find("\t")
+        if tab < 1 {
+            continue
+        }
+        what := line.slice(0, tab)
+        value := line.slice(tab + 1, line.len)
+        switch what {
+            case "file":
+                if ci_same(value, un) or ci_same(value, me) {
+                    continue
+                }
+                if ci_kind(value) == 1 and !ci_remove_file(value) {
+                    stuck.add(value)
+                }
+            case "link":
+                if ci_kind(value) == 1 {
+                    ci_remove_file(value)
+                    if os == "windows" {
+                        ci_link_gone(value)
+                    }
+                }
+            case "dir":
+                dirs.add(value)
+            case "path":
+                if os == "windows" and ci_path_remove(value, self.machine) {
+                    env_changed = true
+                }
+            case "profile":
+                ci_nix_path_remove(value, self.name, dir)
+            case "record":
+                ci_remove_file(value)
+            case "key":
+                root := CI_HKCU
+                if value.starts_with("HKLM") {
+                    root = CI_HKLM
+                }
+                ci_reg_delete_key(root, value.slice(5, value.len))
+            default:
+        }
+    }
+    if os == "windows" {
+        // (in case the list missed it)
+        root, key := self.apps_key()
+        ci_reg_delete_key(root, key)
+    }
+    if env_changed {
+        ci_announce_env()
+    }
+    log := ci_join(dir, self.log_name())
+    ci_remove_file(log)
+    // folders, deepest first (only empty ones go): the install's own, and
+    // the ones made for it
+    if !dirs.contains(dir) {
+        dirs.add(dir)
+    }
+    dirs.sort()
+    dirs.reverse()
+    self_delete := os == "windows" and ci_same(me, un)
+    if !self_delete {
+        ci_remove_file(un)
+    }
+    string[] later := []
+    for d in dirs {
+        // (a running uninstaller's folder, and the ones it's in, go once
+        // it has ended)
+        if self_delete and (ci_same(d, dir) or ci_same(d, ci_parent(dir)) or dir.lower().starts_with(d.lower() + "\\")) {
+            later.add(d)
+            continue
+        }
+        ci_remove_dir(d)
+    }
+    if self_delete {
+        ci_delete_later([un], later)
+    }
+    self.code = 0
+    if stuck.len > 0 {
+        self.code = 1
+        self.error = "these are in use and stay until they're closed and removed by hand:\n" + stuck.join("\n")
+        self.tell("{self.name} is mostly removed, but " + self.error, true)
+        return
+    }
+    if !self.quiet {
+        if os == "windows" {
+            ci_box(0, "Remove {self.name}", "{self.name} is removed from your computer.", 0x40)
+        } else {
+            ci_nix_text("{self.name} is removed.")
+            ci_line("")
+        }
+    }
+}
+
+// What an install of these packs would have put down (for an uninstall
+// with its list gone).
+fn Installer.guess_log(mut self, string dir) -> string[] {
+    string[] lines := ["corinst 1\tuser\t{self.id}"]
+    for k in 0..self.paks.len {
+        while !self.paks[k].done {
+            self.paks[k].step(1 << 20)
+        }
+        for f in self.paks[k].files {
+            if f.setup_only {
+                continue
+            }
+            p := ci_join(dir, ci_native(f.name))
+            if f.folder {
+                lines.add("dir\t{p}")
+            } else {
+                lines.add("file\t{p}")
+            }
+        }
+    }
+    if os == "windows" {
+        n := self.name
+        for csidl in [2, 0x10, 0x17, 0x19] {
+            where := ci_known(csidl)
+            if where != "" {
+                lines.add("link\t" + ci_join(where, n + ".lnk"))
+            }
+        }
+        lines.add("path\t{dir}")
+    } else {
+        for f in ci_nix_profiles(self.id.lower(), self.machine) {
+            lines.add("profile\t{f}")
+        }
+        lines.add("record\t" + ci_nix_record(self.id, self.machine))
+    }
+    return lines
+}

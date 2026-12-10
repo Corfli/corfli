@@ -1,0 +1,4 @@
+target/
+out/
+tests/fuzz-failures/
+installer/corfli.pak

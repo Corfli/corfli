@@ -1,0 +1,47 @@
+// fields a loop reads and writes every round are kept in registers
+// between rounds; what's in memory has to stay right all the same
+struct Acc {
+    int.long total
+    int count
+    double mean
+    string name
+}
+fn Acc.add(mut self, int v) {
+    self.total += v
+    self.count++
+    self.mean = double(self.total) / double(self.count)
+}
+int.long hits := 0
+fn bump(int n) {
+    for i in 0..n {
+        hits += i
+    }
+}
+fn risky(mut Acc a, int n) -> int {
+    for i in 0..n {
+        a.total += 10 / (n - i - 3)
+        a.count++
+    }
+    return a.count
+}
+a := Acc(name = "acc")
+for i in 0..1000 {
+    a.add(i % 7)
+    if i % 250 == 0 {
+        print(a.total, a.count, a.mean)
+    }
+}
+print(a.total, a.count, a.mean, a.name)
+bump(100)
+bump(10)
+print(hits)
+b := Acc(name = "b")
+r := try risky(b, 10)
+print(r == none, b.total, b.count, error() != "")
+xs := [1, 2, 3, 4]
+t := 0
+for i in 0..xs.len {
+    xs[i] += t
+    t = xs[i]
+}
+print(xs, t)

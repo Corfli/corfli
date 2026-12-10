@@ -1,0 +1,15 @@
+int[][] rows := []
+for i in 0..2000 {
+    int[] r := []
+    rows.add(r)
+}
+for k in 0..500 {
+    for i in 0..2000 {
+        rows[i].add(k + i)
+    }
+}
+int.long total := 0
+for r in rows {
+    total += r.sum()
+}
+print(total)

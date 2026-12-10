@@ -1,0 +1,28 @@
+// rotates written as two shifts become one instruction; check every count
+unsigned int x := unsigned int(random(1, 4000000000))
+unsigned int.long y := unsigned int.long(x) * 2654435761 + 12345
+fn r32a(unsigned int v) -> unsigned int {
+    return (v >> 7 | v << 25) ^ (v >> 18 | v << 14) ^ (v >> 3)
+}
+fn r32b(unsigned int v) -> unsigned int {
+    return (v << 5 | v >> 27) ^ (v << 30 ^ v >> 2)
+}
+fn r64(unsigned int.long v) -> unsigned int.long {
+    return (v >> 14 | v << 50) ^ (v << 3 | v >> 61) ^ (v >> 63 | v << 1)
+}
+fn slow32(unsigned int v, int n) -> unsigned int {
+    // the same, one bit at a time
+    r := v
+    for i in 0..n {
+        r = (r >> 1) | ((r & 1) << 31)
+    }
+    return r
+}
+print(r32a(x) == (slow32(x, 7) ^ slow32(x, 18) ^ (x >> 3)))
+print(r32b(x) == (slow32(x, 27) ^ slow32(x, 2)))
+print(r32a(0x80000001), r32b(0xDEADBEEF), r64(0x8000000000000001))
+// not rotates: signed, different variables, counts that don't add up
+int s := -5
+unsigned int fx := unsigned int(random(7, 7)) * 613566756
+unsigned int.long fy := unsigned int.long(fx) * 3
+print(s >> 1 | s << 31, (fx >> 3 | fx << 28), (fx >> 4 | fy << 28), r32a(fx), r64(fy))

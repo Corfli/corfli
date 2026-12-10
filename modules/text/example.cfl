@@ -1,0 +1,12 @@
+include modules/text
+
+story := "the quick brown fox jumps over the lazy dog, and then the fox takes a nap"
+for line in wrap(story, 24) {
+    print("|{pad_right(line, 24)}|")
+}
+print("|{center("menu", 12)}|")
+print("|{pad_left("42", 6)}|")
+print(title_case("hello there, GENERAL kenobi"))
+print(reversed("stressed"))
+print(count_of(story, "the"), count_of(story, "fox"))
+print(plural(1, "apple"), plural(3, "apple"))

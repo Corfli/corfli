@@ -1,0 +1,533 @@
+// Big whole numbers for checking signatures (RSA, and ECDSA on the P-256
+// and P-384 curves). A number is an int.long[] of 24-bit pieces, lowest
+// first; everything is done modulo an odd number, the Montgomery way.
+// Only public values go through here (checking, never signing), so
+// nothing needs to run in constant time.
+
+include ../hash/hash.cfl
+
+// From bytes, highest first (how certificates write numbers).
+fn big_from(byte[] b) -> int.long[] {
+    int.long[] out := []
+    int.long acc := 0
+    bits := 0
+    i := b.len - 1
+    while i >= 0 {
+        acc = acc | int.long(b[i]) << bits
+        bits += 8
+        if bits >= 24 {
+            out.add(acc & 0xFFFFFF)
+            acc = acc >> 24
+            bits -= 24
+        }
+        i -= 1
+    }
+    if bits > 0 or out.len == 0 {
+        out.add(acc)
+    }
+    return out
+}
+
+// As exactly n bytes, highest first.
+fn big_bytes(int.long[] a, int n) -> byte[] {
+    byte[] out := [0].repeat(n)
+    for k in 0..n {
+        bit := 8 * k
+        limb := bit / 24
+        if limb >= a.len {
+            break
+        }
+        int.long v := a[limb] >> (bit % 24)
+        if limb + 1 < a.len {
+            v = v | a[limb + 1] << (24 - bit % 24)
+        }
+        out[n - 1 - k] = byte(v & 255)
+    }
+    return out
+}
+
+// The same number with exactly k pieces (zeros added, or cut).
+fn big_fit(int.long[] a, int k) -> int.long[] {
+    out := a.slice(0, min(a.len, k))
+    while out.len < k {
+        out.add(0)
+    }
+    return out
+}
+
+// -1, 0 or 1: a below, equal to, above b (any lengths).
+fn big_cmp(int.long[] a, int.long[] b) -> int {
+    i := max(a.len, b.len) - 1
+    while i >= 0 {
+        int.long x := 0
+        int.long y := 0
+        if i < a.len {
+            x = a[i]
+        }
+        if i < b.len {
+            y = b[i]
+        }
+        if x != y {
+            if x < y {
+                return -1
+            }
+            return 1
+        }
+        i -= 1
+    }
+    return 0
+}
+
+fn big_is_zero(int.long[] a) -> bool {
+    for v in a {
+        if v != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// a - b for a >= b, as long as a.
+fn big_sub(int.long[] a, int.long[] b) -> int.long[] {
+    out := a.slice(0, a.len)
+    int.long borrow := 0
+    for i in 0..a.len {
+        int.long v := a[i] - borrow
+        if i < b.len {
+            v -= b[i]
+        }
+        if v < 0 {
+            v += 0x1000000
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        out[i] = v
+    }
+    return out
+}
+
+// How many bits the number takes.
+fn big_bits(int.long[] a) -> int {
+    i := a.len - 1
+    while i >= 0 {
+        if a[i] != 0 {
+            n := 0
+            v := a[i]
+            while v > 0 {
+                n += 1
+                v = v >> 1
+            }
+            return i * 24 + n
+        }
+        i -= 1
+    }
+    return 0
+}
+
+// Arithmetic modulo n (odd): what mont_mul and the rest need.
+struct Mont {
+    int.long[] n
+    int k
+    // -1/n modulo 2^24
+    int.long inv
+    // R and R*R modulo n, for R = 2^(24k)
+    int.long[] one
+    int.long[] r2
+}
+
+// (2a) mod n, for a below n.
+fn big_double_mod(int.long[] a, int.long[] n) -> int.long[] {
+    k := n.len
+    int.long[] out := [0].repeat(k + 1)
+    int.long carry := 0
+    for i in 0..k {
+        v := a[i] * 2 + carry
+        out[i] = v & 0xFFFFFF
+        carry = v >> 24
+    }
+    out[k] = carry
+    if big_cmp(out, n) >= 0 {
+        out = big_sub(out, n)
+    }
+    return out.slice(0, k)
+}
+
+fn mont_new(int.long[] modulus) -> Mont {
+    n := modulus.slice(0, modulus.len)
+    while n.len > 1 and n[-1] == 0 {
+        n.pop()
+    }
+    k := n.len
+    // 1/n modulo 2^24, a few bits more each round
+    int.long x := 1
+    for round in 0..6 {
+        x = x * (2 - n[0] * x & 0xFFFFFF) & 0xFFFFFF
+    }
+    m := Mont(n = n, k = k, inv = (0x1000000 - x) & 0xFFFFFF)
+    int.long[] v := [0].repeat(k)
+    v[0] = 1
+    if k == 1 and n[0] == 1 {
+        v[0] = 0
+    }
+    for i in 0..24 * k {
+        v = big_double_mod(v, n)
+    }
+    m.one = v
+    for i in 0..24 * k {
+        v = big_double_mod(v, n)
+    }
+    m.r2 = v
+    return m
+}
+
+// a * b / R modulo n (a, b below n, k pieces each).
+fn mont_mul(Mont m, int.long[] a, int.long[] b) -> int.long[] {
+    k := m.k
+    int.long[] t := [0].repeat(k + 2)
+    for i in 0..k {
+        ai := a[i]
+        int.long carry := 0
+        for j in 0..k {
+            s := t[j] + ai * b[j] + carry
+            t[j] = s & 0xFFFFFF
+            carry = s >> 24
+        }
+        s := t[k] + carry
+        t[k] = s & 0xFFFFFF
+        t[k + 1] = s >> 24
+        q := t[0] * m.inv & 0xFFFFFF
+        s = t[0] + q * m.n[0]
+        carry = s >> 24
+        for j in 1..k {
+            s = t[j] + q * m.n[j] + carry
+            t[j - 1] = s & 0xFFFFFF
+            carry = s >> 24
+        }
+        s = t[k] + carry
+        t[k - 1] = s & 0xFFFFFF
+        t[k] = t[k + 1] + (s >> 24)
+    }
+    out := t.slice(0, k + 1)
+    if big_cmp(out, m.n) >= 0 {
+        out = big_sub(out, m.n)
+    }
+    return out.slice(0, k)
+}
+
+// Into Montgomery form (a * R mod n) and back.
+fn mont_in(Mont m, int.long[] a) -> int.long[] {
+    return mont_mul(m, big_fit(a, m.k), m.r2)
+}
+
+fn mont_out(Mont m, int.long[] a) -> int.long[] {
+    int.long[] one := [0].repeat(m.k)
+    one[0] = 1
+    return mont_mul(m, a, one)
+}
+
+fn mont_add(Mont m, int.long[] a, int.long[] b) -> int.long[] {
+    k := m.k
+    int.long[] out := [0].repeat(k + 1)
+    int.long carry := 0
+    for i in 0..k {
+        v := a[i] + b[i] + carry
+        out[i] = v & 0xFFFFFF
+        carry = v >> 24
+    }
+    out[k] = carry
+    if big_cmp(out, m.n) >= 0 {
+        out = big_sub(out, m.n)
+    }
+    return out.slice(0, k)
+}
+
+fn mont_sub(Mont m, int.long[] a, int.long[] b) -> int.long[] {
+    if big_cmp(a, b) >= 0 {
+        return big_sub(a, b)
+    }
+    // a - b + n
+    k := m.k
+    int.long[] out := [0].repeat(k)
+    int.long carry := 0
+    for i in 0..k {
+        v := a[i] - b[i] + m.n[i] + carry
+        out[i] = v & 0xFFFFFF
+        carry = v >> 24
+    }
+    return out
+}
+
+// base^e modulo n; base in Montgomery form, and so is the answer.
+fn mont_pow(Mont m, int.long[] base, int.long[] e) -> int.long[] {
+    out := m.one.slice(0, m.k)
+    bit := big_bits(e) - 1
+    while bit >= 0 {
+        out = mont_mul(m, out, out)
+        if e[bit / 24] >> (bit % 24) & 1 == 1 {
+            out = mont_mul(m, out, base)
+        }
+        bit -= 1
+    }
+    return out
+}
+
+// 1/a modulo a prime n (Montgomery form in and out).
+fn mont_inverse(Mont m, int.long[] a) -> int.long[] {
+    int.long[] two := [2]
+    return mont_pow(m, a, big_sub(m.n, two))
+}
+
+// a reduced below n, for a that's less than a few times n.
+fn big_mod_small(int.long[] a, int.long[] n) -> int.long[] {
+    out := a.slice(0, a.len)
+    while big_cmp(out, n) >= 0 {
+        out = big_sub(out, n)
+    }
+    return big_fit(out, n.len)
+}
+
+// ---------- RSA ----------
+
+// signature^e modulo n, as bytes as long as n (what an RSA signature
+// "opens" to). Empty if the numbers make no sense.
+fn rsa_open(byte[] n_bytes, byte[] e_bytes, byte[] signature) -> byte[] {
+    byte[] none := []
+    n := big_from(n_bytes)
+    while n.len > 1 and n[-1] == 0 {
+        n.pop()
+    }
+    bits := big_bits(n)
+    if bits < 1024 or bits > 8192 or n[0] & 1 == 0 {
+        return none
+    }
+    s := big_from(signature)
+    if big_cmp(s, n) >= 0 {
+        return none
+    }
+    e := big_from(e_bytes)
+    if big_bits(e) > 32 or big_is_zero(e) {
+        return none
+    }
+    m := mont_new(n)
+    opened := mont_out(m, mont_pow(m, mont_in(m, s), e))
+    return big_bytes(opened, (bits + 7) / 8)
+}
+
+// ---------- elliptic curves (P-256, P-384) ----------
+
+struct Curve {
+    Mont p
+    Mont n
+    // b and the base point, in Montgomery form (a is -3 on both curves)
+    int.long[] b
+    int.long[] gx
+    int.long[] gy
+    int size
+}
+
+// A point as X, Y, Z (the real point is X/Z^2, Y/Z^3); Z = 0: no point.
+struct Point {
+    int.long[] x
+    int.long[] y
+    int.long[] z
+}
+
+// The curve with `bits` 256 or 384.
+fn curve_new(int bits) -> Curve {
+    p := "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+    n := "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+    b := "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+    gx := "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+    gy := "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    if bits == 384 {
+        p = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"
+        n = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+        b = "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"
+        gx = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+        gy = "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+    }
+    c := Curve(p = mont_new(big_from(hex_bytes(p))), n = mont_new(big_from(hex_bytes(n))), size = bits / 8)
+    c.b = mont_in(c.p, big_from(hex_bytes(b)))
+    c.gx = mont_in(c.p, big_from(hex_bytes(gx)))
+    c.gy = mont_in(c.p, big_from(hex_bytes(gy)))
+    return c
+}
+
+fn curve_double(Curve c, Point a) -> Point {
+    if big_is_zero(a.z) {
+        return a
+    }
+    f := c.p
+    delta := mont_mul(f, a.z, a.z)
+    gamma := mont_mul(f, a.y, a.y)
+    beta := mont_mul(f, a.x, gamma)
+    t := mont_mul(f, mont_sub(f, a.x, delta), mont_add(f, a.x, delta))
+    alpha := mont_add(f, mont_add(f, t, t), t)
+    beta4 := mont_add(f, beta, beta)
+    beta4 = mont_add(f, beta4, beta4)
+    x3 := mont_sub(f, mont_mul(f, alpha, alpha), mont_add(f, beta4, beta4))
+    yz := mont_add(f, a.y, a.z)
+    z3 := mont_sub(f, mont_sub(f, mont_mul(f, yz, yz), gamma), delta)
+    g2 := mont_mul(f, gamma, gamma)
+    g8 := mont_add(f, g2, g2)
+    g8 = mont_add(f, g8, g8)
+    g8 = mont_add(f, g8, g8)
+    y3 := mont_sub(f, mont_mul(f, alpha, mont_sub(f, beta4, x3)), g8)
+    return Point(x = x3, y = y3, z = z3)
+}
+
+fn curve_add(Curve c, Point a, Point b) -> Point {
+    if big_is_zero(a.z) {
+        return b
+    }
+    if big_is_zero(b.z) {
+        return a
+    }
+    f := c.p
+    z1z1 := mont_mul(f, a.z, a.z)
+    z2z2 := mont_mul(f, b.z, b.z)
+    u1 := mont_mul(f, a.x, z2z2)
+    u2 := mont_mul(f, b.x, z1z1)
+    s1 := mont_mul(f, a.y, mont_mul(f, b.z, z2z2))
+    s2 := mont_mul(f, b.y, mont_mul(f, a.z, z1z1))
+    if big_cmp(u1, u2) == 0 {
+        if big_cmp(s1, s2) == 0 {
+            return curve_double(c, a)
+        }
+        int.long[] zero := [0].repeat(f.k)
+        return Point(x = f.one, y = f.one, z = zero)
+    }
+    h := mont_sub(f, u2, u1)
+    r := mont_sub(f, s2, s1)
+    h2 := mont_mul(f, h, h)
+    h3 := mont_mul(f, h, h2)
+    v := mont_mul(f, u1, h2)
+    x3 := mont_sub(f, mont_sub(f, mont_mul(f, r, r), h3), mont_add(f, v, v))
+    y3 := mont_sub(f, mont_mul(f, r, mont_sub(f, v, x3)), mont_mul(f, s1, h3))
+    z3 := mont_mul(f, h, mont_mul(f, a.z, b.z))
+    return Point(x = x3, y = y3, z = z3)
+}
+
+// The point (x, y), checked to be on the curve: y^2 = x^3 - 3x + b. If
+// it isn't, the "no point" (z = 0) comes back.
+fn curve_point(Curve c, int.long[] x, int.long[] y) -> Point {
+    f := c.p
+    int.long[] zero := [0].repeat(f.k)
+    nowhere := Point(x = f.one, y = f.one, z = zero)
+    if big_cmp(x, f.n) >= 0 or big_cmp(y, f.n) >= 0 {
+        return nowhere
+    }
+    q := Point(x = mont_in(f, x), y = mont_in(f, y), z = f.one)
+    x2 := mont_mul(f, q.x, q.x)
+    three := mont_add(f, mont_add(f, q.x, q.x), q.x)
+    right := mont_add(f, mont_sub(f, mont_mul(f, x2, q.x), three), c.b)
+    if big_cmp(mont_mul(f, q.y, q.y), right) != 0 {
+        return nowhere
+    }
+    return q
+}
+
+// k * p (k as pieces, any size).
+fn curve_mul(Curve c, int.long[] k, Point p) -> Point {
+    f := c.p
+    int.long[] zero := [0].repeat(f.k)
+    sum := Point(x = f.one, y = f.one, z = zero)
+    bit := big_bits(k) - 1
+    while bit >= 0 {
+        sum = curve_double(c, sum)
+        if k[bit / 24] >> (bit % 24) & 1 == 1 {
+            sum = curve_add(c, sum, p)
+        }
+        bit -= 1
+    }
+    return sum
+}
+
+// A point the way it travels: 4, then x and y as bytes (empty for "no
+// point").
+fn curve_bytes(Curve c, Point p) -> byte[] {
+    byte[] out := []
+    if big_is_zero(p.z) {
+        return out
+    }
+    f := c.p
+    zi := mont_inverse(f, p.z)
+    zi2 := mont_mul(f, zi, zi)
+    out.add(4)
+    out.extend(big_bytes(mont_out(f, mont_mul(f, p.x, zi2)), c.size))
+    out.extend(big_bytes(mont_out(f, mont_mul(f, p.y, mont_mul(f, zi2, zi))), c.size))
+    return out
+}
+
+// Key exchange on the curve (ECDH): the public point for a secret number,
+// and the secret both sides share (the x of secret * their point; empty
+// if their point isn't on the curve).
+fn ecdh_public(int bits, byte[] secret) -> byte[] {
+    c := curve_new(bits)
+    g := Point(x = c.gx, y = c.gy, z = c.p.one)
+    return curve_bytes(c, curve_mul(c, big_from(secret), g))
+}
+
+fn ecdh_shared(int bits, byte[] secret, byte[] theirs) -> byte[] {
+    byte[] none := []
+    c := curve_new(bits)
+    if theirs.len != 1 + 2 * c.size or theirs[0] != 4 {
+        return none
+    }
+    q := curve_point(c, big_from(theirs.slice(1, 1 + c.size)), big_from(theirs.slice(1 + c.size, theirs.len)))
+    if big_is_zero(q.z) {
+        return none
+    }
+    both := curve_bytes(c, curve_mul(c, big_from(secret), q))
+    if both.len == 0 {
+        return none
+    }
+    return both.slice(1, 1 + c.size)
+}
+
+// Is this ECDSA signature (r, s as bytes) of `hash` made with the key
+// whose public point is (qx, qy)?
+fn ecdsa_check(int bits, byte[] qx, byte[] qy, byte[] hash, byte[] r_bytes, byte[] s_bytes) -> bool {
+    c := curve_new(bits)
+    f := c.p
+    order := c.n
+    r := big_from(r_bytes)
+    s := big_from(s_bytes)
+    if big_is_zero(r) or big_is_zero(s) or big_cmp(r, order.n) >= 0 or big_cmp(s, order.n) >= 0 {
+        return false
+    }
+    q := curve_point(c, big_from(qx), big_from(qy))
+    if big_is_zero(q.z) {
+        return false
+    }
+    // the hash as a number: its first bits, as many as the curve has
+    z := big_mod_small(big_fit(big_from(hash.slice(0, min(hash.len, c.size))), order.k + 1), order.n)
+    w := mont_inverse(order, mont_in(order, s))
+    u1 := mont_out(order, mont_mul(order, mont_in(order, z), w))
+    u2 := mont_out(order, mont_mul(order, mont_in(order, big_fit(r, order.k)), w))
+    g := Point(x = c.gx, y = c.gy, z = f.one)
+    both := curve_add(c, g, q)
+    int.long[] zero := [0].repeat(f.k)
+    sum := Point(x = f.one, y = f.one, z = zero)
+    bit := 8 * c.size - 1
+    while bit >= 0 {
+        sum = curve_double(c, sum)
+        a := u1[bit / 24] >> (bit % 24) & 1
+        b := u2[bit / 24] >> (bit % 24) & 1
+        if a == 1 and b == 1 {
+            sum = curve_add(c, sum, both)
+        } else if a == 1 {
+            sum = curve_add(c, sum, g)
+        } else if b == 1 {
+            sum = curve_add(c, sum, q)
+        }
+        bit -= 1
+    }
+    if big_is_zero(sum.z) {
+        return false
+    }
+    zi := mont_inverse(f, sum.z)
+    ax := mont_out(f, mont_mul(f, sum.x, mont_mul(f, zi, zi)))
+    return big_cmp(big_mod_small(ax, order.n), big_fit(r, order.k)) == 0
+}

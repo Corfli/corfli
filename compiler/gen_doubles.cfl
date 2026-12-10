@@ -1,0 +1,2422 @@
+include twoopi.cfl
+include gen.cfl
+// Doubles: printing them and a few conversions, in machine code, linked in
+// only when used. A double travels in a general register as its 64 bits and
+// visits an SSE register (xmm0-xmm2) only for a calculation.
+
+
+
+// pi/2 in pieces of at most 14 significant bits each (made exactly from
+// pi by Machin's formula): a whole number below 2^50 times one is exact
+// in the x87's 64 bits. What's left after them is about 7e-39.
+fn db_pi_2_pieces() -> int.long[] {
+    return [4609752527229943808, 4548306869667495936, 4472366900071890944, 4419263786985193472, 4348896142319157248, 4285399345815093248, 4221099905822752768, 4142045019785658368, 4092874859791515648]
+}
+
+fn Gen.emit_double_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_SBDOUBLE {
+        self.rt_sb_double()
+    } else if rt_kind(r) == RT_FMTFIXED {
+        self.rt_fmt_fixed()
+    } else if rt_kind(r) == RT_WAITMSF {
+            // rdi = milliseconds as a double: to nanoseconds (below 0 or
+            // NaN = 0, huge = forever), then like wait(ns)
+            zero := self.a.label()
+            max := self.a.label()
+            ns := self.rt_label(rt(RT_WAITNS))
+            self.a.movq_xr(0, R_RDI)
+            self.dconst(1, 1e6)
+            self.a.mulsd(0, 1)
+            self.dconst(1, 0.0)
+            self.a.ucomisd(0, 1)
+            self.a.jcc(CC_BE, zero)
+            self.dconst(1, 9.2e18)
+            self.a.ucomisd(0, 1)
+            self.a.jcc(CC_AE, max)
+            self.a.cvttsd2si(R_RDI, 0)
+            self.a.jmp(ns)
+            self.a.bind(zero)
+            self.a.movi(R_RDI, 0)
+            self.a.jmp(ns)
+            self.a.bind(max)
+            self.a.movi(R_RDI, 9223372036854775807)
+            self.a.jmp(ns)
+    } else if rt_kind(r) == RT_U64TOF64 {
+            // rdi = unsigned 64-bit number -> rax = the double
+            big := self.a.label()
+            done := self.a.label()
+            self.a.test(R_RDI, R_RDI)
+            self.a.jcc(CC_S, big)
+            self.a.cvtsi2sd(0, R_RDI)
+            self.a.jmp(done)
+            // halve (keeping the lowest bit so it rounds right), double again
+            self.a.bind(big)
+            self.a.mov(R_RCX, R_RDI)
+            self.a.shr_i(R_RCX, 1)
+            self.a.alui32(ALU_AND, R_RDI, 1)
+            self.a.alu(ALU_OR, R_RCX, R_RDI)
+            self.a.cvtsi2sd(0, R_RCX)
+            self.a.addsd(0, 0)
+            self.a.bind(done)
+            self.a.movq_rx(R_RAX, 0)
+            self.a.ret()
+    } else if rt_kind(r) == RT_F64TOU64 {
+            // rdi = a double from 0 to below 2^64 -> rax, cut toward zero
+            small := self.a.label()
+            self.a.movq_xr(0, R_RDI)
+            self.dconst(1, 9223372036854775808.0)
+            self.a.ucomisd(0, 1)
+            self.a.jcc(CC_B, small)
+            self.a.subsd(0, 1)
+            self.a.cvttsd2si(R_RAX, 0)
+            self.a.movi(R_RCX, (-9223372036854775807 - 1))
+            self.a.alu(ALU_XOR, R_RAX, R_RCX)
+            self.a.ret()
+            self.a.bind(small)
+            self.a.cvttsd2si(R_RAX, 0)
+            self.a.ret()
+    } else if rt_kind(r) == RT_SCALE10 {
+        if rt_a(r) == 1 {
+            self.rt_exact10()
+        } else {
+            self.rt_scale10()
+        }
+    } else if rt_kind(r) == RT_FMOD {
+            // rdi % rsi for doubles, exact: x87's fprem, which cuts the
+            // quotient toward zero like C's fmod (the sign of x)
+            self.a.alui(ALU_SUB, R_RSP, 16)
+            self.a.store(mm(R_RSP, 0), R_RSI)
+            self.a.store(mm(R_RSP, 8), R_RDI)
+            self.a.fld_m64(mm(R_RSP, 0))
+            self.a.fld_m64(mm(R_RSP, 8))
+            again := self.a.here()
+            self.a.fprem()
+            self.a.fnstsw_ax()
+            self.a.alui32(ALU_AND, R_RAX, 0x400)
+            self.a.jcc(CC_NE, again)
+            self.a.fstp_st1()
+            self.a.fstp_m64(mm(R_RSP, 0))
+            self.a.load(R_RAX, mm(R_RSP, 0))
+            self.a.alui(ALU_ADD, R_RSP, 16)
+            self.a.ret()
+    } else if rt_kind(r) == RT_PARSEDOUBLE {
+        self.rt_parse_double()
+    } else if rt_kind(r) == RT_STRISDOUBLE {
+            self.call_rt(rt(RT_PARSEDOUBLE))
+            self.a.mov(R_RAX, R_RDX)
+            self.a.ret()
+    } else if rt_kind(r) == RT_MSQRT {
+            self.a.movq_xr(0, R_RDI)
+            self.a.sqrtsd(0, 0)
+            self.a.movq_rx(R_RAX, 0)
+            self.a.ret()
+    } else if rt_kind(r) == RT_MABSF {
+            self.a.movi(R_RAX, 9223372036854775807)
+            self.a.alu(ALU_AND, R_RAX, R_RDI)
+            self.a.ret()
+    } else if rt_kind(r) == RT_MABSI {
+            // (int.long's lowest stays itself)
+            self.a.mov(R_RAX, R_RDI)
+            self.a.neg(R_RAX)
+            self.a.cmov(CC_S, R_RAX, R_RDI)
+            self.a.ret()
+    } else if rt_kind(r) == RT_MMINI or rt_kind(r) == RT_MMAXI or rt_kind(r) == RT_MMINU or rt_kind(r) == RT_MMAXU {
+            // rdi, rsi -> rax = the smaller / bigger
+            cc := CC_B
+            if rt_kind(r) == RT_MMINI {
+                cc = CC_G
+            } else if rt_kind(r) == RT_MMAXI {
+                cc = CC_L
+            } else if rt_kind(r) == RT_MMINU {
+                cc = CC_A
+            }
+            self.a.mov(R_RAX, R_RDI)
+            self.a.alu(ALU_CMP, R_RDI, R_RSI)
+            self.a.cmov(cc, R_RAX, R_RSI)
+            self.a.ret()
+    } else if rt_kind(r) == RT_MMINF or rt_kind(r) == RT_MMAXF {
+            // the other one if it's smaller / bigger (a NaN stays a)
+            self.a.movq_xr(0, R_RDI)
+            self.a.movq_xr(1, R_RSI)
+            if r == rt(RT_MMINF) {
+                self.a.ucomisd(0, 1)
+            } else {
+                self.a.ucomisd(1, 0)
+            }
+            self.a.mov(R_RAX, R_RDI)
+            self.a.cmov(CC_A, R_RAX, R_RSI)
+            self.a.ret()
+    } else if rt_kind(r) == RT_MFLOOR or rt_kind(r) == RT_MCEIL or rt_kind(r) == RT_MROUND {
+            // rdi = x -> rax; t = x cut toward zero, then one step down
+            // (floor) / up (ceil) / away from zero at .5 (round)
+            whole := self.a.label()
+            have := self.a.label()
+            done := self.a.label()
+            self.a.movq_xr(0, R_RDI)
+            self.a.movi(R_RAX, 9223372036854775807)
+            self.a.alu(ALU_AND, R_RAX, R_RDI)
+            // 2^52 and up (and inf, NaN) have no fraction
+            self.a.movi(R_RCX, 0x4330000000000000)
+            self.a.alu(ALU_CMP, R_RAX, R_RCX)
+            self.a.jcc(CC_AE, whole)
+            self.a.cvttsd2si(R_RCX, 0)
+            self.a.cvtsi2sd(1, R_RCX)
+            self.a.jmp(have)
+            self.a.bind(whole)
+            self.a.movq_xr(1, R_RDI)
+            self.a.bind(have)
+            if rt_kind(r) == RT_MFLOOR {
+                    self.a.ucomisd(1, 0)
+                    self.a.jcc(CC_BE, done)
+                    self.dconst(2, 1.0)
+                    self.a.subsd(1, 2)
+            } else if rt_kind(r) == RT_MCEIL {
+                    self.a.ucomisd(0, 1)
+                    self.a.jcc(CC_BE, done)
+                    self.dconst(2, 1.0)
+                    self.a.addsd(1, 2)
+            } else {
+                    up := self.a.label()
+                    down := self.a.label()
+                    // x - t is exact
+                    self.a.subsd(0, 1)
+                    self.dconst(2, 0.5)
+                    self.a.ucomisd(0, 2)
+                    self.a.jcc(CC_AE, up)
+                    self.dconst(2, -0.5)
+                    self.a.ucomisd(2, 0)
+                    self.a.jcc(CC_AE, down)
+                    self.a.jmp(done)
+                    self.a.bind(up)
+                    self.dconst(2, 1.0)
+                    self.a.addsd(1, 2)
+                    self.a.jmp(done)
+                    self.a.bind(down)
+                    self.dconst(2, 1.0)
+                    self.a.subsd(1, 2)
+            }
+            self.a.bind(done)
+            self.a.movq_rx(R_RAX, 1)
+            self.a.ret()
+    } else if rt_kind(r) == RT_MSIN or rt_kind(r) == RT_MCOS or rt_kind(r) == RT_MTAN {
+            // rdi = x (radians). The x87 reduces by pi with 66 bits of
+            // it, which loses digits from about 10^4 on, so x is brought
+            // to within pi/4 here first (Cody-Waite): k = round(x * 2/pi),
+            // r = x - k * pi/2 with pi/2 in 14-bit pieces (each k * piece
+            // exact in 64 bits while |k| < 2^50, about 10^15); k mod 4
+            // picks the function and the sign. Up to pi/4 as it is;
+            // beyond 2^50 (and inf, NaN) the x87's own way, then fprem1
+            // by 2pi.
+            plain := self.a.label()
+            big := self.a.label()
+            done := self.a.label()
+            if r != rt(RT_MTAN) {
+                self.sin_cos_fast(r == rt(RT_MCOS))
+            }
+            self.x87_in()
+            self.a.mov(R_RAX, R_RDI)
+            self.a.shl_i(R_RAX, 1)
+            self.a.shr_i(R_RAX, 1)
+            self.a.movi(R_RCX, 4832362400168542208)
+            self.a.alu(ALU_CMP, R_RAX, R_RCX)
+            self.a.jcc(CC_AE, big)
+            self.a.movi(R_RCX, 4605249457297304856)
+            self.a.alu(ALU_CMP, R_RAX, R_RCX)
+            self.a.jcc(CC_BE, plain)
+            // k (kept as a whole number at [rsp + 16] for its quadrant)
+            self.a.x87(0xD9, 0xC0)  // fld st0
+            self.a.movi(R_RAX, 4603909380684499075)
+            self.a.store(mm(R_RSP, 8), R_RAX)
+            self.a.fmul_m64(mm(R_RSP, 8))
+            self.a.x87(0xD9, 0xFC)  // frndint
+            self.a.x87(0xD9, 0xC0)
+            self.a.fistp_m64(mm(R_RSP, 16))
+            // st: k, x -> k, x - k * piece, for each piece
+            for piece in db_pi_2_pieces() {
+                self.a.x87(0xD9, 0xC0)
+                self.a.movi(R_RAX, piece)
+                self.a.store(mm(R_RSP, 8), R_RAX)
+                self.a.fmul_m64(mm(R_RSP, 8))
+                self.a.x87(0xDE, 0xEA)  // fsubp st2, st0
+            }
+            self.a.x87(0xDD, 0xD8)  // drop k: st0 = r
+            have_r := self.a.here()
+            self.a.load(R_RAX, mm(R_RSP, 16))
+            if r == rt(RT_MCOS) {
+                // cos x = sin(x + pi/2): a quadrant on
+                self.a.inc(R_RAX)
+            }
+            if r == rt(RT_MTAN) {
+                // tan, and in odd quadrants -1/tan
+                self.x87_tan_q()
+            } else {
+                // quadrant 0 sin r, 1 cos r, 2 -sin r, 3 -cos r
+                by_cos := self.a.label()
+                sign := self.a.label()
+                self.a.mov(R_RCX, R_RAX)
+                self.a.alui32(ALU_AND, R_RCX, 1)
+                self.a.jcc(CC_NE, by_cos)
+                self.x87_sin()
+                self.a.jmp(sign)
+                self.a.bind(by_cos)
+                self.x87_cos()
+                self.a.bind(sign)
+                self.a.alui32(ALU_AND, R_RAX, 2)
+                self.a.jcc(CC_E, done)
+                self.a.x87(0xD9, 0xE0)  // fchs
+            }
+            self.a.jmp(done)
+            op := 0xF2
+            if rt_kind(r) == RT_MSIN {
+                op = 0xFE
+            } else if rt_kind(r) == RT_MCOS {
+                op = 0xFF
+            }
+            self.a.bind(plain)
+            if rt_kind(r) == RT_MSIN {
+                self.x87_sin()
+            } else if rt_kind(r) == RT_MCOS {
+                self.x87_cos()
+            } else {
+                // (quadrant 0)
+                self.a.movi(R_RAX, 0)
+                self.x87_tan_q()
+            }
+            self.a.jmp(done)
+            // 2^50 and up: brought within pi/4 exactly (Payne-Hanek), the
+            // same on every CPU; inf and NaN: the x87's own (NaN)
+            self.a.bind(big)
+            finite := self.a.label()
+            self.a.mov(R_RAX, R_RDI)
+            self.a.shr_i(R_RAX, 52)
+            self.a.alui32(ALU_AND, R_RAX, 0x7FF)
+            self.a.alui32(ALU_CMP, R_RAX, 0x7FF)
+            self.a.jcc(CC_NE, finite)
+            // (inf - inf is NaN, a NaN stays one)
+            self.a.x87(0xD8, 0xE0)
+            self.a.jmp(done)
+            self.a.bind(finite)
+            self.a.x87(0xDD, 0xD8)  // (x itself isn't needed)
+            self.payne_hanek(have_r)
+            self.a.bind(done)
+            self.x87_out()
+    } else if rt_kind(r) == RT_MATAN or rt_kind(r) == RT_MATAN2 {
+            // atan(x) = atan2(x, 1)
+            if r == rt(RT_MATAN) {
+                self.a.movi(R_RSI, 4607182418800017408)
+            }
+            self.rt_atan2()
+    } else if rt_kind(r) == RT_MLOG or rt_kind(r) == RT_MLOG2 or rt_kind(r) == RT_MLOG10 {
+            // log2 x, times ln 2 (log) or log10 2 (log10)
+            self.x87_in2()
+            special := self.a.label()
+            self.log_specials(special)
+            self.a.mov(R_RAX, R_RDI)
+            self.x87_log2()
+            if rt_kind(r) == RT_MLOG {
+                self.a.x87(0xD9, 0xED)  // fldln2
+                self.a.x87(0xDE, 0xC9)
+            } else if rt_kind(r) == RT_MLOG10 {
+                self.a.x87(0xD9, 0xEC)  // fldlg2
+                self.a.x87(0xDE, 0xC9)
+            }
+            self.x87_out()
+            self.a.bind(special)
+            self.x87_leave()
+    } else if rt_kind(r) == RT_MEXP {
+            // e^x = 2^(x log2 e)
+            self.x87_in2()
+            self.a.x87(0xD9, 0xEA)  // fldl2e
+            self.a.fmul_m64(mm(R_RSP, 0))
+            self.exp2_tail()
+            self.x87_out()
+    } else if rt_kind(r) == RT_MPOW {
+        self.rt_pow()
+    } else {
+        
+    }
+}
+
+// xmm = a double constant (through rax).
+// sin or cos of the double in rdi when it's under a million or so
+// (2^20), with SSE: several times faster than the x87's fsin, which
+// the rest falls through to. The way fdlibm and musl do it: k =
+// round(x * 2/pi), r = x - k * pi/2 with pi/2 in pieces (k times a
+// piece is exact), kept as r and what r lost (y); then a polynomial
+// for sin or cos of r on -pi/4..pi/4, picked and signed by k mod 4.
+// Within one unit in the last place.
+fn Gen.sin_cos_fast(mut self, bool cos) {
+    slow := self.a.label()
+    by_cos := self.a.label()
+    sign := self.a.label()
+    out := self.a.label()
+    self.a.mov(R_RAX, R_RDI)
+    self.a.shl_i(R_RAX, 1)
+    self.a.shr_i(R_RAX, 1)
+    self.a.movi(R_RCX, 4697254411347427328)
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_AE, slow)
+    self.a.movq_xr(0, R_RDI)
+    self.kd(1, 6.36619772367581382433e-01)
+    self.a.mulsd(1, 0)
+    self.a.cvtsd2si(R_R8, 1)
+    self.a.cvtsi2sd(1, R_R8)
+    // t = x - k * pio2_1
+    self.kd(2, 1.57079632673412561417e+00)
+    self.a.mulsd(2, 1)
+    self.a.movaps(3, 0)
+    self.a.subsd(3, 2)
+    // r = t - k * pio2_2, and what that lost
+    self.kd(2, 6.07710050630396597660e-11)
+    self.a.mulsd(2, 1)
+    self.a.movaps(4, 3)
+    self.a.subsd(4, 2)
+    self.a.movaps(5, 3)
+    self.a.subsd(5, 4)
+    self.a.subsd(5, 2)
+    self.kd(2, 2.02226624879595063154e-21)
+    self.a.mulsd(2, 1)
+    self.a.subsd(2, 5)
+    // x0 = r - w, x4 = (r - x0) - w
+    self.a.movaps(0, 4)
+    self.a.subsd(0, 2)
+    self.a.subsd(4, 0)
+    self.a.subsd(4, 2)
+    if cos {
+        self.a.inc(R_R8)
+    }
+    // z = r * r, w = z * z
+    self.a.movaps(1, 0)
+    self.a.mulsd(1, 1)
+    self.a.movaps(2, 1)
+    self.a.mulsd(2, 2)
+    self.a.mov(R_RCX, R_R8)
+    self.a.alui32(ALU_AND, R_RCX, 1)
+    self.a.jcc(CC_NE, by_cos)
+    // sin: p = S2 + z*(S3 + z*S4) + z*w*(S5 + z*S6), v = z*r
+    self.kd(3, 1.58969099521155010221e-10)
+    self.a.mulsd(3, 1)
+    self.kd(5, -2.50507602534068634195e-08)
+    self.a.addsd(3, 5)
+    self.a.mulsd(3, 1)
+    self.a.mulsd(3, 2)
+    self.kd(5, 2.75573137070700676789e-06)
+    self.a.mulsd(5, 1)
+    self.kd(6, -1.98412698298579493134e-04)
+    self.a.addsd(5, 6)
+    self.a.mulsd(5, 1)
+    self.kd(6, 8.33333333332248946124e-03)
+    self.a.addsd(5, 6)
+    self.a.addsd(5, 3)
+    self.a.movaps(3, 1)
+    self.a.mulsd(3, 0)
+    // r - ((z*(0.5*y - v*p) - y) - v*S1)
+    self.a.mulsd(5, 3)
+    self.kd(6, 0.5)
+    self.a.mulsd(6, 4)
+    self.a.subsd(6, 5)
+    self.a.mulsd(6, 1)
+    self.a.subsd(6, 4)
+    self.kd(5, -1.66666666666666324348e-01)
+    self.a.mulsd(5, 3)
+    self.a.subsd(6, 5)
+    self.a.subsd(0, 6)
+    self.a.jmp(sign)
+    // cos: p = z*(C1 + z*(C2 + z*C3)) + w*w*(C4 + z*(C5 + z*C6))
+    self.a.bind(by_cos)
+    self.kd(3, 2.48015872894767294178e-05)
+    self.a.mulsd(3, 1)
+    self.kd(5, -1.38888888888741095749e-03)
+    self.a.addsd(3, 5)
+    self.a.mulsd(3, 1)
+    self.kd(5, 4.16666666666666019037e-02)
+    self.a.addsd(3, 5)
+    self.a.mulsd(3, 1)
+    self.kd(5, -1.13596475577881948265e-11)
+    self.a.mulsd(5, 1)
+    self.kd(6, 2.08757232129817482790e-09)
+    self.a.addsd(5, 6)
+    self.a.mulsd(5, 1)
+    self.kd(6, -2.75573143513906633035e-07)
+    self.a.addsd(5, 6)
+    self.a.mulsd(5, 2)
+    self.a.mulsd(5, 2)
+    self.a.addsd(3, 5)
+    // hz = z/2, a = 1 - hz: a + (((1 - a) - hz) + (z*p - r*y))
+    self.a.mulsd(3, 1)
+    self.a.mulsd(4, 0)
+    self.a.subsd(3, 4)
+    self.kd(5, 0.5)
+    self.a.mulsd(5, 1)
+    self.kd(6, 1.0)
+    self.a.movaps(0, 6)
+    self.a.subsd(0, 5)
+    self.a.subsd(6, 0)
+    self.a.subsd(6, 5)
+    self.a.addsd(6, 3)
+    self.a.addsd(0, 6)
+    self.a.bind(sign)
+    self.a.alui32(ALU_AND, R_R8, 2)
+    self.a.jcc(CC_E, out)
+    self.a.movi(R_RAX, (-9223372036854775807 - 1))
+    self.a.movq_xr(1, R_RAX)
+    self.a.xorps(0, 1)
+    self.a.bind(out)
+    self.a.movq_rx(R_RAX, 0)
+    self.a.ret()
+    self.a.bind(slow)
+}
+
+// x = a constant kept in the program's data (one load, where dconst
+// goes through rax)
+fn Gen.kd(mut self, int x, double v) {
+    t := self.a.bytes(le8(bits_of(v)))
+    self.a.movsd_load(x, ripd(TG_DATA, int.long(t), 0))
+}
+
+fn Gen.dconst(mut self, int x, double v) {
+    self.a.movi(R_RAX, bits_of(v))
+    self.a.movq_xr(x, R_RAX)
+}
+
+// Appends literal text to the string builder in rbx.
+fn Gen.sb_put(mut self, string s) {
+    self.a.mov(R_RDI, R_RBX)
+    self.lea_lit(R_RSI, s)
+    self.a.movi(R_RDX, blen(s))
+    self.call_rt(rt(RT_SBAPPEND))
+}
+
+// Appends `len` (a register) digits from the buffer at rsp+8+`at`.
+fn Gen.sb_digits(mut self, int at, int len) {
+    self.a.lea(R_RSI, mmi(R_RSP, at, 1, 8))
+    self.a.mov(R_RDX, len)
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_SBAPPEND))
+}
+
+fn Gen.rt_sb_double(mut self) {
+    // rdi = string builder, rsi = a double's bits: adds it with up to
+    // 15 significant digits (like C's %.15g), so 0.1 + 0.2 shows 0.3.
+    // Plain notation from 0.00001 to below 10^15, else like 1.5e+20.
+    done := self.a.label()
+    special := self.a.label()
+    zero := self.a.label()
+    sci := self.a.label()
+    small := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    self.a.alui(ALU_SUB, R_RSP, 32)
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    // NaN and infinities
+    self.a.mov(R_RAX, R_R12)
+    self.a.shr_i(R_RAX, 52)
+    self.a.alui32(ALU_AND, R_RAX, 0x7FF)
+    self.a.alui32(ALU_CMP, R_RAX, 0x7FF)
+    self.a.jcc(CC_E, special)
+    // zero (also -0)
+    self.a.mov(R_RAX, R_R12)
+    self.a.shl_i(R_RAX, 1)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, zero)
+    pos := self.a.label()
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_NS, pos)
+    self.sb_put("-")
+    self.a.bind(pos)
+    self.a.movi(R_RAX, 9223372036854775807)
+    self.a.alu(ALU_AND, R_R12, R_RAX)
+    // e = the power of ten of the first digit, guessed from the binary
+    // exponent (log10(2) ~ 78913 / 2^18) and then corrected. The guess
+    // is never above e (a number without the hidden bit: from its top
+    // bit), so the correction only goes up, to the same number rounded
+    // again: coming down, 9.99999999999997e-311 would stop at 1e-310.
+    normal := self.a.label()
+    self.a.mov(R_RAX, R_R12)
+    self.a.shr_i(R_RAX, 52)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, normal)
+    self.a.bsr(R_RAX, R_R12)
+    self.a.alui(ALU_SUB, R_RAX, 51)
+    self.a.bind(normal)
+    self.a.alui(ALU_SUB, R_RAX, 1023)
+    self.a.imul_i(R_RAX, R_RAX, 78913)
+    self.a.sar_i(R_RAX, 18)
+    self.a.mov(R_R13, R_RAX)
+    // m = round(x * 10^(14 - e)) has to have exactly 15 digits: the
+    // x87's product when its bounds round the same way (nearly always),
+    // else worked out exactly, so every double shows the digits C's
+    // %.15g gives.
+    retry := self.a.here()
+    not_big := self.a.label()
+    ok := self.a.label()
+    self.a.store(mm(R_RSP, 24), R_R12)
+    self.a.fld_m64(mm(R_RSP, 24))
+    self.a.movi(R_RCX, 14)
+    self.a.alu(ALU_SUB, R_RCX, R_R13)
+    self.call_rt(rt(RT_SCALE10))
+    self.a.fistp_m64(mm(R_RSP, 24))
+    self.a.load(R_RAX, mm(R_RSP, 24))
+    self.a.fistp_m64(mm(R_RSP, 24))
+    self.a.load(R_RDX, mm(R_RSP, 24))
+    sure := self.a.label()
+    self.a.alu(ALU_CMP, R_RAX, R_RDX)
+    self.a.jcc(CC_E, sure)
+    self.double_parts(R_R12)
+    self.a.movi(R_RCX, 14)
+    self.a.alu(ALU_SUB, R_RCX, R_R13)
+    self.a.movi(R_R8, 0)
+    self.call_rt(rt_of(RT_SCALE10, 1, 0))
+    self.a.bind(sure)
+    self.a.movi(R_RCX, 1_000_000_000_000_000)
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_L, not_big)
+    self.a.inc(R_R13)
+    self.a.jmp(retry)
+    self.a.bind(not_big)
+    self.a.movi(R_RCX, 100_000_000_000_000)
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_GE, ok)
+    self.a.dec(R_R13)
+    self.a.jmp(retry)
+    self.a.bind(ok)
+    // the 15 digits at rsp+8
+    self.a.mov(R_R15, R_RAX)
+    self.a.movi(R_RCX, 14)
+    dl := self.a.here()
+    self.a.mov(R_RAX, R_R15)
+    self.a.movi(R_RDX, 0)
+    self.a.movi(R_R8, 10)
+    self.a.div(R_R8)
+    self.a.alui32(ALU_ADD, R_RDX, 48)
+    self.a.store8(mmi(R_RSP, R_RCX, 1, 8), R_RDX)
+    self.a.mov(R_R15, R_RAX)
+    self.a.dec(R_RCX)
+    self.a.jcc(CC_NS, dl)
+    // r14 = how many of them count (no zeros at the end)
+    self.a.movi(R_R14, 15)
+    tz := self.a.here()
+    tzd := self.a.label()
+    self.a.alui(ALU_CMP, R_R14, 1)
+    self.a.jcc(CC_BE, tzd)
+    self.a.load_u8(R_RAX, mmi(R_RSP, R_R14, 1, 7))
+    self.a.alui32(ALU_CMP, R_RAX, 48)
+    self.a.jcc(CC_NE, tzd)
+    self.a.dec(R_R14)
+    self.a.jmp(tz)
+    self.a.bind(tzd)
+    self.a.alui(ALU_CMP, R_R13, 15)
+    self.a.jcc(CC_GE, sci)
+    self.a.alui(ALU_CMP, R_R13, -5)
+    self.a.jcc(CC_L, sci)
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_S, small)
+    // 1 <= x < 10^15: e + 1 digits before the point
+    fits := self.a.label()
+    pad := self.a.label()
+    frac := self.a.label()
+    self.a.lea(R_R15, mm(R_R13, 1))
+    self.a.mov(R_RCX, R_R14)
+    self.a.alu(ALU_CMP, R_RCX, R_R15)
+    self.a.jcc(CC_BE, fits)
+    self.a.mov(R_RCX, R_R15)
+    self.a.bind(fits)
+    self.a.movi(R_RAX, 0)
+    self.sb_digits(R_RAX, R_RCX)
+    // zeros where the digits ran out
+    self.a.bind(pad)
+    self.a.alu(ALU_CMP, R_R14, R_R15)
+    self.a.jcc(CC_AE, frac)
+    self.sb_put("0")
+    self.a.inc(R_R14)
+    self.a.jmp(pad)
+    self.a.bind(frac)
+    no_frac := self.a.label()
+    self.a.alu(ALU_CMP, R_R14, R_R15)
+    self.a.jcc(CC_BE, no_frac)
+    self.sb_put(".")
+    self.a.mov(R_RCX, R_R14)
+    self.a.alu(ALU_SUB, R_RCX, R_R15)
+    self.sb_digits(R_R15, R_RCX)
+    self.a.bind(no_frac)
+    self.a.jmp(done)
+    // 0.00001 <= x < 1: "0." then zeros, then the digits
+    self.a.bind(small)
+    self.sb_put("0.")
+    self.a.mov(R_R15, R_R13)
+    self.a.neg(R_R15)
+    zl := self.a.here()
+    zd := self.a.label()
+    self.a.dec(R_R15)
+    self.a.jcc(CC_E, zd)
+    self.sb_put("0")
+    self.a.jmp(zl)
+    self.a.bind(zd)
+    self.a.movi(R_RAX, 0)
+    self.sb_digits(R_RAX, R_R14)
+    self.a.jmp(done)
+    // d.ddde+XX
+    self.a.bind(sci)
+    self.a.movi(R_RAX, 0)
+    self.a.movi(R_RCX, 1)
+    self.sb_digits(R_RAX, R_RCX)
+    one_digit := self.a.label()
+    self.a.alui(ALU_CMP, R_R14, 1)
+    self.a.jcc(CC_BE, one_digit)
+    self.sb_put(".")
+    self.a.movi(R_RAX, 1)
+    self.a.lea(R_RCX, mm(R_R14, -1))
+    self.sb_digits(R_RAX, R_RCX)
+    self.a.bind(one_digit)
+    plus := self.a.label()
+    two := self.a.label()
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_NS, plus)
+    self.sb_put("e-")
+    self.a.neg(R_R13)
+    self.a.jmp(two)
+    self.a.bind(plus)
+    self.sb_put("e+")
+    self.a.bind(two)
+    wide := self.a.label()
+    self.a.alui(ALU_CMP, R_R13, 10)
+    self.a.jcc(CC_GE, wide)
+    self.sb_put("0")
+    self.a.bind(wide)
+    self.a.mov(R_RDI, R_RBX)
+    self.a.mov(R_RSI, R_R13)
+    self.a.movi(R_RDX, 1)
+    self.call_rt(rt(RT_SBINT))
+    self.a.jmp(done)
+    self.a.bind(zero)
+    self.sb_put("0")
+    self.a.jmp(done)
+    self.a.bind(special)
+    nan := self.a.label()
+    self.a.mov(R_RAX, R_R12)
+    self.a.shl_i(R_RAX, 12)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, nan)
+    inf := self.a.label()
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_NS, inf)
+    self.sb_put("-")
+    self.a.bind(inf)
+    self.sb_put("inf")
+    self.a.jmp(done)
+    self.a.bind(nan)
+    self.sb_put("nan")
+    self.a.bind(done)
+    self.a.alui(ALU_ADD, R_RSP, 32)
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+
+}
+
+fn Gen.rt_fmt_fixed(mut self) {
+    // rdi = double, rsi = decimals (0..17) -> rax, rdx = it written with
+    // that many digits after the point, rounded from its exact value
+    // (halves to even, like C's printf); nan, inf and numbers too big
+    // for that are written the usual way
+    usual := self.a.label()
+    done := self.a.label()
+    pos := self.a.label()
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    // [0, 24) a string builder, [24, 32) scratch, [32, 56) digits
+    self.a.alui(ALU_SUB, R_RSP, 64)
+    self.a.movi(R_RAX, 0)
+    for k in 0..3 {
+        self.a.store(mm(R_RSP, 8 * k), R_RAX)
+    }
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    // r13 = |x| * 10^decimals, as a whole number
+    self.a.mov(R_RAX, R_RBX)
+    self.a.shl_i(R_RAX, 1)
+    self.a.shr_i(R_RAX, 1)
+    self.a.store(mm(R_RSP, 24), R_RAX)
+    self.a.fld_m64(mm(R_RSP, 24))
+    self.a.mov(R_RCX, R_R12)
+    self.call_rt(rt(RT_SCALE10))
+    self.a.fistp_m64(mm(R_RSP, 24))
+    self.a.load(R_R13, mm(R_RSP, 24))
+    self.a.fistp_m64(mm(R_RSP, 24))
+    self.a.load(R_RDX, mm(R_RSP, 24))
+    // the x87's "can't" (also nan and inf)
+    self.a.movi(R_RAX, (-9223372036854775807 - 1))
+    self.a.alu(ALU_CMP, R_R13, R_RAX)
+    self.a.jcc(CC_E, usual)
+    self.a.alu(ALU_CMP, R_RDX, R_RAX)
+    self.a.jcc(CC_E, usual)
+    // the product's bounds round differently: the exact one
+    sure := self.a.label()
+    self.a.alu(ALU_CMP, R_R13, R_RDX)
+    self.a.jcc(CC_E, sure)
+    self.a.mov(R_RAX, R_RBX)
+    self.a.shl_i(R_RAX, 1)
+    self.a.shr_i(R_RAX, 1)
+    self.double_parts(R_RAX)
+    self.a.mov(R_RCX, R_R12)
+    self.a.movi(R_R8, 0)
+    self.call_rt(rt_of(RT_SCALE10, 1, 0))
+    self.a.mov(R_R13, R_RAX)
+    self.a.bind(sure)
+    // a minus, unless it rounded to 0
+    self.a.test(R_RBX, R_RBX)
+    self.a.jcc(CC_NS, pos)
+    self.a.test(R_R13, R_R13)
+    self.a.jcc(CC_E, pos)
+    self.sb_lit(R_RSP, "-")
+    self.a.bind(pos)
+    // rcx = 10^decimals; the whole part is r13 / rcx
+    self.a.movi(R_RCX, 1)
+    self.a.mov(R_RAX, R_R12)
+    pow := self.a.here()
+    pow_done := self.a.label()
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, pow_done)
+    self.a.imul_i(R_RCX, R_RCX, 10)
+    self.a.dec(R_RAX)
+    self.a.jmp(pow)
+    self.a.bind(pow_done)
+    self.a.mov(R_RAX, R_R13)
+    self.a.movi(R_RDX, 0)
+    self.a.div(R_RCX)
+    self.a.mov(R_R13, R_RDX)
+    self.a.mov(R_RSI, R_RAX)
+    self.a.mov(R_RDI, R_RSP)
+    self.a.movi(R_RDX, 0)
+    self.call_rt(rt(RT_SBINT))
+    self.a.test(R_R12, R_R12)
+    self.a.jcc(CC_E, done)
+    self.sb_lit(R_RSP, ".")
+    // the decimals, from the last one back, zeros in front included
+    self.a.lea(R_R9, mm(R_RSP, 32))
+    self.a.mov(R_RCX, R_R12)
+    self.a.movi(R_R8, 10)
+    digit := self.a.here()
+    self.a.dec(R_RCX)
+    self.a.mov(R_RAX, R_R13)
+    self.a.movi(R_RDX, 0)
+    self.a.div(R_R8)
+    self.a.mov(R_R13, R_RAX)
+    self.a.alui(ALU_ADD, R_RDX, 48)
+    self.a.store8(mmi(R_R9, R_RCX, 1, 0), R_RDX)
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_NE, digit)
+    self.a.mov(R_RSI, R_R9)
+    self.a.mov(R_RDX, R_R12)
+    self.a.mov(R_RDI, R_RSP)
+    self.call_rt(rt(RT_SBAPPEND))
+    self.a.jmp(done)
+    self.a.bind(usual)
+    self.a.mov(R_RSI, R_RBX)
+    self.a.mov(R_RDI, R_RSP)
+    self.call_rt(rt(RT_SBDOUBLE))
+    self.a.bind(done)
+    self.a.mov(R_RDI, R_RSP)
+    self.call_rt(rt(RT_SBFINISH))
+    self.a.alui(ALU_ADD, R_RSP, 64)
+    for r in [R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+fn Gen.rt_scale10(mut self) {
+    // p = st0 * 10^rcx (st0 not negative, rcx may be), all in 64-bit
+    // precision (the precision control is set for the moment: Windows
+    // starts with 53). 10^|rcx| comes from squaring: 10, 100, 10^4, ...
+    // so p can be a few units of its last place off (at most 15 of them
+    // for the powers a double reaches). What comes back is st0 = p - d
+    // and st1 = p + d for d = p / 2^57: the true product is between the
+    // two, and when both round to the same thing that is the right
+    // answer; when they don't, the caller asks rt_exact10. Up to 10^27
+    // the power is exact and p half a unit off at most: d = p / 2^62.
+    // Changes rax, rcx, rdx, r8.
+    eps := self.a.data_aligned(le8(4350477240039899136), 8)
+    eps_near := self.a.data_aligned(le8(4327959241903046656), 8)
+    near := self.a.label()
+    wide := self.a.label()
+    ten := self.a.data_aligned(le8(4621819117588971520), 8)
+    pos := self.a.label()
+    skip := self.a.label()
+    done := self.a.label()
+    apply := self.a.label()
+    self.a.alui(ALU_SUB, R_RSP, 8)
+    self.a.fnstcw(mm(R_RSP, 0))
+    self.a.load_u16(R_RAX, mm(R_RSP, 0))
+    self.a.mov(R_RDX, R_RAX)
+    self.a.alui32(ALU_OR, R_RAX, 0x300)
+    self.a.alui32(ALU_AND, R_RAX, ~0xC00)
+    self.a.store16(mm(R_RSP, 2), R_RAX)
+    self.a.fldcw(mm(R_RSP, 2))
+    self.a.mov(R_RAX, R_RCX)
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_NS, pos)
+    self.a.neg(R_RCX)
+    self.a.bind(pos)
+    self.a.x87(0xD9, 0xE8)  // fld1: the power
+    self.a.fld_m64(ripd(TG_DATA, int.long(ten), 0))  // the square
+    top := self.a.here()
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, done)
+    self.a.test32(R_RCX, R_RCX)
+    odd := self.a.label()
+    self.a.mov(R_R8, R_RCX)
+    self.a.alui32(ALU_AND, R_R8, 1)
+    self.a.jcc(CC_NE, odd)
+    self.a.jmp(skip)
+    self.a.bind(odd)
+    self.a.x87(0xDC, 0xC9)  // fmul st1, st0
+    self.a.bind(skip)
+    self.a.x87(0xD8, 0xC8)  // fmul st0, st0
+    self.a.shr_i(R_RCX, 1)
+    self.a.jmp(top)
+    self.a.bind(done)
+    self.a.x87(0xDD, 0xD8)  // drop the square: st0 = 10^|k|, st1 = x
+    self.a.test(R_RAX, R_RAX)
+    div := self.a.label()
+    self.a.jcc(CC_S, div)
+    self.a.x87(0xDE, 0xC9)  // fmulp
+    self.a.jmp(apply)
+    self.a.bind(div)
+    self.a.x87(0xDE, 0xF9)  // fdivp: x / 10^|k|
+    self.a.bind(apply)
+    self.a.x87(0xD9, 0xC0)  // fld st0
+    self.a.lea(R_R8, mm(R_RAX, 27))
+    self.a.alui(ALU_CMP, R_R8, 54)
+    self.a.jcc(CC_BE, near)
+    self.a.fmul_m64(ripd(TG_DATA, int.long(eps), 0))  // d, p
+    self.a.jmp(wide)
+    self.a.bind(near)
+    self.a.fmul_m64(ripd(TG_DATA, int.long(eps_near), 0))
+    self.a.bind(wide)
+    self.a.x87(0xD9, 0xC1)  // fld st1: p, d, p
+    self.a.x87(0xD8, 0xC1)  // fadd st0, st1: p + d, d, p
+    self.a.x87(0xD9, 0xCA)  // fxch st2: p, d, p + d
+    self.a.x87(0xDE, 0xE1)  // fsubrp st1: p - d, p + d
+    self.a.store16(mm(R_RSP, 2), R_RDX)
+    self.a.fldcw(mm(R_RSP, 2))
+    self.a.alui(ALU_ADD, R_RSP, 8)
+    self.a.ret()
+}
+
+fn Gen.rt_parse_double(mut self) {
+    // (rdi, rsi) = text -> rax = the double, rdx = 1 if it was one:
+    // spaces around, a sign, digits with maybe a point, maybe e+NN.
+    // The double nearest to what the text says (a tie goes to the even
+    // one), however many digits it has: m * 10^e from its first 18
+    // digits when the x87's bounds for that round the same way, else
+    // worked out exactly by rt_exact10.
+    // [rsp] where the digits start, [rsp+8] where they end, [rsp+16] not
+    // 0: a digit past the 18th wasn't 0, [rsp+24] the exponent written
+    // after e, [rsp+32] scratch
+    fail := self.a.label()
+    ok := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    self.a.alui(ALU_SUB, R_RSP, 48)
+    self.a.mov(R_R12, R_RDI)
+    self.a.lea(R_R13, mmi(R_RDI, R_RSI, 1, 0))
+    // trim
+    f := self.a.here()
+    fs := self.a.label()
+    b := self.a.label()
+    bs := self.a.label()
+    self.a.alu(ALU_CMP, R_R12, R_R13)
+    self.a.jcc(CC_AE, fail)
+    self.db_is_space(mm(R_R12, 0), fs)
+    self.a.jmp(b)
+    self.a.bind(fs)
+    self.a.inc(R_R12)
+    self.a.jmp(f)
+    self.a.bind(b)
+    self.db_is_space(mm(R_R13, -1), bs)
+    trimmed := self.a.label()
+    self.a.jmp(trimmed)
+    self.a.bind(bs)
+    self.a.dec(R_R13)
+    self.a.jmp(b)
+    self.a.bind(trimmed)
+    // sign
+    self.a.movi(R_R14, 0)
+    digits := self.a.label()
+    minus := self.a.label()
+    self.a.load_u8(R_RAX, mm(R_R12, 0))
+    self.a.alui32(ALU_CMP, R_RAX, 45)
+    self.a.jcc(CC_E, minus)
+    self.a.alui32(ALU_CMP, R_RAX, 43)
+    self.a.jcc(CC_NE, digits)
+    self.a.inc(R_R12)
+    self.a.jmp(digits)
+    self.a.bind(minus)
+    self.a.movi(R_R14, 1)
+    self.a.inc(R_R12)
+    self.a.bind(digits)
+    self.a.store(mm(R_RSP, 0), R_R12)
+    self.a.movi(R_RAX, 0)
+    self.a.store(mm(R_RSP, 16), R_RAX)
+    self.a.store(mm(R_RSP, 24), R_RAX)
+    // r15 = the digits as a whole number, rbx = power of ten to apply,
+    // r8 = any digit seen
+    self.a.movi(R_R15, 0)
+    self.a.movi(R_RBX, 0)
+    self.a.movi(R_R8, 0)
+    self.db_digit(false)
+    no_point := self.a.label()
+    self.a.alu(ALU_CMP, R_R12, R_R13)
+    self.a.jcc(CC_AE, no_point)
+    self.a.load_u8(R_RAX, mm(R_R12, 0))
+    self.a.alui32(ALU_CMP, R_RAX, 46)
+    self.a.jcc(CC_NE, no_point)
+    self.a.inc(R_R12)
+    self.db_digit(true)
+    self.a.bind(no_point)
+    self.a.test(R_R8, R_R8)
+    self.a.jcc(CC_E, fail)
+    self.a.store(mm(R_RSP, 8), R_R12)
+    // e+NN
+    no_exp := self.a.label()
+    exp_digits := self.a.label()
+    exp_neg := self.a.label()
+    exp_done := self.a.label()
+    self.a.alu(ALU_CMP, R_R12, R_R13)
+    self.a.jcc(CC_AE, no_exp)
+    self.a.load_u8(R_RAX, mm(R_R12, 0))
+    self.a.alui32(ALU_OR, R_RAX, 0x20)
+    self.a.alui32(ALU_CMP, R_RAX, 101)
+    self.a.jcc(CC_NE, no_exp)
+    self.a.inc(R_R12)
+    self.a.movi(R_R9, 0)
+    self.a.movi(R_R10, 0)
+    self.a.alu(ALU_CMP, R_R12, R_R13)
+    self.a.jcc(CC_AE, fail)
+    self.a.load_u8(R_RAX, mm(R_R12, 0))
+    plus := self.a.label()
+    self.a.alui32(ALU_CMP, R_RAX, 43)
+    self.a.jcc(CC_E, plus)
+    self.a.alui32(ALU_CMP, R_RAX, 45)
+    self.a.jcc(CC_NE, exp_digits)
+    self.a.movi(R_R10, 1)
+    self.a.bind(plus)
+    self.a.inc(R_R12)
+    self.a.bind(exp_digits)
+    // at least one digit; the exponent stops growing at 100000
+    self.a.movi(R_R8, 0)
+    et := self.a.here()
+    ee := self.a.label()
+    ecap := self.a.label()
+    self.a.alu(ALU_CMP, R_R12, R_R13)
+    self.a.jcc(CC_AE, ee)
+    self.a.load_u8(R_RAX, mm(R_R12, 0))
+    self.a.alui32(ALU_SUB, R_RAX, 48)
+    self.a.alui32(ALU_CMP, R_RAX, 9)
+    self.a.jcc(CC_A, ee)
+    self.a.movi(R_R8, 1)
+    self.a.alui(ALU_CMP, R_R9, 100_000)
+    self.a.jcc(CC_A, ecap)
+    self.a.imul_i(R_R9, R_R9, 10)
+    self.a.alu(ALU_ADD, R_R9, R_RAX)
+    self.a.bind(ecap)
+    self.a.inc(R_R12)
+    self.a.jmp(et)
+    self.a.bind(ee)
+    self.a.test(R_R8, R_R8)
+    self.a.jcc(CC_E, fail)
+    self.a.test(R_R10, R_R10)
+    self.a.jcc(CC_NE, exp_neg)
+    self.a.alu(ALU_ADD, R_RBX, R_R9)
+    self.a.store(mm(R_RSP, 24), R_R9)
+    self.a.jmp(exp_done)
+    self.a.bind(exp_neg)
+    self.a.alu(ALU_SUB, R_RBX, R_R9)
+    self.a.neg(R_R9)
+    self.a.store(mm(R_RSP, 24), R_R9)
+    self.a.bind(exp_done)
+    self.a.bind(no_exp)
+    // nothing else may follow
+    self.a.alu(ALU_CMP, R_R12, R_R13)
+    self.a.jcc(CC_NE, fail)
+    // all zeros: 0 whatever the exponent
+    have := self.a.label()
+    exact := self.a.label()
+    self.a.movi(R_RAX, 0)
+    self.a.test(R_R15, R_R15)
+    self.a.jcc(CC_E, have)
+    // m * 10^e in 64-bit precision: its two bounds, each rounded to a
+    // double once
+    self.a.store(mm(R_RSP, 32), R_R15)
+    self.a.fild_m64(mm(R_RSP, 32))
+    self.a.mov(R_RCX, R_RBX)
+    self.call_rt(rt(RT_SCALE10))
+    self.a.fstp_m64(mm(R_RSP, 32))
+    self.a.load(R_RAX, mm(R_RSP, 32))
+    self.a.fstp_m64(mm(R_RSP, 32))
+    self.a.load(R_RDX, mm(R_RSP, 32))
+    self.a.alu(ALU_CMP, R_RAX, R_RDX)
+    self.a.jcc(CC_NE, exact)
+    self.a.load(R_RCX, mm(R_RSP, 16))
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, have)
+    self.a.bind(exact)
+    self.a.load(R_RDI, mm(R_RSP, 0))
+    self.a.load(R_RSI, mm(R_RSP, 8))
+    self.a.movi(R_RDX, 0)
+    self.a.load(R_RCX, mm(R_RSP, 24))
+    self.a.movi(R_R8, 1)
+    self.call_rt(rt_of(RT_SCALE10, 1, 0))
+    self.a.bind(have)
+    self.a.shl_i(R_R14, 63)
+    self.a.alu(ALU_OR, R_RAX, R_R14)
+    self.a.movi(R_RDX, 1)
+    self.a.jmp(ok)
+    self.a.bind(fail)
+    self.a.movi(R_RAX, 0)
+    self.a.movi(R_RDX, 0)
+    self.a.bind(ok)
+    self.a.alui(ALU_ADD, R_RSP, 48)
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+}
+
+// The bits of a double (in r, not negative, not 0) as rsi * 2^rdx.
+fn Gen.double_parts(mut self, int r) {
+    hidden := self.a.label()
+    have := self.a.label()
+    self.a.mov(R_RSI, r)
+    self.a.mov(R_RDX, r)
+    self.a.shl_i(R_RSI, 12)
+    self.a.shr_i(R_RSI, 12)
+    self.a.shr_i(R_RDX, 52)
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_NE, hidden)
+    self.a.movi(R_RDX, 1)
+    self.a.jmp(have)
+    self.a.bind(hidden)
+    self.a.movi(R_RAX, 4503599627370496)
+    self.a.alu(ALU_OR, R_RSI, R_RAX)
+    self.a.bind(have)
+    self.a.alui(ALU_SUB, R_RDX, 1075)
+}
+
+// Exact decimal <-> binary, for the few numbers rt_scale10's bounds can't
+// settle: whole numbers as long as they need to be (32-bit pieces, the
+// lowest first, behind a count), like floats.cfl does it for the numbers
+// in a program.
+//   r8 = 0: rsi * 2^rdx * 10^rcx (rsi not 0, the result below 2^63)
+//           -> rax = it as a whole number, rounded (halves to even)
+//   r8 = 1: the digits from rdi to rsi (maybe a point among them, not
+//           all zeros), times 10^rcx -> rax = the nearest double's bits
+// The number is u / v: u takes the digits and the powers that multiply,
+// v the ones that divide. v (or u) is then shifted until u / v is
+// between 1/4 and 1, and the quotient's bits come out one at a time.
+const X10_V := 512
+const X10_MODE := 1024
+const X10_E2 := 1032
+const X10_SHIFT := 1040
+const X10_FRAME := 1056
+
+fn Gen.rt_exact10(mut self) {
+    mul := self.a.label()
+    pow := self.a.label()
+    bits := self.a.label()
+    step := self.a.label()
+    out := self.a.label()
+    inf := self.a.label()
+    zero := self.a.label()
+    scale := self.a.label()
+    text := self.a.label()
+    for r in [R_RBX, R_R12, R_R13, R_R14, R_R15] {
+        self.a.push(r)
+    }
+    self.a.alui(ALU_SUB, R_RSP, X10_FRAME)
+    self.a.mov(R_R12, R_RDI)
+    self.a.mov(R_R13, R_RSI)
+    self.a.mov(R_R14, R_RDX)
+    self.a.mov(R_R15, R_RCX)
+    self.a.mov(R_RBX, R_R8)
+    self.a.mov(R_RDI, R_RSP)
+    self.a.movi(R_RCX, X10_FRAME)
+    self.a.movi(R_RAX, 0)
+    self.a.rep_stosb()
+    self.a.store(mm(R_RSP, X10_MODE), R_RBX)
+    self.a.store(mm(R_RSP, X10_E2), R_R14)
+    // v = 1
+    self.a.movi(R_RAX, 1)
+    self.a.store(mm(R_RSP, X10_V), R_RAX)
+    self.a.store(mm(R_RSP, X10_V + 8), R_RAX)
+    self.a.test(R_RBX, R_RBX)
+    self.a.jcc(CC_NE, text)
+    // u = rsi
+    self.a.store(mm(R_RSP, 8), R_R13)
+    self.a.movi(R_RAX, 2)
+    self.a.store(mm(R_RSP, 0), R_RAX)
+    self.a.jmp(scale)
+    // u = the digits. rbx = how many count so far, r14 = 1: past the
+    // point, 2: a digit that was left out wasn't 0. 770 digits are
+    // enough: the middle between two doubles never has more, so the
+    // rest only say "and a bit more" (a 1 after them does that).
+    self.a.bind(text)
+    self.a.movi(R_RBX, 0)
+    self.a.movi(R_R14, 0)
+    dl := self.a.here()
+    dl_done := self.a.label()
+    digit := self.a.label()
+    over := self.a.label()
+    self.a.alu(ALU_CMP, R_R12, R_R13)
+    self.a.jcc(CC_AE, dl_done)
+    self.a.load_u8(R_RAX, mm(R_R12, 0))
+    self.a.inc(R_R12)
+    self.a.alui32(ALU_CMP, R_RAX, 46)
+    self.a.jcc(CC_NE, digit)
+    self.a.alui(ALU_OR, R_R14, 1)
+    self.a.jmp(dl)
+    self.a.bind(digit)
+    self.a.alui32(ALU_SUB, R_RAX, 48)
+    self.a.alui(ALU_CMP, R_RBX, 770)
+    self.a.jcc(CC_AE, over)
+    self.a.mov(R_RDI, R_RSP)
+    self.a.movi(R_RDX, 10)
+    self.a.mov(R_RCX, R_RAX)
+    self.a.call(mul)
+    // (zeros in front don't count)
+    nocount := self.a.label()
+    self.a.load(R_RAX, mm(R_RSP, 0))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, nocount)
+    self.a.inc(R_RBX)
+    self.a.bind(nocount)
+    self.a.test_i(R_R14, 1)
+    self.a.jcc(CC_E, dl)
+    self.a.dec(R_R15)
+    self.a.jmp(dl)
+    self.a.bind(over)
+    was0 := self.a.label()
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, was0)
+    self.a.alui(ALU_OR, R_R14, 2)
+    self.a.bind(was0)
+    self.a.test_i(R_R14, 1)
+    self.a.jcc(CC_NE, dl)
+    self.a.inc(R_R15)
+    self.a.jmp(dl)
+    self.a.bind(dl_done)
+    nobit := self.a.label()
+    self.a.test_i(R_R14, 2)
+    self.a.jcc(CC_E, nobit)
+    self.a.mov(R_RDI, R_RSP)
+    self.a.movi(R_RDX, 10)
+    self.a.movi(R_RCX, 1)
+    self.a.call(mul)
+    self.a.dec(R_R15)
+    self.a.bind(nobit)
+    // far outside what a double holds: infinity, or 0
+    self.a.lea(R_RAX, mmi(R_R15, R_RBX, 1, 0))
+    self.a.alui(ALU_CMP, R_RAX, 310)
+    self.a.jcc(CC_G, inf)
+    self.a.alui(ALU_CMP, R_RAX, -324)
+    self.a.jcc(CC_L, zero)
+    self.a.bind(scale)
+    // the power of ten, then the power of two: into u, or v when negative
+    for round in 0..2 {
+        up := self.a.label()
+        if round == 0 {
+            self.a.mov(R_RSI, R_R15)
+        } else {
+            self.a.load(R_RSI, mm(R_RSP, X10_E2))
+        }
+        self.a.mov(R_RDI, R_RSP)
+        self.a.test(R_RSI, R_RSI)
+        self.a.jcc(CC_NS, up)
+        self.a.lea(R_RDI, mm(R_RSP, X10_V))
+        self.a.neg(R_RSI)
+        self.a.bind(up)
+        if round == 0 {
+            self.a.movi(R_RDX, 10)
+            self.a.movi(R_RCX, 1000000000)
+            self.a.movi(R_R8, 9)
+        } else {
+            self.a.movi(R_RDX, 2)
+            self.a.movi(R_RCX, 2147483648)
+            self.a.movi(R_R8, 31)
+        }
+        self.a.call(pow)
+    }
+    // shift = bits(u) - bits(v) + 1: v * 2^shift (or u * 2^-shift) makes
+    // u / v between 1/4 and 1
+    self.a.mov(R_RDI, R_RSP)
+    self.a.call(bits)
+    self.a.mov(R_R12, R_RAX)
+    self.a.lea(R_RDI, mm(R_RSP, X10_V))
+    self.a.call(bits)
+    self.a.alu(ALU_SUB, R_R12, R_RAX)
+    self.a.inc(R_R12)
+    self.a.store(mm(R_RSP, X10_SHIFT), R_R12)
+    v_up := self.a.label()
+    self.a.lea(R_RDI, mm(R_RSP, X10_V))
+    self.a.mov(R_RSI, R_R12)
+    self.a.alui(ALU_CMP, R_R12, 0)
+    self.a.jcc(CC_G, v_up)
+    self.a.mov(R_RDI, R_RSP)
+    self.a.neg(R_RSI)
+    self.a.bind(v_up)
+    self.a.movi(R_RDX, 2)
+    self.a.movi(R_RCX, 2147483648)
+    self.a.movi(R_R8, 31)
+    self.a.call(pow)
+    // r10, r11 = u's and v's pieces, r13 = how many to look at (u stays
+    // below v, and takes one more piece while it is doubled)
+    self.a.load(R_R13, mm(R_RSP, X10_V))
+    self.a.inc(R_R13)
+    self.a.lea(R_R10, mm(R_RSP, 8))
+    self.a.lea(R_R11, mm(R_RSP, X10_V + 8))
+    // rbx = the quotient's first bits: 58 for a double (57 or 58 that
+    // count), all those before the point for a whole number
+    ql := self.a.label()
+    ql_done := self.a.label()
+    self.a.movi(R_RBX, 0)
+    self.a.load(R_R12, mm(R_RSP, X10_SHIFT))
+    self.a.load(R_RAX, mm(R_RSP, X10_MODE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, ql)
+    self.a.movi(R_R12, 58)
+    self.a.bind(ql)
+    self.a.alui(ALU_CMP, R_R12, 0)
+    self.a.jcc(CC_LE, ql_done)
+    self.a.call(step)
+    self.a.shl_i(R_RBX, 1)
+    self.a.alu(ALU_OR, R_RBX, R_RAX)
+    self.a.dec(R_R12)
+    self.a.jmp(ql)
+    self.a.bind(ql_done)
+    // a whole number: the next bit says half or more; below 1/2 is 0
+    is_double := self.a.label()
+    self.a.movi(R_R14, 0)
+    self.a.load(R_RAX, mm(R_RSP, X10_MODE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, is_double)
+    self.a.load(R_RAX, mm(R_RSP, X10_SHIFT))
+    self.a.alui(ALU_CMP, R_RAX, 0)
+    self.a.jcc(CC_L, zero)
+    self.a.call(step)
+    self.a.mov(R_R14, R_RAX)
+    self.a.bind(is_double)
+    // r9 = not 0: something is left of u (the quotient isn't exact)
+    sl := self.a.label()
+    sl_done := self.a.label()
+    self.a.movi(R_R9, 0)
+    self.a.movi(R_R8, 0)
+    self.a.bind(sl)
+    self.a.alu(ALU_CMP, R_R8, R_R13)
+    self.a.jcc(CC_AE, sl_done)
+    self.a.load32(R_RAX, mmi(R_R10, R_R8, 4, 0))
+    self.a.alu(ALU_OR, R_R9, R_RAX)
+    self.a.inc(R_R8)
+    self.a.jmp(sl)
+    self.a.bind(sl_done)
+    fl := self.a.label()
+    self.a.load(R_RAX, mm(R_RSP, X10_MODE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, fl)
+    self.a.mov(R_RAX, R_RBX)
+    self.a.test(R_R14, R_R14)
+    self.a.jcc(CC_E, out)
+    self.a.mov(R_RDX, R_RAX)
+    self.a.alui(ALU_AND, R_RDX, 1)
+    self.a.alu(ALU_OR, R_RDX, R_R9)
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_E, out)
+    self.a.inc(R_RAX)
+    self.a.jmp(out)
+    // a double: the value is rbx * 2^(shift - 58), between 2^e and
+    // 2^(e + 1). 53 bits stay (fewer below 2^-1022), r14 = the exponent
+    // field less 1 (the top bit that stays adds the 1)
+    self.a.bind(fl)
+    tiny := self.a.label()
+    round := self.a.label()
+    have := self.a.label()
+    up := self.a.label()
+    self.a.load(R_R12, mm(R_RSP, X10_SHIFT))
+    self.a.bsr(R_RAX, R_RBX)
+    self.a.inc(R_RAX)
+    self.a.lea(R_R8, mmi(R_R12, R_RAX, 1, -59))
+    self.a.alui(ALU_CMP, R_R8, 1023)
+    self.a.jcc(CC_G, inf)
+    self.a.lea(R_RCX, mm(R_RAX, -53))
+    self.a.movi(R_R14, 0)
+    self.a.alui(ALU_CMP, R_R8, -1022)
+    self.a.jcc(CC_L, tiny)
+    self.a.lea(R_R14, mm(R_R8, 1022))
+    self.a.jmp(round)
+    self.a.bind(tiny)
+    self.a.alu(ALU_SUB, R_RCX, R_R8)
+    self.a.alui(ALU_SUB, R_RCX, 1022)
+    // rcx bits go: more than half of them (or just half and the rest
+    // odd or not exact) rounds up
+    self.a.bind(round)
+    self.a.movi(R_RAX, 0)
+    self.a.alui(ALU_CMP, R_RCX, 64)
+    self.a.jcc(CC_GE, have)
+    self.a.mov(R_RAX, R_RBX)
+    self.a.shr_cl(R_RAX)
+    self.a.mov(R_RDX, R_RAX)
+    self.a.shl_cl(R_RDX)
+    self.a.mov(R_R8, R_RBX)
+    self.a.alu(ALU_SUB, R_R8, R_RDX)
+    self.a.movi(R_RDX, 1)
+    self.a.dec(R_RCX)
+    self.a.shl_cl(R_RDX)
+    self.a.alu(ALU_CMP, R_R8, R_RDX)
+    self.a.jcc(CC_A, up)
+    self.a.jcc(CC_B, have)
+    self.a.mov(R_RDX, R_RAX)
+    self.a.alui(ALU_AND, R_RDX, 1)
+    self.a.alu(ALU_OR, R_RDX, R_R9)
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_E, have)
+    self.a.bind(up)
+    self.a.inc(R_RAX)
+    self.a.bind(have)
+    self.a.shl_i(R_R14, 52)
+    self.a.alu(ALU_ADD, R_RAX, R_R14)
+    self.a.jmp(out)
+    self.a.bind(inf)
+    self.a.movi(R_RAX, 0x7FF0000000000000)
+    self.a.jmp(out)
+    self.a.bind(zero)
+    self.a.movi(R_RAX, 0)
+    self.a.bind(out)
+    self.a.alui(ALU_ADD, R_RSP, X10_FRAME)
+    for r in [R_R15, R_R14, R_R13, R_R12, R_RBX] {
+        self.a.pop(r)
+    }
+    self.a.ret()
+
+    // mul: the number at rdi = it * rdx + rcx (rdx up to 2^31, rcx below
+    // 2^32). Changes rax, rcx, rsi, r8.
+    self.a.bind(mul)
+    ml := self.a.label()
+    ml_done := self.a.label()
+    m_out := self.a.label()
+    self.a.load(R_RSI, mm(R_RDI, 0))
+    self.a.movi(R_R8, 0)
+    self.a.bind(ml)
+    self.a.alu(ALU_CMP, R_R8, R_RSI)
+    self.a.jcc(CC_AE, ml_done)
+    self.a.load32(R_RAX, mmi(R_RDI, R_R8, 4, 8))
+    self.a.imul(R_RAX, R_RDX)
+    self.a.alu(ALU_ADD, R_RAX, R_RCX)
+    self.a.store32(mmi(R_RDI, R_R8, 4, 8), R_RAX)
+    self.a.mov(R_RCX, R_RAX)
+    self.a.shr_i(R_RCX, 32)
+    self.a.inc(R_R8)
+    self.a.jmp(ml)
+    self.a.bind(ml_done)
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, m_out)
+    self.a.store32(mmi(R_RDI, R_RSI, 4, 8), R_RCX)
+    self.a.inc(R_RSI)
+    self.a.store(mm(R_RDI, 0), R_RSI)
+    self.a.bind(m_out)
+    self.a.ret()
+
+    // pow: the number at rdi = it * rdx^rsi, r8 steps at a time where
+    // it can (rcx = rdx^r8). Changes rbx, r12-r15 and what mul does.
+    self.a.bind(pow)
+    pl := self.a.label()
+    ones := self.a.label()
+    p_out := self.a.label()
+    self.a.mov(R_RBX, R_RDI)
+    self.a.mov(R_R12, R_RSI)
+    self.a.mov(R_R13, R_RDX)
+    self.a.mov(R_R14, R_RCX)
+    self.a.mov(R_R15, R_R8)
+    self.a.bind(pl)
+    self.a.alu(ALU_CMP, R_R12, R_R15)
+    self.a.jcc(CC_L, ones)
+    self.a.mov(R_RDI, R_RBX)
+    self.a.mov(R_RDX, R_R14)
+    self.a.movi(R_RCX, 0)
+    self.a.call(mul)
+    self.a.alu(ALU_SUB, R_R12, R_R15)
+    self.a.jmp(pl)
+    self.a.bind(ones)
+    self.a.alui(ALU_CMP, R_R12, 0)
+    self.a.jcc(CC_LE, p_out)
+    self.a.mov(R_RDI, R_RBX)
+    self.a.mov(R_RDX, R_R13)
+    self.a.movi(R_RCX, 0)
+    self.a.call(mul)
+    self.a.dec(R_R12)
+    self.a.jmp(ones)
+    self.a.bind(p_out)
+    self.a.ret()
+
+    // bits: rax = how many bits the number at rdi has (its count loses
+    // the zero pieces on top). Changes rcx, rsi.
+    self.a.bind(bits)
+    bl := self.a.label()
+    b_top := self.a.label()
+    b_none := self.a.label()
+    self.a.load(R_RSI, mm(R_RDI, 0))
+    self.a.bind(bl)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_E, b_none)
+    self.a.load32(R_RAX, mmi(R_RDI, R_RSI, 4, 4))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_NE, b_top)
+    self.a.dec(R_RSI)
+    self.a.jmp(bl)
+    self.a.bind(b_top)
+    self.a.store(mm(R_RDI, 0), R_RSI)
+    self.a.bsr(R_RCX, R_RAX)
+    self.a.dec(R_RSI)
+    self.a.shl_i(R_RSI, 5)
+    self.a.lea(R_RAX, mmi(R_RSI, R_RCX, 1, 1))
+    self.a.ret()
+    self.a.bind(b_none)
+    self.a.store(mm(R_RDI, 0), R_RSI)
+    self.a.movi(R_RAX, 0)
+    self.a.ret()
+
+    // step: u = 2u, and if that reaches v, u -= v; rax = 1 if it did.
+    // Changes rcx, rdx, rsi, rdi, r8, r9.
+    self.a.bind(step)
+    cl := self.a.label()
+    ge := self.a.label()
+    lt := self.a.label()
+    subl := self.a.label()
+    sub_done := self.a.label()
+    self.a.lea(R_RDI, mm(R_R10, -8))
+    self.a.movi(R_RDX, 2)
+    self.a.movi(R_RCX, 0)
+    self.a.call(mul)
+    self.a.mov(R_R8, R_R13)
+    self.a.bind(cl)
+    self.a.dec(R_R8)
+    self.a.test(R_R8, R_R8)
+    self.a.jcc(CC_S, ge)
+    self.a.load32(R_RAX, mmi(R_R10, R_R8, 4, 0))
+    self.a.load32(R_RCX, mmi(R_R11, R_R8, 4, 0))
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_A, ge)
+    self.a.jcc(CC_B, lt)
+    self.a.jmp(cl)
+    self.a.bind(ge)
+    self.a.movi(R_R8, 0)
+    self.a.movi(R_R9, 0)
+    self.a.bind(subl)
+    self.a.alu(ALU_CMP, R_R8, R_R13)
+    self.a.jcc(CC_AE, sub_done)
+    self.a.load32(R_RAX, mmi(R_R10, R_R8, 4, 0))
+    self.a.load32(R_RCX, mmi(R_R11, R_R8, 4, 0))
+    self.a.alu(ALU_SUB, R_RAX, R_RCX)
+    self.a.alu(ALU_SUB, R_RAX, R_R9)
+    self.a.store32(mmi(R_R10, R_R8, 4, 0), R_RAX)
+    self.a.mov(R_R9, R_RAX)
+    self.a.shr_i(R_R9, 63)
+    self.a.inc(R_R8)
+    self.a.jmp(subl)
+    self.a.bind(sub_done)
+    self.a.movi(R_RAX, 1)
+    self.a.ret()
+    self.a.bind(lt)
+    self.a.movi(R_RAX, 0)
+    self.a.ret()
+}
+
+// ---------- x87 helpers ----------
+
+// Room for two doubles and a result: [rsp] = rdi, [rsp+8] = rsi;
+// st0 = the first.
+fn Gen.x87_in(mut self) {
+    self.x87_in2()
+    self.a.fld_m64(mm(R_RSP, 0))
+}
+
+// Also sets the x87 to 64-bit precision until x87_out (Windows starts
+// it at 53, which cost exp(700) its last digits).
+fn Gen.x87_in2(mut self) {
+    self.a.alui(ALU_SUB, R_RSP, 32)
+    self.a.store(mm(R_RSP, 0), R_RDI)
+    self.a.store(mm(R_RSP, 8), R_RSI)
+    self.a.fnstcw(mm(R_RSP, 24))
+    self.a.load_u16(R_RAX, mm(R_RSP, 24))
+    self.a.alui32(ALU_OR, R_RAX, 0x300)
+    self.a.store16(mm(R_RSP, 26), R_RAX)
+    self.a.fldcw(mm(R_RSP, 26))
+}
+
+// rax = st0 (popped) as a double, and return.
+fn Gen.x87_out(mut self) {
+    self.a.fstp_m64(mm(R_RSP, 16))
+    self.a.load(R_RAX, mm(R_RSP, 16))
+    self.x87_leave()
+}
+
+// The precision back as it was, and return (rax kept).
+fn Gen.x87_leave(mut self) {
+    self.a.fldcw(mm(R_RSP, 24))
+    self.a.alui(ALU_ADD, R_RSP, 32)
+    self.a.ret()
+}
+
+// Jumps to `done` unless the last instruction said its argument was
+// out of range (C2 set).
+fn Gen.x87_ok(mut self, int done) {
+    self.a.fnstsw_ax()
+    self.a.alui32(ALU_AND, R_RAX, 0x400)
+    self.a.jcc(CC_E, done)
+}
+
+// st0 = 2^st0, keeping 80-bit precision: the whole part goes to
+// fscale, the rest to f2xm1. 2^inf = inf, 2^-inf = 0, NaN stays.
+fn Gen.exp2_tail(mut self) {
+    finite := self.a.label()
+    done := self.a.label()
+    pos := self.a.label()
+    self.a.x87(0xD9, 0xE5)  // fxam
+    self.a.fnstsw_ax()
+    self.a.mov(R_RCX, R_RAX)
+    self.a.alui32(ALU_AND, R_RCX, 0x4500)
+    self.a.alui32(ALU_CMP, R_RCX, 0x0500)
+    self.a.jcc(CC_NE, finite)
+    // infinite: 0 when negative
+    self.a.alui32(ALU_AND, R_RAX, 0x200)
+    self.a.jcc(CC_E, pos)
+    self.a.x87(0xDD, 0xD8)  // pop
+    self.a.x87(0xD9, 0xEE)  // fldz
+    self.a.bind(pos)
+    self.a.jmp(done)
+    self.a.bind(finite)
+    self.a.x87(0xD9, 0xC0)  // fld st0
+    self.a.x87(0xD9, 0xFC)  // frndint: st0 = n
+    self.a.x87(0xDC, 0xE9)  // fsub st1, st0: st1 = t - n
+    self.a.x87(0xD9, 0xC9)  // fxch
+    self.x87_exp2m1()
+    self.a.x87(0xD9, 0xE8)  // fld1
+    self.a.x87(0xDE, 0xC1)  // faddp: 2^f
+    self.a.x87(0xD9, 0xFD)  // fscale
+    self.a.fstp_st1()
+    self.a.bind(done)
+}
+
+fn Gen.rt_pow(mut self) {
+    // rdi = x, rsi = y -> rax = x^y. y = 0 or x = 1 give 1; x = 0 gives
+    // 0 (y > 0) or inf; a negative x needs a whole y (the sign follows
+    // its oddness), else nan. The rest is 2^(y log2 x).
+    one := self.a.label()
+    zero_x := self.a.label()
+    neg_x := self.a.label()
+    general := self.a.label()
+    nan := self.a.label()
+    out := self.a.label()
+    self.x87_in2()
+    self.a.movi(R_R9, 0)  // flip the sign at the end?
+    self.a.mov(R_RAX, R_RSI)
+    self.a.shl_i(R_RAX, 1)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, one)
+    self.a.movi(R_RAX, 4607182418800017408)
+    self.a.alu(ALU_CMP, R_RDI, R_RAX)
+    self.a.jcc(CC_E, one)
+    // the rest of C's special cases (Annex F), on the bits: a NaN gives
+    // NaN; y = +-inf goes by |x| against 1; x = +-0 and x = -inf take x's
+    // sign when y is an odd whole number
+    inf_out := self.a.label()
+    zero_out := self.a.label()
+    y_finite := self.a.label()
+    x_small := self.a.label()
+    neg_inf := self.a.label()
+    self.a.movi(R_RDX, 0x7FF0000000000000)
+    self.a.movi(R_RAX, 9223372036854775807)
+    self.a.alu(ALU_AND, R_RAX, R_RSI)
+    // (a NaN goes on through, made quiet: y's, else x's without its sign)
+    nan_y := self.a.label()
+    nan_x := self.a.label()
+    self.a.alu(ALU_CMP, R_RAX, R_RDX)
+    self.a.jcc(CC_A, nan_y)
+    self.a.movi(R_RCX, 9223372036854775807)
+    self.a.alu(ALU_AND, R_RCX, R_RDI)
+    self.a.alu(ALU_CMP, R_RCX, R_RDX)
+    self.a.jcc(CC_A, nan_x)
+    self.a.alu(ALU_CMP, R_RAX, R_RDX)
+    self.a.jcc(CC_NE, y_finite)
+    // y = +-inf: |x| = 1 gives 1, |x| < 1 gives 0 for +inf (inf for
+    // -inf), |x| > 1 the other way round
+    self.a.movi(R_RDX, 4607182418800017408)
+    self.a.alu(ALU_CMP, R_RCX, R_RDX)
+    self.a.jcc(CC_E, one)
+    self.a.jcc(CC_B, x_small)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_S, zero_out)
+    self.a.jmp(inf_out)
+    self.a.bind(x_small)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_S, inf_out)
+    self.a.jmp(zero_out)
+    self.a.bind(y_finite)
+    self.a.movi(R_RDX, -4503599627370496)  // -inf's bits
+    self.a.alu(ALU_CMP, R_RDI, R_RDX)
+    self.a.jcc(CC_E, neg_inf)
+    self.a.mov(R_RAX, R_RDI)
+    self.a.shl_i(R_RAX, 1)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, zero_x)
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_S, neg_x)
+    self.a.bind(general)
+    // (x inf or NaN: x * y, which the rest turns into inf, 0 or NaN)
+    self.a.load(R_RAX, mm(R_RSP, 0))
+    self.a.mov(R_RCX, R_RAX)
+    self.a.shr_i(R_RCX, 52)
+    self.a.alui32(ALU_AND, R_RCX, 0x7FF)
+    self.a.alui32(ALU_CMP, R_RCX, 0x7FF)
+    finite_x := self.a.label()
+    logged := self.a.label()
+    self.a.jcc(CC_NE, finite_x)
+    self.a.fld_m64(mm(R_RSP, 0))
+    self.a.jmp(logged)
+    self.a.bind(finite_x)
+    // a whole y under 2^20: x^y by squaring (exact for small powers like
+    // 10^22, and within a few units of the 80-bit number's last bit else)
+    by_log := self.a.label()
+    signs := self.a.label()
+    self.a.movi(R_RAX, 9223372036854775807)
+    self.a.alu(ALU_AND, R_RAX, R_RSI)
+    self.a.movi(R_RCX, 0x4130000000000000)
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_AE, by_log)
+    self.a.movq_xr(0, R_RSI)
+    self.a.cvttsd2si(R_RCX, 0)
+    self.a.cvtsi2sd(1, R_RCX)
+    self.a.ucomisd(0, 1)
+    self.a.jcc(CC_NE, by_log)
+    self.a.jcc(CC_P, by_log)
+    // st0 = x (the base), st1 = 1 (the power); rdx = |y|
+    self.a.mov(R_RDX, R_RCX)
+    self.a.test(R_RDX, R_RDX)
+    pos_n := self.a.label()
+    self.a.jcc(CC_NS, pos_n)
+    self.a.neg(R_RDX)
+    self.a.bind(pos_n)
+    self.a.x87(0xD9, 0xE8)  // fld1
+    self.a.fld_m64(mm(R_RSP, 0))
+    top := self.a.label()
+    skip := self.a.label()
+    sq_done := self.a.label()
+    self.a.bind(top)
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_E, sq_done)
+    self.a.test_i(R_RDX, 1)
+    self.a.jcc(CC_E, skip)
+    self.a.x87(0xDC, 0xC9)  // fmul st1, st0
+    self.a.bind(skip)
+    self.a.x87(0xD8, 0xC8)  // fmul st0, st0
+    self.a.shr_i(R_RDX, 1)
+    self.a.jmp(top)
+    self.a.bind(sq_done)
+    self.a.x87(0xDD, 0xD8)  // drop the base
+    // y < 0: 1 / x^|y|
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_NS, signs)
+    self.a.x87(0xD9, 0xE8)
+    self.a.x87(0xDE, 0xF1)  // fdivrp
+    self.a.jmp(signs)
+    self.a.bind(by_log)
+    self.a.load(R_RAX, mm(R_RSP, 0))
+    self.x87_log2_times(8)
+    after := self.a.label()
+    self.a.jmp(after)
+    self.a.bind(logged)
+    self.a.fmul_m64(mm(R_RSP, 8))  // y log2 x
+    self.a.bind(after)
+    self.exp2_tail()
+    self.a.bind(signs)
+    keep := self.a.label()
+    self.a.test(R_R9, R_R9)
+    self.a.jcc(CC_E, keep)
+    self.a.x87(0xD9, 0xE0)  // fchs
+    self.a.bind(keep)
+    self.x87_out()
+    // x is negative: y has to be whole
+    self.a.bind(neg_x)
+    small := self.a.label()
+    even := self.a.label()
+    self.a.movi(R_RAX, 9223372036854775807)
+    self.a.alu(ALU_AND, R_RAX, R_RSI)
+    self.a.movi(R_RCX, 0x4340000000000000)  // 2^53: past it, all are whole and even
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_B, small)
+    // (inf too, or nan: those go the general way)
+    self.a.jmp(even)
+    self.a.bind(small)
+    self.a.movq_xr(0, R_RSI)
+    self.a.cvttsd2si(R_RCX, 0)
+    self.a.cvtsi2sd(1, R_RCX)
+    self.a.ucomisd(0, 1)
+    self.a.jcc(CC_NE, nan)
+    self.a.jcc(CC_P, nan)
+    self.a.alui32(ALU_AND, R_RCX, 1)
+    self.a.mov(R_R9, R_RCX)
+    self.a.bind(even)
+    self.a.movi(R_RAX, 9223372036854775807)
+    self.a.alu(ALU_AND, R_RAX, R_RDI)
+    self.a.store(mm(R_RSP, 0), R_RAX)
+    self.a.jmp(general)
+    // x = +-0 or -inf (y finite, not 0): inf or 0 by y's sign (0 as the
+    // base gives inf for y < 0, -inf gives 0), negative when x is and y
+    // is an odd whole number
+    self.a.bind(neg_inf)
+    self.a.movi(R_R8, 1)
+    signed := self.a.label()
+    self.a.jmp(signed)
+    self.a.bind(zero_x)
+    self.a.movi(R_R8, 0)
+    self.a.bind(signed)
+    // r9 = 1 when y is an odd whole number
+    self.a.movi(R_R9, 0)
+    not_odd := self.a.label()
+    self.a.movi(R_RAX, 9223372036854775807)
+    self.a.alu(ALU_AND, R_RAX, R_RSI)
+    self.a.movi(R_RCX, 0x4340000000000000)  // 2^53: past it, all are even
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_AE, not_odd)
+    self.a.movq_xr(0, R_RSI)
+    self.a.cvttsd2si(R_RCX, 0)
+    self.a.cvtsi2sd(1, R_RCX)
+    self.a.ucomisd(0, 1)
+    self.a.jcc(CC_NE, not_odd)
+    self.a.jcc(CC_P, not_odd)
+    self.a.alui32(ALU_AND, R_RCX, 1)
+    self.a.mov(R_R9, R_RCX)
+    self.a.bind(not_odd)
+    // r9 = the sign bit: x's, when y is odd
+    pos_x := self.a.label()
+    have_sign := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_NS, pos_x)
+    self.a.shl_i(R_R9, 63)
+    self.a.jmp(have_sign)
+    self.a.bind(pos_x)
+    self.a.movi(R_R9, 0)
+    self.a.bind(have_sign)
+    // big (inf) when y < 0 for 0, y > 0 for -inf
+    big := self.a.label()
+    self.a.test(R_RSI, R_RSI)
+    y_neg := self.a.label()
+    self.a.jcc(CC_S, y_neg)
+    self.a.test(R_R8, R_R8)
+    self.a.jcc(CC_NE, big)
+    self.a.movi(R_RAX, 0)
+    self.a.alu(ALU_OR, R_RAX, R_R9)
+    self.a.jmp(out)
+    self.a.bind(y_neg)
+    self.a.test(R_R8, R_R8)
+    self.a.jcc(CC_E, big)
+    self.a.movi(R_RAX, 0)
+    self.a.alu(ALU_OR, R_RAX, R_R9)
+    self.a.jmp(out)
+    self.a.bind(big)
+    self.a.movi(R_RAX, 9218868437227405312)
+    self.a.alu(ALU_OR, R_RAX, R_R9)
+    self.a.jmp(out)
+    self.a.bind(nan_y)
+    self.a.mov(R_RAX, R_RSI)
+    quiet := self.a.label()
+    self.a.jmp(quiet)
+    self.a.bind(nan_x)
+    // (x's without its sign, as the old way round gave)
+    self.a.mov(R_RAX, R_RCX)
+    self.a.bind(quiet)
+    self.a.movi(R_RCX, 0x0008000000000000)
+    self.a.alu(ALU_OR, R_RAX, R_RCX)
+    self.a.jmp(out)
+    self.a.bind(inf_out)
+    self.a.movi(R_RAX, 9218868437227405312)
+    self.a.jmp(out)
+    self.a.bind(zero_out)
+    self.a.movi(R_RAX, 0)
+    self.a.jmp(out)
+    self.a.bind(nan)
+    self.a.movi(R_RAX, 9221120237041090560)
+    self.a.jmp(out)
+    self.a.bind(one)
+    self.a.movi(R_RAX, 4607182418800017408)
+    self.a.bind(out)
+    self.x87_leave()
+}
+
+
+fn Gen.db_is_space(mut self, Mem at, int yes) {
+    self.a.load_u8(R_RAX, at)
+    self.a.alui32(ALU_CMP, R_RAX, 32)
+    self.a.jcc(CC_E, yes)
+    self.a.alui32(ALU_SUB, R_RAX, 9)
+    self.a.alui32(ALU_CMP, R_RAX, 4)
+    self.a.jcc(CC_BE, yes)
+}
+
+fn Gen.db_digit(mut self, bool frac) {
+    // the digits at r12 (stops at the first non-digit)
+    top := self.a.here()
+    end := self.a.label()
+    room := self.a.label()
+    next := self.a.label()
+    self.a.alu(ALU_CMP, R_R12, R_R13)
+    self.a.jcc(CC_AE, end)
+    self.a.load_u8(R_RAX, mm(R_R12, 0))
+    self.a.alui32(ALU_SUB, R_RAX, 48)
+    self.a.alui32(ALU_CMP, R_RAX, 9)
+    self.a.jcc(CC_A, end)
+    self.a.movi(R_R8, 1)
+    self.a.movi(R_RCX, 100000000000000000)
+    self.a.alu(ALU_CMP, R_R15, R_RCX)
+    self.a.jcc(CC_B, room)
+    // no room for more digits: before the point they still count
+    // (and one that isn't 0 means the 18 aren't the whole number)
+    self.a.alu_mr(ALU_OR, mm(R_RSP, 16), R_RAX)
+    if !frac {
+        self.a.inc(R_RBX)
+    }
+    self.a.jmp(next)
+    self.a.bind(room)
+    self.a.imul_i(R_R15, R_R15, 10)
+    self.a.alu(ALU_ADD, R_R15, R_RAX)
+    if frac {
+        self.a.dec(R_RBX)
+    }
+    self.a.bind(next)
+    self.a.inc(R_R12)
+    self.a.jmp(top)
+    self.a.bind(end)
+}
+
+// x (in rdi, 2^50 <= |x| < inf; its exponent in rax) brought within pi/4
+// exactly: |x| = m * 2^q, and the bits of 2/pi that matter (a 192-bit
+// window from twoopi.cfl, the ones before it only add multiples of 4) times
+// m give |x| * 2/pi as a whole number k and a fraction f, kept to 126 bits.
+// Then st0 = f * pi/2 (f within -1/2..1/2: k to the nearest), k mod 4 goes
+// to [rsp + 16], and on to have_r, where the quadrant picks sin or cos. The
+// sign of x is dealt with there too (sin and tan are odd, cos even): here
+// |x| is reduced and the sign flips f and k.
+// (Changes rax rcx rdx rsi r8-r11 and st0, like the rest of the routine.)
+fn Gen.payne_hanek(mut self, int have_r) {
+    words := two_over_pi_words()
+    byte[] tb := []
+    for w in words {
+        tb.extend(le8(w))
+    }
+    table := self.a.data_aligned(tb, 8)
+    // r8 = q = e - 1075, r9 = m
+    self.a.mov(R_R8, R_RAX)
+    self.a.alui(ALU_SUB, R_R8, 1075)
+    self.a.movi(R_R9, 4503599627370495)
+    self.a.alu(ALU_AND, R_R9, R_RDI)
+    self.a.movi(R_RAX, 4503599627370496)
+    self.a.alu(ALU_OR, R_R9, R_RAX)
+    // rcx = i0 = max(1, q - 1), the first bit of 2/pi that counts;
+    // rsi = s2 = i0 + 63 - q (62 to 66); r10 = its word, r11 = bit in it
+    ok := self.a.label()
+    self.a.mov(R_RCX, R_R8)
+    self.a.alui(ALU_SUB, R_RCX, 1)
+    self.a.alui(ALU_CMP, R_RCX, 1)
+    self.a.jcc(CC_GE, ok)
+    self.a.movi(R_RCX, 1)
+    self.a.bind(ok)
+    self.a.mov(R_RSI, R_RCX)
+    self.a.alui(ALU_ADD, R_RSI, 63)
+    self.a.alu(ALU_SUB, R_RSI, R_R8)
+    self.a.mov(R_R10, R_RCX)
+    self.a.alui(ALU_SUB, R_R10, 1)
+    self.a.mov(R_R11, R_R10)
+    self.a.shr_i(R_R10, 6)
+    self.a.alui(ALU_AND, R_R11, 63)
+    self.a.shl_i(R_R10, 3)
+    self.a.lea(R_RDX, ripd(TG_DATA, int.long(table), 0))
+    self.a.alu(ALU_ADD, R_RDX, R_R10)
+    // the window W2 W1 W0 (W2 the top) at [rsp], [rsp+8], [rsp+16]
+    self.a.alui(ALU_SUB, R_RSP, 48)
+    for j in 0..3 {
+        self.a.load(R_RAX, mm(R_RDX, 8 * j))
+        self.a.mov(R_RCX, R_R11)
+        self.a.shl_cl(R_RAX)
+        self.a.load(R_R8, mm(R_RDX, 8 * j + 8))
+        self.a.shr_i(R_R8, 1)
+        self.a.movi(R_RCX, 63)
+        self.a.alu(ALU_SUB, R_RCX, R_R11)
+        self.a.shr_cl(R_R8)
+        self.a.alu(ALU_OR, R_RAX, R_R8)
+        self.a.store(mm(R_RSP, 8 * j), R_RAX)
+    }
+    // P = m * W: r8 = P0, r11 = P1, rax = P2, rdx = P3
+    nc1 := self.a.label()
+    nc2 := self.a.label()
+    self.a.load(R_RAX, mm(R_RSP, 16))
+    self.a.mul(R_R9)
+    self.a.mov(R_R8, R_RAX)
+    self.a.mov(R_R10, R_RDX)
+    self.a.load(R_RAX, mm(R_RSP, 8))
+    self.a.mul(R_R9)
+    self.a.alu(ALU_ADD, R_RAX, R_R10)
+    self.a.jcc(CC_AE, nc1)
+    self.a.alui(ALU_ADD, R_RDX, 1)
+    self.a.bind(nc1)
+    self.a.mov(R_R11, R_RAX)
+    self.a.mov(R_R10, R_RDX)
+    self.a.load(R_RAX, mm(R_RSP, 0))
+    self.a.mul(R_R9)
+    self.a.alu(ALU_ADD, R_RAX, R_R10)
+    self.a.jcc(CC_AE, nc2)
+    self.a.alui(ALU_ADD, R_RDX, 1)
+    self.a.bind(nc2)
+    // Q = P >> 60: r9 = Q0, r10 = Q1, r11 = Q2
+    self.a.mov(R_R9, R_R8)
+    self.a.shr_i(R_R9, 60)
+    self.a.mov(R_R10, R_R11)
+    self.a.shl_i(R_R10, 4)
+    self.a.alu(ALU_OR, R_R9, R_R10)
+    self.a.mov(R_R10, R_R11)
+    self.a.shr_i(R_R10, 60)
+    self.a.mov(R_R8, R_RAX)
+    self.a.shl_i(R_R8, 4)
+    self.a.alu(ALU_OR, R_R10, R_R8)
+    self.a.mov(R_R11, R_RAX)
+    self.a.shr_i(R_R11, 60)
+    self.a.mov(R_R8, R_RDX)
+    self.a.shl_i(R_R8, 4)
+    self.a.alu(ALU_OR, R_R11, R_R8)
+    // then >> d (2 to 6): the fraction's top 128 bits rdx:rax (FH:FL), and
+    // k (its low 2 bits) in r8
+    self.a.mov(R_RCX, R_RSI)
+    self.a.alui(ALU_SUB, R_RCX, 60)
+    self.a.mov(R_RAX, R_R9)
+    self.a.shr_cl(R_RAX)
+    self.a.mov(R_RDX, R_R10)
+    self.a.shr_cl(R_RDX)
+    self.a.mov(R_R8, R_R11)
+    self.a.shr_cl(R_R8)
+    self.a.movi(R_RSI, 64)
+    self.a.alu(ALU_SUB, R_RSI, R_RCX)
+    self.a.mov(R_RCX, R_RSI)
+    self.a.shl_cl(R_R10)
+    self.a.alu(ALU_OR, R_RAX, R_R10)
+    self.a.shl_cl(R_R11)
+    self.a.alu(ALU_OR, R_RDX, R_R11)
+    // f >= 1/2: k + 1, f - 1 (128-bit negate; r9 says it's negative)
+    half := self.a.label()
+    self.a.movi(R_R9, 0)
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_NS, half)
+    self.a.alui(ALU_ADD, R_R8, 1)
+    self.a.movi(R_R9, 1)
+    self.a.not_r(R_RDX)
+    self.a.neg(R_RAX)
+    nb := self.a.label()
+    self.a.jcc(CC_NE, nb)
+    self.a.alui(ALU_ADD, R_RDX, 1)
+    self.a.bind(nb)
+    self.a.bind(half)
+    // x < 0: -f, -k
+    pos := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_NS, pos)
+    self.a.alui(ALU_XOR, R_R9, 1)
+    self.a.neg(R_R8)
+    self.a.bind(pos)
+    // A = f's top 63 bits, B = the next 63: f = A * 2^-63 + B * 2^-126
+    self.a.mov(R_RCX, R_RDX)
+    self.a.shr_i(R_RCX, 1)
+    self.a.store(mm(R_RSP, 24), R_RCX)
+    self.a.mov(R_RCX, R_RDX)
+    self.a.alui(ALU_AND, R_RCX, 1)
+    self.a.shl_i(R_RCX, 62)
+    self.a.shr_i(R_RAX, 2)
+    self.a.alu(ALU_OR, R_RCX, R_RAX)
+    self.a.store(mm(R_RSP, 32), R_RCX)
+    self.a.fild_m64(mm(R_RSP, 24))
+    self.a.movi(R_RAX, int.long(960) << 52)
+    self.a.store(mm(R_RSP, 40), R_RAX)
+    self.a.fmul_m64(mm(R_RSP, 40))
+    self.a.fild_m64(mm(R_RSP, 32))
+    self.a.movi(R_RAX, int.long(897) << 52)
+    self.a.store(mm(R_RSP, 40), R_RAX)
+    self.a.fmul_m64(mm(R_RSP, 40))
+    self.a.x87(0xDE, 0xC1)  // faddp: f
+    flip := self.a.label()
+    self.a.test(R_R9, R_R9)
+    self.a.jcc(CC_E, flip)
+    self.a.x87(0xD9, 0xE0)  // fchs
+    self.a.bind(flip)
+    // * pi/2
+    self.a.x87(0xD9, 0xEB)  // fldpi
+    self.a.movi(R_RAX, int.long(1022) << 52)
+    self.a.store(mm(R_RSP, 40), R_RAX)
+    self.a.fmul_m64(mm(R_RSP, 40))
+    self.a.x87(0xDE, 0xC9)  // fmulp: st0 = r
+    self.a.alui(ALU_ADD, R_RSP, 48)
+    self.a.alui(ALU_AND, R_R8, 3)
+    self.a.store(mm(R_RSP, 16), R_R8)
+    self.a.jmp(have_r)
+}
+
+// ---------- sin cos tan atan log2 2^x - 1 from add and multiply ----------
+//
+// The x87's own fsin fcos fptan fpatan fyl2x f2xm1 differ in their last
+// bits between CPU makers (and can't be copied on ARM), so these work them
+// out from the x87's add, multiply and divide, which give the same bits
+// everywhere (soft87.cfl does them exactly): series in 80-bit numbers,
+// within a unit or so of the double's last digit. The coefficients are
+// soft87_tab.cfl's.
+
+// st0 = the 80-bit number (m: the mantissa, se: sign and exponent)
+fn Gen.x87_ext(mut self, int.long m, int.long se) {
+    byte[] b := le8(m)
+    b.add(byte(int(se & 255)))
+    b.add(byte(int((se >> 8) & 255)))
+    for k in 0..6 {
+        b.add(byte(0))
+    }
+    off := self.a.data_aligned(b, 16)
+    self.a.fld_m80(ripd(TG_DATA, int.long(off), 0))
+}
+
+fn Gen.x87_named(mut self, string name) {
+    names := s87_const_names()
+    vals := s87_consts()
+    for k, n in names {
+        if n == name {
+            self.x87_ext(vals[2 * k], vals[2 * k + 1])
+            return
+        }
+    }
+}
+
+// st0 = p(x) for x in st0 (x stays, in st1); the coefficients from the
+// highest
+fn Gen.x87_horner(mut self, int.long[] tab) {
+    self.x87_ext(tab[0], tab[1])
+    k := 2
+    while k < tab.len {
+        self.a.x87(0xD8, 0xC9)  // fmul st0, st1
+        self.x87_ext(tab[k], tab[k + 1])
+        self.a.x87(0xDE, 0xC1)  // faddp
+        k += 2
+    }
+}
+
+// st0 = r * p(r^2) (sin, and the atan series)
+fn Gen.x87_odd(mut self, int.long[] tab) {
+    self.a.x87(0xD9, 0xC0)  // fld st0
+    self.a.x87(0xD8, 0xC8)  // fmul st0, st0
+    self.x87_horner(tab)
+    self.a.fstp_st1()
+    self.a.x87(0xDE, 0xC9)  // fmulp
+}
+
+// st0 = sin st0, |st0| <= pi/4
+fn Gen.x87_sin(mut self) {
+    self.x87_odd(s87_tab_sin())
+}
+
+// st0 = cos st0, |st0| <= pi/4
+fn Gen.x87_cos(mut self) {
+    self.a.x87(0xD8, 0xC8)
+    self.x87_horner(s87_tab_cos())
+    self.a.fstp_st1()
+}
+
+// st0 = tan of r (st0, within pi/4) plus quadrant rax: sin/cos, or in odd
+// quadrants -cos/sin
+fn Gen.x87_tan_q(mut self) {
+    self.a.x87(0xD9, 0xC0)
+    self.x87_sin()
+    self.a.x87(0xD9, 0xC9)  // fxch: r, sin
+    self.x87_cos()
+    odd := self.a.label()
+    done := self.a.label()
+    self.a.test_i(R_RAX, 1)
+    self.a.jcc(CC_NE, odd)
+    self.a.x87(0xDE, 0xF9)  // fdivp: sin / cos
+    self.a.jmp(done)
+    self.a.bind(odd)
+    self.a.x87(0xDE, 0xF1)  // fdivrp: cos / sin
+    self.a.x87(0xD9, 0xE0)  // fchs
+    self.a.bind(done)
+}
+
+// st0 = 2^st0 - 1, |st0| <= 1/2: y = st0 ln 2, y (1 + y/2 + y^2/6 ...)
+fn Gen.x87_exp2m1(mut self) {
+    self.a.x87(0xD9, 0xED)  // fldln2
+    self.a.x87(0xDE, 0xC9)
+    self.x87_horner(s87_tab_expm1())
+    self.a.x87(0xDE, 0xC9)
+}
+
+// st0 = log2 of the double in rax (finite, over 0): x = m * 2^e with m
+// within 1/sqrt2..sqrt2, s = (m - 1) / (m + 1), log2 m = 2 log2(e) atanh s.
+// Changes rax rcx rdx r8, xmm0. (x87_log2_times: y log2 x for the double
+// y at [rsp + ydisp] instead, as y e + y log2(m): y e is exact.)
+fn Gen.x87_log2(mut self) {
+    self.x87_log2_times(-1)
+}
+
+fn Gen.x87_log2_times(mut self, int ydisp) {
+    normal := self.a.label()
+    have := self.a.label()
+    small := self.a.label()
+    self.a.alui(ALU_SUB, R_RSP, 32)
+    // r8 = e, rax = the fraction bits
+    self.a.mov(R_R8, R_RAX)
+    self.a.shr_i(R_R8, 52)
+    self.a.movi(R_RCX, 4503599627370495)
+    self.a.alu(ALU_AND, R_RAX, R_RCX)
+    self.a.test(R_R8, R_R8)
+    self.a.jcc(CC_NE, normal)
+    // a subnormal: its top bit becomes the hidden one
+    self.a.bsr(R_RCX, R_RAX)
+    self.a.mov(R_R8, R_RCX)
+    self.a.alui(ALU_SUB, R_R8, 1074)
+    self.a.movi(R_RDX, 52)
+    self.a.alu(ALU_SUB, R_RDX, R_RCX)
+    self.a.mov(R_RCX, R_RDX)
+    self.a.shl_cl(R_RAX)
+    self.a.movi(R_RCX, 4503599627370495)
+    self.a.alu(ALU_AND, R_RAX, R_RCX)
+    self.a.jmp(have)
+    self.a.bind(normal)
+    self.a.alui(ALU_SUB, R_R8, 1023)
+    self.a.bind(have)
+    // m in [1, 2), or [1/2, 1) and e + 1 above sqrt2
+    self.a.movi(R_RCX, 4607182418800017408)
+    self.a.alu(ALU_OR, R_RAX, R_RCX)
+    self.a.movi(R_RCX, 4609047870845172685)
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_BE, small)
+    self.a.movi(R_RCX, 4503599627370496)
+    self.a.alu(ALU_SUB, R_RAX, R_RCX)
+    self.a.alui(ALU_ADD, R_R8, 1)
+    self.a.bind(small)
+    self.a.store(mm(R_RSP, 0), R_RAX)
+    self.a.store(mm(R_RSP, 8), R_R8)
+    // m - 1 (exact in a double)
+    self.a.movq_xr(0, R_RAX)
+    self.dconst(1, 1.0)
+    self.a.subsd(0, 1)
+    self.a.movq_rx(R_RAX, 0)
+    self.a.store(mm(R_RSP, 16), R_RAX)
+    // s = (m - 1) / (m + 1)
+    self.a.fld_m64(mm(R_RSP, 16))
+    self.a.fld_m64(mm(R_RSP, 0))
+    self.a.x87(0xD9, 0xE8)  // fld1
+    self.a.x87(0xDE, 0xC1)  // faddp: m + 1
+    self.a.x87(0xDE, 0xF9)  // fdivp
+    self.x87_odd(s87_tab_atanh())
+    self.x87_named("twol2e")
+    self.a.x87(0xDE, 0xC9)
+    // + e (times y)
+    if ydisp >= 0 {
+        self.a.fmul_m64(mm(R_RSP, ydisp + 32))
+    }
+    self.a.fild_m64(mm(R_RSP, 8))
+    if ydisp >= 0 {
+        self.a.fmul_m64(mm(R_RSP, ydisp + 32))
+    }
+    self.a.x87(0xDE, 0xC1)
+    self.a.alui(ALU_ADD, R_RSP, 32)
+}
+
+// log, log2, log10 of rdi when there's nothing to work out: NaN stays
+// (quiet), below 0 is NaN, 0 is -inf, inf is inf; rax = that, on to
+// `special` (else it falls through)
+fn Gen.log_specials(mut self, int special) {
+    go := self.a.label()
+    neg := self.a.label()
+    self.a.mov(R_RAX, R_RDI)
+    self.a.shl_i(R_RAX, 1)
+    self.a.jcc(CC_E, neg)
+    self.a.movi(R_RCX, -9007199254740992)
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    nan := self.a.label()
+    self.a.jcc(CC_A, nan)
+    zero := self.a.label()
+    self.a.jcc(CC_E, zero)
+    // finite, not 0: negative?
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_NS, go)
+    self.a.movi(R_RAX, -2251799813685248)
+    self.a.jmp(special)
+    // inf: inf, -inf: NaN
+    self.a.bind(zero)
+    self.a.test(R_RDI, R_RDI)
+    inf := self.a.label()
+    self.a.jcc(CC_NS, inf)
+    self.a.movi(R_RAX, -2251799813685248)
+    self.a.jmp(special)
+    self.a.bind(inf)
+    self.a.mov(R_RAX, R_RDI)
+    self.a.jmp(special)
+    self.a.bind(nan)
+    self.a.mov(R_RAX, R_RDI)
+    self.a.movi(R_RCX, 2251799813685248)
+    self.a.alu(ALU_OR, R_RAX, R_RCX)
+    self.a.jmp(special)
+    // +-0: -inf
+    self.a.bind(neg)
+    self.a.movi(R_RAX, -4503599627370496)
+    self.a.jmp(special)
+    self.a.bind(go)
+}
+
+// rdi = y, rsi = x -> rax = atan2(y, x): the angle of (|x|, |y|) in 0..pi/2
+// from the series (around tan(pi/8)), then the quadrant from the signs.
+fn Gen.rt_atan2(mut self) {
+    self.x87_in2()
+    out := self.a.label()
+    neg_y := self.a.label()
+    // rax = |y|, rcx = |x|, rdx = inf's bits
+    self.a.movi(R_R8, 9223372036854775807)
+    self.a.mov(R_RAX, R_RDI)
+    self.a.alu(ALU_AND, R_RAX, R_R8)
+    self.a.mov(R_RCX, R_RSI)
+    self.a.alu(ALU_AND, R_RCX, R_R8)
+    self.a.movi(R_RDX, 9218868437227405312)
+    // a NaN: itself, quiet
+    ynan := self.a.label()
+    xnan := self.a.label()
+    self.a.alu(ALU_CMP, R_RAX, R_RDX)
+    self.a.jcc(CC_A, ynan)
+    self.a.alu(ALU_CMP, R_RCX, R_RDX)
+    self.a.jcc(CC_A, xnan)
+    // y = 0: 0 (x >= +0) or pi; x = 0: pi/2; y inf: pi/4, 3pi/4 or pi/2;
+    // x inf: 0 or pi (all with y's sign)
+    y_zero := self.a.label()
+    x_zero := self.a.label()
+    y_inf := self.a.label()
+    x_inf := self.a.label()
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, y_zero)
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, x_zero)
+    self.a.alu(ALU_CMP, R_RAX, R_RDX)
+    self.a.jcc(CC_E, y_inf)
+    self.a.alu(ALU_CMP, R_RCX, R_RDX)
+    self.a.jcc(CC_E, x_inf)
+    // |y| / |x|, or |x| / |y| (r9 = swapped) when |y| is bigger
+    self.a.movi(R_R9, 0)
+    self.a.mov(R_R10, R_RAX)
+    self.a.mov(R_R11, R_RCX)
+    keep := self.a.label()
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_BE, keep)
+    self.a.movi(R_R9, 1)
+    self.a.mov(R_R10, R_RCX)
+    self.a.mov(R_R11, R_RAX)
+    self.a.bind(keep)
+    self.a.store(mm(R_RSP, 16), R_R10)
+    self.a.fld_m64(mm(R_RSP, 16))
+    self.a.store(mm(R_RSP, 16), R_R11)
+    self.a.fld_m64(mm(R_RSP, 16))
+    self.a.x87(0xDE, 0xF9)  // fdivp: t, in [0, 1]
+    // over tan(pi/8) (decided on the double t, any side is right there):
+    // pi/4 + atan((t - 1) / (t + 1))
+    plain := self.a.label()
+    joined := self.a.label()
+    self.a.movq_xr(0, R_R10)
+    self.a.movq_xr(1, R_R11)
+    self.a.divsd(0, 1)
+    self.dconst(1, 0.41421356237309503)
+    self.a.ucomisd(0, 1)
+    self.a.jcc(CC_BE, plain)
+    self.a.x87(0xD9, 0xC0)  // fld st0
+    self.a.x87(0xD9, 0xE8)
+    self.a.x87(0xDE, 0xC1)  // t + 1, t
+    self.a.x87(0xD9, 0xC9)  // t, t + 1
+    self.a.x87(0xD9, 0xE8)
+    self.a.x87(0xDE, 0xE9)  // fsubp: t - 1, t + 1
+    self.a.x87(0xDE, 0xF1)  // fdivrp: (t - 1) / (t + 1)
+    self.x87_odd(s87_tab_atan())
+    self.x87_named("pi4")
+    self.a.x87(0xDE, 0xC1)
+    self.a.jmp(joined)
+    self.a.bind(plain)
+    self.x87_odd(s87_tab_atan())
+    self.a.bind(joined)
+    // swapped: pi/2 - a; x < 0: pi - a; y < 0: -a
+    unswapped := self.a.label()
+    self.a.test(R_R9, R_R9)
+    self.a.jcc(CC_E, unswapped)
+    self.x87_named("pi2")
+    self.a.x87(0xDE, 0xE1)  // fsubrp: pi/2 - a
+    self.a.bind(unswapped)
+    pos_x := self.a.label()
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_NS, pos_x)
+    self.x87_named("pi")
+    self.a.x87(0xDE, 0xE1)  // pi - a
+    self.a.bind(pos_x)
+    pos_y := self.a.label()
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_NS, pos_y)
+    self.a.x87(0xD9, 0xE0)
+    self.a.bind(pos_y)
+    self.x87_out()
+    // the special cases (doubles, with y's sign put on)
+    self.a.bind(ynan)
+    self.a.mov(R_RAX, R_RDI)
+    self.a.movi(R_RCX, 2251799813685248)
+    self.a.alu(ALU_OR, R_RAX, R_RCX)
+    self.a.jmp(out)
+    self.a.bind(xnan)
+    self.a.mov(R_RAX, R_RSI)
+    self.a.movi(R_RCX, 2251799813685248)
+    self.a.alu(ALU_OR, R_RAX, R_RCX)
+    self.a.jmp(out)
+    self.a.bind(y_zero)
+    // (x = +0 or above: 0; x = -0 or below: pi)
+    self.a.test(R_RSI, R_RSI)
+    pi_ := self.a.label()
+    self.a.jcc(CC_S, pi_)
+    self.a.movi(R_RAX, 0)
+    self.a.jmp(neg_y)
+    self.a.bind(pi_)
+    self.a.movi(R_RAX, 4614256656552045848)
+    self.a.jmp(neg_y)
+    self.a.bind(x_zero)
+    self.a.movi(R_RAX, 4609753056924675352)
+    self.a.jmp(neg_y)
+    self.a.bind(y_inf)
+    self.a.alu(ALU_CMP, R_RCX, R_RDX)
+    half := self.a.label()
+    self.a.jcc(CC_NE, half)
+    self.a.movi(R_RAX, 4605249457297304856)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_NS, neg_y)
+    self.a.movi(R_RAX, 4612488097114038738)
+    self.a.jmp(neg_y)
+    self.a.bind(half)
+    self.a.movi(R_RAX, 4609753056924675352)
+    self.a.jmp(neg_y)
+    self.a.bind(x_inf)
+    self.a.movi(R_RAX, 0)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_NS, neg_y)
+    self.a.movi(R_RAX, 4614256656552045848)
+    self.a.bind(neg_y)
+    self.a.test(R_RDI, R_RDI)
+    self.a.jcc(CC_NS, out)
+    self.a.movi(R_RCX, -9223372036854775807 - 1)
+    self.a.alu(ALU_OR, R_RAX, R_RCX)
+    self.a.bind(out)
+    self.x87_leave()
+}

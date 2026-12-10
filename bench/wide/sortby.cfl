@@ -1,0 +1,15 @@
+struct P {
+    string name
+    int score
+    double w
+}
+P[] ps := []
+int.long seed := 3
+for i in 0..200000 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    ps.add(P(name = "p{i}", score = int(seed % 100000), w = double(seed % 1000) * 0.5))
+}
+ps.sort_by(score)
+a := ps[0].score
+ps.sort_by(w)
+print(a, ps[0].w, ps[199999].w)

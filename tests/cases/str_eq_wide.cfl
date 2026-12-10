@@ -1,0 +1,39 @@
+// s == t on strings of every length up to 70, equal ones made apart and
+// ones that differ in just one place (each place tried), against a
+// comparison written out byte by byte
+fn slow_eq(string a, string b) -> bool {
+    x := to_bytes(a)
+    y := to_bytes(b)
+    if x.len != y.len { return false }
+    for i in 0..x.len {
+        if x[i] != y[i] { return false }
+    }
+    return true
+}
+bad := 0
+checked := 0
+for n in 0..71 {
+    base := ""
+    for i in 0..n {
+        base += "{"abcdefghijklmnopqrstuvwxyz0123456789"[(i * 7 + n) % 36]}"
+    }
+    same := "" + base
+    if (base == same) != true or (base != same) != false { bad++ }
+    checked++
+    for at in 0..n {
+        other := base.slice(0, at) + "#" + base.slice(at + 1, n)
+        if (base == other) != slow_eq(base, other) { bad++ }
+        if (other == base) != false { bad++ }
+        checked++
+    }
+    longer := base + "x"
+    if base == longer or longer == base { bad++ }
+}
+words := ["", "a", "é", "héllo", "hello", "hello wörld", "hello world"]
+for a in words {
+    for b in words {
+        if (a == b) != slow_eq(a, b) { bad++ }
+        checked++
+    }
+}
+print(checked, "checked,", bad, "wrong")

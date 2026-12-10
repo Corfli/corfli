@@ -1,0 +1,539 @@
+// corfli-setup.exe: puts Corfli on a Windows PC for the user who runs it,
+// with no administrator rights. A corinst installer: the classic setup
+// wizard, and the uninstaller and updater it leaves are copies of it.
+//
+//   %LOCALAPPDATA%\Programs\Corfli\corfli.exe         the compiler (packed in here)
+//   %LOCALAPPDATA%\Programs\Corfli\uninstall.exe      Settings > Apps runs it
+//   %LOCALAPPDATA%\Programs\Corfli\corfli-update.exe  keeps Corfli up to date
+//
+// That folder goes on the user's PATH. corfli-update.exe runs at every logon
+// (HKCU\...\Run) and when corfli is used, once a day: it reads the site's
+// download/latest.txt, and when the corfli.exe there isn't the installed one
+// (by SHA-256) it fetches the newest setup, checks it, and runs it with /S.
+//
+//   corfli-setup.exe [/S] [/D=folder] [--no-path] [--no-update] [--keep-others]
+//   uninstall.exe [/S]
+//   corfli-update.exe [/update]
+//
+// Exit code 0: done, 1: it failed, 2: cancelled. Built by build.cfl:
+//   corfli run installer/build.cfl
+
+include modules/corinst
+include modules/hash
+
+const SITE := "https://corfli.nitaimaarek.com"
+const RUN_KEY := "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const RUN_NAME := "Corfli update"
+// what every corfli has in it (its help)
+const MARK := "The compiler and build tool for Corfli"
+
+// ---------- other corflis ----------
+
+// Whether a file is a corfli (its help is in it).
+fn is_corfli(string exe) -> bool {
+    got := try read_bytes(exe)
+    if got == none {
+        return false
+    }
+    b := got.value
+    m := to_bytes(MARK)
+    first := m[0]
+    last := b.len - m.len
+    i := 0
+    while i <= last {
+        if b[i] == first {
+            same := true
+            for k in 1..m.len {
+                if b[i + k] != m[k] {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+// Where a terminal looks for corfli.exe, in its order: the system's PATH,
+// then the user's (and, for others, the home folder, where terminals start).
+fn path_dirs(bool with_home) -> string[] {
+    string[] out := []
+    ok1, system := ci_reg_get(CI_HKLM, CI_ENV_MACHINE, "Path")
+    ok2, user := ci_reg_get(CI_HKCU, CI_ENV_USER, "Path")
+    for e in system.split(";") + user.split(";") {
+        d := ci_expand(e.trim().replace("\"", ""))
+        if d != "" {
+            out.add(d)
+        }
+    }
+    if with_home and env("USERPROFILE") != "" {
+        out.add(env("USERPROFILE"))
+    }
+    return out
+}
+
+// Every other corfli a terminal could run before the one in dir.
+fn other_corflis(string dir) -> string[] {
+    string[] found := []
+    mine := ci_join(dir, "corfli.exe")
+    for d in path_dirs(true) {
+        if ci_same(d, dir) {
+            continue
+        }
+        exe := ci_join(d, "corfli.exe")
+        if ci_kind(exe) != 1 or ci_same(exe, mine) {
+            continue
+        }
+        seen := false
+        for f in found {
+            if ci_same(f, exe) {
+                seen = true
+            }
+        }
+        if !seen and is_corfli(exe) {
+            found.add(exe)
+        }
+    }
+    return found
+}
+
+// The corfli.exe a terminal would find before the one in dir ("": none).
+fn shadowed_by(string dir) -> string {
+    for d in path_dirs(false) {
+        if ci_same(d, dir) {
+            return ""
+        }
+        exe := ci_join(d, "corfli.exe")
+        if ci_kind(exe) == 1 {
+            return exe
+        }
+    }
+    return ""
+}
+
+// Deletes another corfli; a folder it leaves empty goes too, and off the
+// PATH. "" when it worked, else why not.
+fn remove_other(string exe) -> string {
+    if !ci_remove_file(exe) {
+        err := ci_u32(unsafe win("GetLastError"))
+        if err == 5 {
+            return "{exe} needs administrator rights to remove"
+        }
+        if err == 32 {
+            return "{exe} is running"
+        }
+        return "couldn't remove {exe}"
+    }
+    folder := ci_parent(exe)
+    if ci_list(folder).len == 0 and ci_remove_dir(folder) {
+        a := ci_path_remove(folder, false)
+        b := ci_path_remove(folder, true)
+        if a or b {
+            ci_announce_env()
+        }
+    }
+    return ""
+}
+
+// ---------- updating itself ----------
+
+fn auto_updating() -> bool {
+    ok, v := ci_reg_get(CI_HKCU, RUN_KEY, RUN_NAME)
+    return ok
+}
+
+fn sha256_hex(byte[] b) -> string {
+    return bytes_hex(sha256(b))
+}
+
+// What's at an http(s) address, over WinHTTP (the system's proxy settings,
+// 3 seconds for an address that doesn't answer); none if it couldn't.
+fn fetch(string url) -> byte[]? {
+    secure := url.starts_with("https://")
+    rest := ""
+    if secure {
+        rest = url.slice(8, url.len)
+    } else if url.starts_with("http://") {
+        rest = url.slice(7, url.len)
+    } else {
+        return none
+    }
+    slash := rest.find("/")
+    host := rest
+    path := "/"
+    if slash >= 0 {
+        host = rest.slice(0, slash)
+        path = rest.slice(slash, rest.len)
+    }
+    port := 80
+    if secure {
+        port = 443
+    }
+    colon := host.find(":")
+    if colon >= 0 {
+        p := try int(host.slice(colon + 1, host.len))
+        if p == none {
+            return none
+        }
+        port = p.value
+        host = host.slice(0, colon)
+    }
+    agent := ci_wstr("corfli-update")
+    // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    session := unsafe win("winhttp.WinHttpOpen", unsafe memory(agent), 4, 0, 0, 0)
+    if session == 0 {
+        return none
+    }
+    unsafe win("winhttp.WinHttpSetTimeouts", session, 5000, 3000, 30000, 30000)
+    // WINHTTP_OPTION_IPV6_FAST_FALLBACK (older Windows says no: fine)
+    on := ci_zeros(4)
+    on[0] = 1
+    unsafe win("winhttp.WinHttpSetOption", session, 140, unsafe memory(on), 4)
+    byte[]? out := none
+    h := ci_wstr(host)
+    connect := unsafe win("winhttp.WinHttpConnect", session, unsafe memory(h), port, 0)
+    if connect != 0 {
+        // WINHTTP_FLAG_SECURE, and past any cache (WINHTTP_FLAG_REFRESH)
+        flags := 0x100
+        if secure {
+            flags = flags | 0x00800000
+        }
+        verb := ci_wstr("GET")
+        pw := ci_wstr(path)
+        request := unsafe win("winhttp.WinHttpOpenRequest", connect, unsafe memory(verb), unsafe memory(pw), 0, 0, 0, flags)
+        if request != 0 {
+            if ci_u32(unsafe win("winhttp.WinHttpSendRequest", request, 0, 0, 0, 0, 0, 0)) != 0 and ci_u32(unsafe win("winhttp.WinHttpReceiveResponse", request, 0)) != 0 {
+                status := ci_zeros(4)
+                len := ci_zeros(4)
+                len[0] = 4
+                // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER
+                unsafe win("winhttp.WinHttpQueryHeaders", request, 19 | 0x20000000, 0, unsafe memory(status), unsafe memory(len), 0)
+                if ci_get32(status, 0) == 200 {
+                    byte[] body := []
+                    buf := ci_zeros(65536)
+                    got := ci_zeros(4)
+                    good := true
+                    while true {
+                        if ci_u32(unsafe win("winhttp.WinHttpReadData", request, unsafe memory(buf), 65536, unsafe memory(got))) == 0 {
+                            good = false
+                            break
+                        }
+                        n := int(ci_get32(got, 0))
+                        if n == 0 {
+                            break
+                        }
+                        body.extend(buf.slice(0, n))
+                    }
+                    if good and body.len > 0 {
+                        out = body
+                    }
+                }
+            }
+            unsafe win("winhttp.WinHttpCloseHandle", request)
+        }
+        unsafe win("winhttp.WinHttpCloseHandle", connect)
+    }
+    unsafe win("winhttp.WinHttpCloseHandle", session)
+    return out
+}
+
+// Downloads a file: "" when it worked, else why not. WinHTTP first; then
+// Windows' own downloader (which waits longer on a bad address).
+fn download(string url, string dest) -> string {
+    got := fetch(url)
+    if got != none {
+        return ci_write(dest, got.value)
+    }
+    u := ci_wstr(url)
+    f := ci_wstr(dest)
+    r := ci_u32(unsafe win("urlmon.URLDownloadToFileW", 0, unsafe memory(u), unsafe memory(f), 0, 0))
+    if r != 0 {
+        return "couldn't download {url} (error {r}): is the computer online?"
+    }
+    return ""
+}
+
+// Updates the installed corfli when the site has another: the message, or
+// "" and why not.
+fn update(string dir) -> (string, string) {
+    site := env("CORFLI_UPDATE_SITE")
+    if site == "" {
+        site = SITE
+    }
+    tmp := ci_expand("%TEMP%")
+    stamp := ci_now() * 1000 + int.long(ci_u32(unsafe win("GetTickCount")) % 1000)
+    // (a new name each time, past any cache on the way)
+    list := ci_join(tmp, "corfli-latest-{stamp}.txt")
+    err := download("{site}/download/latest.txt?t={stamp}", list)
+    if err != "" {
+        return "", err
+    }
+    got := try read_file(list)
+    ci_remove_file(list)
+    if got == none {
+        return "", "couldn't read what the site sent"
+    }
+    string[] keys := []
+    string[] values := []
+    for line in got.value.lines() {
+        eq := line.find("=")
+        if eq > 0 {
+            keys.add(line.slice(0, eq).trim())
+            values.add(line.slice(eq + 1, line.len).trim())
+        }
+    }
+    version := ""
+    want := ""
+    setup := ""
+    setup_sha := ""
+    for k, key in keys {
+        switch key {
+            case "version":
+                version = values[k]
+            case "corfli.exe":
+                want = values[k]
+            case "setup":
+                setup = values[k]
+            case "setup.sha256":
+                setup_sha = values[k]
+            default:
+        }
+    }
+    if version == "" or want.len < 12 or setup == "" or setup_sha == "" {
+        return "", "the site's latest.txt isn't what this updater reads"
+    }
+    have := ""
+    installed := try read_bytes(ci_join(dir, "corfli.exe"))
+    if installed != none {
+        have = sha256_hex(installed.value)
+    }
+    // (the updater is a copy of the setup: a newer setup on its own counts too)
+    mine := ""
+    me := try read_bytes(ci_self())
+    if me != none {
+        mine = sha256_hex(me.value)
+    }
+    if have == want and mine == setup_sha {
+        // (older corflis that would run instead of it go even then)
+        msg := "Corfli {version} is up to date"
+        for f in other_corflis(dir) {
+            why := remove_other(f)
+            if why == "" {
+                msg += "\nremoved the older corfli {f}"
+            } else {
+                msg += "\nan older corfli is still at {f}: removing it needs administrator rights (run corfli-setup.exe)"
+            }
+        }
+        return msg, ""
+    }
+    build := want.slice(0, 12)
+    file := ci_join(tmp, "corfli-setup-{build}.exe")
+    err = download("{site}/download/{setup}?t={stamp}", file)
+    if err != "" {
+        return "", err
+    }
+    bytes := try read_bytes(file)
+    if bytes == none or sha256_hex(bytes.value) != setup_sha {
+        ci_remove_file(file)
+        return "", "{setup} didn't arrive whole (its SHA-256 isn't the one on the site); nothing was changed"
+    }
+    code := ci_run_wait("\"{file}\" /S")
+    ci_remove_file(file)
+    if code != 0 {
+        return "", "the new setup stopped with {code}"
+    }
+    return "Corfli updated to {version} (build {build})", ""
+}
+
+fn run_update() -> int {
+    ok, dir := ci_reg_get(CI_HKCU, CI_APPS + "Corfli", "InstallLocation")
+    if !ok or dir == "" {
+        ci_say("Corfli isn't installed with corfli-setup.exe, so there's nothing to update")
+        return 1
+    }
+    // what the last update moved aside, now that it's not running
+    for f in leftovers() {
+        ci_remove_file(ci_join(dir, f))
+    }
+    ci_write(ci_join(dir, "last-update-check"), to_bytes("{ci_now()}"))
+    msg, err := update(dir)
+    if err != "" {
+        ci_say("couldn't update Corfli: {err}")
+        return 1
+    }
+    ci_say(msg)
+    return 0
+}
+
+// What updates move aside while it runs (this setup's names, and the
+// older setup's).
+fn leftovers() -> string[] {
+    return ["corfli.exe.old", "corfli-update.exe.old", "uninstall.exe.old", "corfli.old", "corfli-update.old", "uninstall.old"]
+}
+
+// ---------- the setup ----------
+
+fn main() {
+    me := ci_name(ci_self()).lower()
+    update_mode := me == "corfli-update.exe"
+    keep_others := false
+    string[] remove := []
+    i := 0
+    while i < args.len {
+        a := args[i].lower()
+        if a == "/update" or a == "--update" {
+            update_mode = true
+        } else if a == "--keep-others" {
+            keep_others = true
+        } else if a == "--remove-other" and i + 1 < args.len {
+            remove.add(args[i + 1])
+            i += 1
+        }
+        i += 1
+    }
+    // run as administrator for other corflis that needed it (only files
+    // that really are a corfli)
+    if remove.len > 0 {
+        bad := 0
+        for f in remove {
+            if ci_name(f).lower() == "corfli.exe" and is_corfli(f) and remove_other(f) != "" {
+                bad = 1
+            }
+        }
+        exit(bad)
+    }
+    if update_mode {
+        exit(run_update())
+    }
+
+    s := Installer(name = "Corfli", id = "Corfli", program = "corfli.exe", url = SITE)
+    s.files(embed_file("corfli.pak"))
+    // a terminal program: no shortcuts, nothing to start at the end
+    s.start_menu = false
+    s.launch = false
+    // as an earlier install had them (one the older setup made: the PATH
+    // and updating as they are; a newer one remembers its own)
+    ok, old := ci_reg_get(CI_HKCU, CI_APPS + "Corfli", "InstallLocation")
+    path_on := true
+    update_on := true
+    if ok and old != "" {
+        path_on = ci_path_has(old, false)
+        update_on = auto_updating()
+    } else {
+        s.welcome_text = "This installs Corfli, the programming language, for your account: no administrator rights are needed.\n\nIt keeps itself up to date. To remove it, use Settings > Apps."
+    }
+    s.offer("path", "Add Corfli to my &PATH, so corfli works in any terminal", path_on)
+    s.offer("update", "Keep Corfli &up to date (it checks once a day)", update_on)
+
+    if !s.start() {
+        if s.removing and s.code == 0 {
+            // what corinst doesn't know of: the update at logon, and files an
+            // older setup left
+            ci_reg_delete_value(CI_HKCU, RUN_KEY, RUN_NAME)
+            for f in leftovers() + ["corfli-update.exe", "last-update-check"] {
+                ci_remove_file(ci_join(s.dir, f))
+            }
+            ci_remove_dir(s.dir)
+        }
+        exit(s.code)
+    }
+    // the uninstaller removes these too
+    updater := ci_join(s.dir, "corfli-update.exe")
+    s.added(updater)
+    s.added(ci_join(s.dir, "last-update-check"))
+    for f in leftovers() {
+        s.added(ci_join(s.dir, f))
+    }
+    if !s.install() {
+        s.failed()
+        s.ui.close()
+        exit(s.code)
+    }
+    dir := s.dir
+    // keeping itself up to date: the updater (a copy of this setup) at logon
+    if s.picked("update") {
+        mine := try read_bytes(ci_self())
+        if mine != none and !ci_same(ci_self(), updater) {
+            s.put(updater, mine.value, true)
+        }
+        hk := ci_reg_open(CI_HKCU, RUN_KEY)
+        if hk != 0 {
+            ci_reg_text(hk, RUN_NAME, "\"{updater}\" /update")
+            ci_reg_close(hk)
+        }
+    } else {
+        ci_reg_delete_value(CI_HKCU, RUN_KEY, RUN_NAME)
+        if !ci_same(ci_self(), updater) {
+            ci_remove_file(updater)
+        }
+        ci_remove_file(ci_join(dir, "last-update-check"))
+    }
+    // other corflis would run instead of this one: off with them
+    string[] removed := []
+    string[] stuck := []
+    if !keep_others {
+        for f in other_corflis(dir) {
+            if remove_other(f) == "" {
+                removed.add(f)
+            } else {
+                stuck.add(f)
+            }
+        }
+    }
+    if stuck.len > 0 and !s.quiet {
+        h := int.long(0)
+        if s.ui.open {
+            h = s.ui.hwnd
+        }
+        // MB_OKCANCEL | MB_ICONWARNING
+        q := "This older corfli would run instead of the new one when you type corfli:\n\n{stuck.join("\n")}\n\nRemoving it needs administrator rights; Windows will ask."
+        if ci_box(h, "Remove the older corfli?", q, 0x1 | 0x30) == 1 {
+            string[] parts := []
+            for f in stuck {
+                parts.add("--remove-other " + ci_quote(f))
+            }
+            ci_elevate(parts.join(" "), h)
+            string[] left := []
+            for f in stuck {
+                if ci_kind(f) == 1 {
+                    left.add(f)
+                } else {
+                    removed.add(f)
+                }
+            }
+            stuck = left
+        }
+    }
+    for f in removed {
+        ci_say("removed the older corfli {f}")
+    }
+    for f in stuck {
+        ci_say("an older corfli is still at {f}: removing it needs administrator rights (run corfli-setup.exe)")
+    }
+    // what the last page says
+    text := ""
+    if s.picked("path") {
+        text = "Open a new terminal and type corfli. Terminals that are already open don't see it until they're opened again."
+    } else {
+        text = "It isn't on your PATH: run it as\n{ci_join(dir, "corfli.exe")}"
+    }
+    if removed.len > 0 {
+        text += "\n\nThe older corfli is removed from:\n" + removed.join("\n")
+    }
+    other := ""
+    if s.picked("path") {
+        other = shadowed_by(dir)
+    }
+    if other != "" {
+        text += "\n\nAnother corfli comes first on your PATH:\n{other}\nTyping corfli runs that one until it's removed."
+    }
+    s.finish_text = text
+    s.finish()
+    exit(s.code)
+}
+
+main()

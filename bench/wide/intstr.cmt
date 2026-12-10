@@ -1,0 +1,8 @@
+use basic
+fun main() {
+    total = 0
+    for (i in 0 to 3000000) {
+        total += len("{i}") + len(str(i * 7))
+    }
+    printl(total)
+}

@@ -1,0 +1,97 @@
+// text: wrapping, padding and other things to do with strings.
+//
+//     wrap(s, 30)            the words of s in lines of at most 30 letters
+//     center(s, 20)          s in the middle of 20 letters
+//     pad_left(s, 8)         s on the right of 8 letters (pad_right: left)
+//     title_case(s)          Every Word With A Capital
+//     reversed(s)            the letters back to front
+//     count_of(s, part)      how many times part is in s
+//     plural(n, word)        "1 apple", "3 apples"
+//
+// Widths count letters, like .len. This copy is yours: change it however
+// you like.
+
+fn wrap(string s, int width) -> string[] {
+    string[] lines := []
+    line := ""
+    for word in s.words() {
+        if line.len > 0 and line.len + 1 + word.len > width {
+            lines.add(line)
+            line = ""
+        }
+        if line.len > 0 {
+            line += " "
+        }
+        line += word
+    }
+    if line.len > 0 {
+        lines.add(line)
+    }
+    return lines
+}
+
+fn center(string s, int width) -> string {
+    if s.len >= width {
+        return s
+    }
+    left := (width - s.len) / 2
+    return " ".repeat(left) + s + " ".repeat(width - s.len - left)
+}
+
+fn pad_left(string s, int width) -> string {
+    return " ".repeat(width - s.len) + s
+}
+
+fn pad_right(string s, int width) -> string {
+    return s + " ".repeat(width - s.len)
+}
+
+fn title_case(string s) -> string {
+    out := ""
+    start := true
+    for c in s.chars() {
+        if c == ' ' or c == '\t' or c == '\n' {
+            out += "{c}"
+            start = true
+        } else if start {
+            out += "{c}".upper()
+            start = false
+        } else {
+            out += "{c}".lower()
+        }
+    }
+    return out
+}
+
+fn reversed(string s) -> string {
+    letters := s.chars()
+    out := ""
+    for i in 0..letters.len {
+        out += "{letters[letters.len - 1 - i]}"
+    }
+    return out
+}
+
+fn count_of(string s, string part) -> int {
+    if part.len == 0 {
+        return 0
+    }
+    count := 0
+    rest := s
+    while true {
+        at := rest.find(part)
+        if at < 0 {
+            break
+        }
+        count += 1
+        rest = rest.slice(at + part.len, rest.len)
+    }
+    return count
+}
+
+fn plural(int n, string word) -> string {
+    if n == 1 {
+        return "1 {word}"
+    }
+    return "{n} {word}s"
+}

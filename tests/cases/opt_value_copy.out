@@ -1,0 +1,4 @@
+[Node(name = "n0", kids = [Node(name = "k", kids = [])]), Node(name = "n1", kids = [Node(name = "k", kids = [])])]
+[Node(name = "n1_2", kids = [Node(name = "k", kids = [])]), Node(name = "n5_6", kids = [Node(name = "k", kids = [])]), Node(name = "n9_10", kids = [Node(name = "k", kids = [])])]
+10 ["bad at 3", "recovered at 4", "bad at 7", "recovered at 8"]
+a string long enough to live on the heap

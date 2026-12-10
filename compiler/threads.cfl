@@ -1,0 +1,424 @@
+// What a thread's function may do: it keeps to itself.
+include ir.cfl
+include files.cfl
+
+// Something a thread's function can't do (yet).
+enum Bad {
+    GlobalUse(int)
+    InputUse
+    KeyUse
+    TaskUse
+    ArgsUse
+    CommandUse
+}
+
+fn bad_what(Bad b, Program prog) -> string {
+    switch b {
+        case GlobalUse(g): return "uses `{prog.globals[g].name}`, a variable of the whole program"
+        case InputUse: return "reads input"
+        case KeyUse: return "reads keys"
+        case TaskUse: return "starts a task"
+        case ArgsUse: return "uses args"
+        case CommandUse: return "runs a command"
+    }
+}
+
+fn bad_hint(Bad b) -> string {
+    switch b {
+        case GlobalUse(g): return "a thread only gets what it's given: pass the value in, and give results back with return"
+        case InputUse: return "read it before starting the thread, and pass it in"
+        case KeyUse: return "read it before starting the thread, and pass it in"
+        case ArgsUse: return "pass in what it needs from args"
+        default: return "not in threads yet"
+    }
+}
+
+// What one function does: the first thing a thread can't do, the
+// functions it calls and the threads it starts.
+struct ThreadScan {
+    bool has_bad
+    Bad bad
+    int.long bad_sp
+    int[] calls
+    int[] threads
+    int.long[] thread_sps
+}
+
+fn ThreadScan.found(mut self, Bad b, int.long sp) {
+    if !self.has_bad {
+        self.has_bad = true
+        self.bad = b
+        self.bad_sp = sp
+    }
+}
+
+fn ThreadScan.place(mut self, int.long p, int.long sp) {
+    k := ref_key(place_var(p))
+    if key_is_global(k) {
+        self.found(Bad.GlobalUse(key_index(k)), sp)
+    }
+}
+
+fn ThreadScan.slot(mut self, Slot s) {
+    self.place(s.root, s.span)
+    for st in s.path {
+        switch st {
+            case ItemStep(i): self.expr(i)
+            default:
+        }
+    }
+}
+
+fn ThreadScan.pieces(mut self, Piece[] ps) {
+    for p in ps {
+        switch p {
+            case Value(e): self.expr(e)
+            default:
+        }
+    }
+}
+
+fn ThreadScan.args(mut self, TArg[] args) {
+    for a in args {
+        switch a {
+            case Val(v): self.expr(v)
+            case Ref(p, sp): self.place(p, sp)
+        }
+    }
+}
+
+fn ThreadScan.exprs(mut self, TExpr[] xs) {
+    for x in xs {
+        self.expr(x)
+    }
+}
+
+fn ThreadScan.expr(mut self, TExpr e) {
+    sp := e.span
+    switch e.kind {
+        case Load(p): self.place(p, sp)
+        case Take(p): self.place(p, sp)
+        case TakeField(p, sid, i): self.place(p, sp)
+        case Address(p): self.place(p, sp)
+        case Await(p): self.place(p, sp)
+        case AwaitAll(p): self.place(p, sp)
+        case TaskDone(p): self.place(p, sp)
+        case Unary(op, a): self.expr(a)
+        case Cast(a): self.expr(a)
+        case StrLen(a): self.expr(a)
+        case OptValue(a): self.expr(a)
+        case Exit(a): self.expr(a)
+        case ListLen(a): self.expr(a)
+        case Parse(a): self.expr(a)
+        case Field(a, i): self.expr(a)
+        case Binary(op, a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrEq(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrAt(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrDecode(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrNext(a, b):
+            self.expr(a)
+            self.expr(b)
+        case OptOr(a, b):
+            self.expr(a)
+            self.expr(b)
+        case RandRange(a, b):
+            self.expr(a)
+            self.expr(b)
+        case Index(a, b):
+            self.expr(a)
+            self.expr(b)
+        case Call(f, args):
+            self.calls.add(f)
+            self.args(args)
+        case Thread(f, args):
+            self.threads.add(f)
+            self.thread_sps.add(sp)
+            self.calls.add(f)
+            self.args(args)
+        case Spawn(f, args):
+            self.found(Bad.TaskUse, sp)
+            // (counted as called: see owns_params. Never followed, as
+            // starting a task is something a thread can't do)
+            self.calls.add(f)
+            self.args(args)
+        case Method(m, args):
+            if m.which == M.TermRun or m.which == M.TermCapture or m.which == M.TermCode {
+                self.found(Bad.CommandUse, sp)
+            }
+            self.exprs(args)
+        case ListLit(args): self.exprs(args)
+        case StructNew(id, args): self.exprs(args)
+        case File(op, args): self.exprs(args)
+        case Concat(ps): self.pieces(ps)
+        case Input(prompt, has_place, place, secret):
+            self.found(Bad.InputUse, sp)
+            self.pieces(prompt)
+            if has_place {
+                self.place(place, sp)
+            }
+        case Key(a):
+            self.found(Bad.KeyUse, sp)
+            self.expr(a)
+        case Wait(a, how): self.expr(a)
+        case Args: self.found(Bad.ArgsUse, sp)
+        case ListPop(s): self.slot(s)
+        case ListRemove(s, i):
+            self.slot(s)
+            self.expr(i)
+        default:
+    }
+}
+
+fn ThreadScan.stmts(mut self, TStmt[] ss) {
+    for s in ss {
+        switch s {
+            case Decl(r, e):
+                self.place(r, e.span)
+                self.expr(e)
+            case Replace(r, e):
+                self.place(r, e.span)
+                self.expr(e)
+            case Assign(p, e, at):
+                self.place(p, at)
+                self.expr(e)
+            case OpAssign(p, op, e, at):
+                self.place(p, at)
+                self.expr(e)
+            case IncDec(p, inc, at): self.place(p, at)
+            case Do(e): self.expr(e)
+            case ReturnStmt(e):
+                if e != none {
+                    self.expr(e.value)
+                }
+            case IfStmt(arms, els):
+                for a in arms {
+                    self.expr(a.cond)
+                    self.stmts(a.body)
+                }
+                self.stmts(els.stmts)
+            case WhileStmt(c, b):
+                self.expr(c)
+                self.stmts(b)
+            case ForStmt(loop):
+                self.place(loop.var, loop.start.span)
+                self.expr(loop.start)
+                self.expr(loop.end)
+                self.stmts(loop.body)
+            case SwitchStmt(subject, cases, dflt):
+                if subject != none {
+                    self.expr(subject.value)
+                }
+                for c in cases {
+                    for p in c.pats {
+                        switch p {
+                            case CondPat(e): self.expr(e)
+                            default:
+                        }
+                    }
+                    self.stmts(c.body)
+                }
+                self.stmts(dflt.stmts)
+            case Destroy(r, ty, at): self.place(r, at)
+            case Print(ps): self.pieces(ps)
+            case Assert(c, ps):
+                self.expr(c)
+                self.pieces(ps)
+            case ListAdd(at, v):
+                self.slot(at)
+                self.expr(v)
+            case SetField(at, op, v, sp):
+                self.slot(at)
+                self.expr(v)
+            case ListClear(at): self.slot(at)
+            case ListInsert(at, index, value, sp):
+                self.slot(at)
+                self.expr(index)
+                self.expr(value)
+            default:
+        }
+    }
+}
+
+// What each function does (a ThreadScan for each, in order). With more
+// than one job and enough functions, they're read on threads: every
+// function goes to a part (function k to part k % parts), lent to it and
+// given back after, so prog.funcs ends the same. Each function is read
+// on its own, so the scans are the same either way.
+fn thread_scans(mut Program prog, int jobs) -> ThreadScan[] {
+    ThreadScan[] scans := []
+    n := prog.funcs.len
+    parts := min(jobs, n / 256)
+    if parts < 2 {
+        for f in prog.funcs {
+            s := ThreadScan()
+            s.stmts(f.body)
+            scans.add(s)
+        }
+        return scans
+    }
+    Func[][] pf := []
+    for q in 0..parts {
+        Func[] none_yet := []
+        pf.add(none_yet)
+    }
+    // (each part gets its functions last first)
+    k := n - 1
+    while k >= 0 {
+        pf[k % parts].add(prog.funcs.pop())
+        k -= 1
+    }
+    // (started last part first: done[j] is part parts - 1 - j)
+    thread ScanPart[] jobs_ := []
+    while pf.len > 0 {
+        jobs_.add(thread scan_part(pf.pop()))
+    }
+    done := await jobs_
+    // each part gives its functions back first first: the next pop of
+    // function k's part is function k, from the last down
+    Func[] back := []
+    k = n - 1
+    while k >= 0 {
+        j := parts - 1 - k % parts
+        back.add(done[j].funcs.pop())
+        scans.add(done[j].scans.pop())
+        k -= 1
+    }
+    back.reverse()
+    scans.reverse()
+    prog.funcs = back
+    return scans
+}
+
+// A part's functions and their scans (see thread_scans).
+struct ScanPart {
+    Func[] funcs
+    ThreadScan[] scans
+}
+
+// Reads functions given last first, on a thread of its own; they come
+// back with their scans, first first. (Only ever started as a thread:
+// the functions are its own, moved, not copied.)
+fn scan_part(Func[] fs) -> ScanPart {
+    out := ScanPart()
+    mine := fs
+    while mine.len > 0 {
+        f := mine.pop()
+        s := ThreadScan()
+        s.stmts(f.body)
+        out.scans.add(s)
+        out.funcs.add(f)
+    }
+    return out
+}
+
+// Does the program start threads at all? (If not there's nothing to check.)
+fn any_thread(TStmt[] ss) -> bool {
+    scan := ThreadScan()
+    scan.stmts(ss)
+    return scan.threads.len > 0
+}
+
+// Every function a thread runs has to keep to itself: no variables of the
+// whole program, no input, files or tasks, in it or in anything it calls.
+// (Also notes in prog whether any function starts a thread, and which
+// functions own their parameters.)
+// (the functions are read on up to `jobs` threads: see thread_scans)
+fn threads_check(mut Program prog, SourceFile[] srcs, int jobs) -> Diag[] {
+    Diag[] diags := []
+    scans := thread_scans(prog, jobs)
+    starts := false
+    for s in scans {
+        if s.threads.len > 0 {
+            starts = true
+        }
+    }
+    if !starts {
+        return diags
+    }
+    prog.threads = true
+    n := prog.funcs.len
+    // a function that's only started as a thread, never called or started
+    // as a task, owns its parameters: each thread got copies of its own
+    // (or values handed over), and nothing else can see them
+    int[] called := [0].repeat(n)
+    for s in scans {
+        for c in s.calls {
+            called[c] += 1
+        }
+        for t in s.threads {
+            called[t] -= 1
+        }
+    }
+    for s in scans {
+        for t in s.threads {
+            if called[t] == 0 {
+                prog.funcs[t].owns_params = true
+            }
+        }
+    }
+    seen := [false].repeat(n)
+    for si in 0..n {
+        for ti in 0..scans[si].threads.len {
+            start := scans[si].threads[ti]
+            sp := scans[si].thread_sps[ti]
+            if seen[start] {
+                continue
+            }
+            seen[start] = true
+            // the nearest function on the way that does something it can't
+            from := [-1].repeat(n)
+            queue := [start]
+            reached := [false].repeat(n)
+            reached[start] = true
+            culprit := -1
+            at := 0
+            while at < queue.len {
+                f := queue[at]
+                at += 1
+                if scans[f].has_bad {
+                    culprit = f
+                    break
+                }
+                for c in scans[f].calls {
+                    if !reached[c] {
+                        reached[c] = true
+                        from[c] = f
+                        queue.add(c)
+                    }
+                }
+            }
+            if culprit < 0 {
+                continue
+            }
+            bad := scans[culprit].bad
+            bsp := scans[culprit].bad_sp
+            path := [culprit]
+            f := culprit
+            while from[f] >= 0 {
+                f = from[f]
+                path.add(f)
+            }
+            path.reverse()
+            what := "it {bad_what(bad, prog)}"
+            if path.len > 1 {
+                string[] chain := []
+                for k in 1..path.len {
+                    chain.add("`{prog.funcs[path[k]].name}`")
+                }
+                what = "it calls {chain.join(", which calls ")}, which {bad_what(bad, prog)}"
+            }
+            line, col := srcs[span_file(bsp)].line_col(span_lo(bsp))
+            d := Diag(msg = "`{prog.funcs[start].name}` can't run on a thread: {what}", has_span = true, span = sp, notes = ["there: {srcs[span_file(bsp)].display}:{line}:{col}", bad_hint(bad)])
+            diags.add(d)
+        }
+    }
+    return diags
+}

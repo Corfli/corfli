@@ -1,0 +1,11 @@
+use basic
+fun main() {
+    string s = "héllo wörld, ünïcode text! " * 20000
+    total = 0
+    for (r in 0 to 20) {
+        cs = s.chars()
+        total += cs.len()
+        if (cs[3] == "l") { total += 1 }
+    }
+    printl(total)
+}

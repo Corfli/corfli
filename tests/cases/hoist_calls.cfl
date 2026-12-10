@@ -1,0 +1,42 @@
+// searches and math whose values don't change in a loop are worked out
+// once; ones whose values do change, or that the loop may skip, aren't
+s := "abc".repeat(1000) + "needle"
+t := "x"
+total := 0
+for i in 0..5 {
+    total += s.find("needle")
+    if s.contains("nope") { total += 1000000 }
+    if i == 2 { t = "needle" }
+    total += s.find(t)
+}
+print(total)
+words := ["apple", "pear", "fig"]
+count := 0
+for w in words {
+    for k in 0..3 {
+        if w.starts_with("p") { count++ }
+        if w == "fig" { count += 10 }
+    }
+}
+print(count)
+x := 0.5
+acc := 0.0
+for i in 0..4 {
+    acc += sin(x) + cos(x)
+    if i == 1 { x = 2.0 }
+}
+print(acc)
+n := 0
+hits := 0
+while n < 3 {
+    n++
+    if n == 5 {
+        hits += s.find("zzz")
+    }
+}
+print(n, hits)
+string e := ""
+for i in 0..3 {
+    e += "ab"
+    print(e.find("b"), e.len)
+}

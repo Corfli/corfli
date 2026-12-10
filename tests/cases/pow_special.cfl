@@ -1,0 +1,19 @@
+// pow's special cases as C has them (Annex F): infinities, NaN, signed
+// zeros (a zero result also prints 1 / r: -inf shows a -0). Ordinary
+// results to 6 places (wasm's Math.pow can differ in the last bit).
+double big := 1e300
+double inf := big * big
+double nan := inf - inf
+double[] vs := [0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, big, -big, 3.0, -3.0, inf, -inf, nan]
+for a in vs {
+    for b in vs {
+        r := pow(a, b)
+        if r == 0.0 {
+            print(a, b, r, 1.0 / r)
+        } else if abs(r) > 0.000001 and abs(r) < 1e15 {
+            print(a, b, "{r:.6}")
+        } else {
+            print(a, b, r)
+        }
+    }
+}

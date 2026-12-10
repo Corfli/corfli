@@ -1,0 +1,972 @@
+// hash: checksums, hashes (MD5, SHA-1, SHA-2), HMAC, base64, encryption (AES, ChaCha20).
+//
+//     crc32(b), adler32(b)          checksums of bytes (as unsigned ints)
+//     fnv1a(b)                      a quick 64-bit hash (not for secrets)
+//     md5(b), sha1(b)               old hashes: for checking against old ones
+//     sha224(b), sha256(b), sha384(b), sha512(b)
+//     sha(bits, b)                  a SHA-2 by its size (224, 256, 384, 512)
+//     digest(name, b)               any of them by name: "md5", "sha256", ...
+//     digest_text(name, s)          a string's, as hex: digest_text("sha256", "hi")
+//     digest_file(name, path)       a file's, as hex (what sha256sum prints)
+//     s := sha2_new(256), s.add(b), s.finish()   a hash of data in pieces
+//     hmac(bits, key, b)            a keyed SHA-2 hash; hmac_sha1, hmac_md5
+//     hkdf_extract, hkdf_expand     keys from a secret (RFC 5869)
+//     pbkdf2(bits, password, salt, rounds, n)   a key from a password
+//     bytes_hex(b), hex_bytes(s)    bytes as hex text, and back
+//     base64(b), unbase64(s)        bytes as base64 text, and back
+//     same_bytes(a, b)              equal, in the same time however much matches
+//                                   (for tags and password hashes)
+//   and in cipher.cfl:
+//     aes_ctr(key, iv, data)              AES (16, 24 or 32-byte key) as a stream:
+//                                         the same call encrypts and decrypts
+//     aes_gcm_seal(key, iv, aad, plain)   AES-GCM: encrypted, with a 16-byte tag
+//     aes_gcm_open(key, iv, aad, sealed, ok)   back, if the tag checks out
+//     chacha20(key, nonce, counter, data) the ChaCha20 stream (RFC 8439)
+//     chacha_seal / chacha_open           ChaCha20-Poly1305 (RFC 8439)
+//     poly1305(key, msg)                  a one-time 16-byte check
+//
+// Hashes are one way: they check data, they can't be turned back into it.
+// Text goes in as bytes: sha256(to_bytes("hello")).
+
+include cipher.cfl
+
+// ---------- checksums ----------
+
+priv fn crc_table() -> unsigned int[] {
+    unsigned int[] t := [
+        0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,
+        0x0edb8832, 0x79dcb8a4, 0xe0d5e91e, 0x97d2d988, 0x09b64c2b, 0x7eb17cbd, 0xe7b82d07, 0x90bf1d91,
+        0x1db71064, 0x6ab020f2, 0xf3b97148, 0x84be41de, 0x1adad47d, 0x6ddde4eb, 0xf4d4b551, 0x83d385c7,
+        0x136c9856, 0x646ba8c0, 0xfd62f97a, 0x8a65c9ec, 0x14015c4f, 0x63066cd9, 0xfa0f3d63, 0x8d080df5,
+        0x3b6e20c8, 0x4c69105e, 0xd56041e4, 0xa2677172, 0x3c03e4d1, 0x4b04d447, 0xd20d85fd, 0xa50ab56b,
+        0x35b5a8fa, 0x42b2986c, 0xdbbbc9d6, 0xacbcf940, 0x32d86ce3, 0x45df5c75, 0xdcd60dcf, 0xabd13d59,
+        0x26d930ac, 0x51de003a, 0xc8d75180, 0xbfd06116, 0x21b4f4b5, 0x56b3c423, 0xcfba9599, 0xb8bda50f,
+        0x2802b89e, 0x5f058808, 0xc60cd9b2, 0xb10be924, 0x2f6f7c87, 0x58684c11, 0xc1611dab, 0xb6662d3d,
+        0x76dc4190, 0x01db7106, 0x98d220bc, 0xefd5102a, 0x71b18589, 0x06b6b51f, 0x9fbfe4a5, 0xe8b8d433,
+        0x7807c9a2, 0x0f00f934, 0x9609a88e, 0xe10e9818, 0x7f6a0dbb, 0x086d3d2d, 0x91646c97, 0xe6635c01,
+        0x6b6b51f4, 0x1c6c6162, 0x856530d8, 0xf262004e, 0x6c0695ed, 0x1b01a57b, 0x8208f4c1, 0xf50fc457,
+        0x65b0d9c6, 0x12b7e950, 0x8bbeb8ea, 0xfcb9887c, 0x62dd1ddf, 0x15da2d49, 0x8cd37cf3, 0xfbd44c65,
+        0x4db26158, 0x3ab551ce, 0xa3bc0074, 0xd4bb30e2, 0x4adfa541, 0x3dd895d7, 0xa4d1c46d, 0xd3d6f4fb,
+        0x4369e96a, 0x346ed9fc, 0xad678846, 0xda60b8d0, 0x44042d73, 0x33031de5, 0xaa0a4c5f, 0xdd0d7cc9,
+        0x5005713c, 0x270241aa, 0xbe0b1010, 0xc90c2086, 0x5768b525, 0x206f85b3, 0xb966d409, 0xce61e49f,
+        0x5edef90e, 0x29d9c998, 0xb0d09822, 0xc7d7a8b4, 0x59b33d17, 0x2eb40d81, 0xb7bd5c3b, 0xc0ba6cad,
+        0xedb88320, 0x9abfb3b6, 0x03b6e20c, 0x74b1d29a, 0xead54739, 0x9dd277af, 0x04db2615, 0x73dc1683,
+        0xe3630b12, 0x94643b84, 0x0d6d6a3e, 0x7a6a5aa8, 0xe40ecf0b, 0x9309ff9d, 0x0a00ae27, 0x7d079eb1,
+        0xf00f9344, 0x8708a3d2, 0x1e01f268, 0x6906c2fe, 0xf762575d, 0x806567cb, 0x196c3671, 0x6e6b06e7,
+        0xfed41b76, 0x89d32be0, 0x10da7a5a, 0x67dd4acc, 0xf9b9df6f, 0x8ebeeff9, 0x17b7be43, 0x60b08ed5,
+        0xd6d6a3e8, 0xa1d1937e, 0x38d8c2c4, 0x4fdff252, 0xd1bb67f1, 0xa6bc5767, 0x3fb506dd, 0x48b2364b,
+        0xd80d2bda, 0xaf0a1b4c, 0x36034af6, 0x41047a60, 0xdf60efc3, 0xa867df55, 0x316e8eef, 0x4669be79,
+        0xcb61b38c, 0xbc66831a, 0x256fd2a0, 0x5268e236, 0xcc0c7795, 0xbb0b4703, 0x220216b9, 0x5505262f,
+        0xc5ba3bbe, 0xb2bd0b28, 0x2bb45a92, 0x5cb36a04, 0xc2d7ffa7, 0xb5d0cf31, 0x2cd99e8b, 0x5bdeae1d,
+        0x9b64c2b0, 0xec63f226, 0x756aa39c, 0x026d930a, 0x9c0906a9, 0xeb0e363f, 0x72076785, 0x05005713,
+        0x95bf4a82, 0xe2b87a14, 0x7bb12bae, 0x0cb61b38, 0x92d28e9b, 0xe5d5be0d, 0x7cdcefb7, 0x0bdbdf21,
+        0x86d3d2d4, 0xf1d4e242, 0x68ddb3f8, 0x1fda836e, 0x81be16cd, 0xf6b9265b, 0x6fb077e1, 0x18b74777,
+        0x88085ae6, 0xff0f6a70, 0x66063bca, 0x11010b5c, 0x8f659eff, 0xf862ae69, 0x616bffd3, 0x166ccf45,
+        0xa00ae278, 0xd70dd2ee, 0x4e048354, 0x3903b3c2, 0xa7672661, 0xd06016f7, 0x4969474d, 0x3e6e77db,
+        0xaed16a4a, 0xd9d65adc, 0x40df0b66, 0x37d83bf0, 0xa9bcae53, 0xdebb9ec5, 0x47b2cf7f, 0x30b5ffe9,
+        0xbdbdf21c, 0xcabac28a, 0x53b39330, 0x24b4a3a6, 0xbad03605, 0xcdd70693, 0x54de5729, 0x23d967bf,
+        0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94, 0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d,
+    ]
+    return t
+}
+
+// CRC-32 (the one zip, png and ethernet use)
+fn crc32(byte[] b) -> unsigned int {
+    t := crc_table()
+    unsigned int c := 0xFFFFFFFF
+    for x in b {
+        c = t[int((c ^ x) & 255)] ^ (c >> 8)
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+// Adler-32 (zlib's)
+fn adler32(byte[] b) -> unsigned int {
+    int.long a := 1
+    int.long s := 0
+    at := 0
+    while at < b.len {
+        // (5552 bytes go by before s can pass what an int.long holds... long
+        // before; it's zlib's step, the most before a and s need cutting)
+        upto := min(b.len, at + 5552)
+        for i in at..upto {
+            a += b[i]
+            s += a
+        }
+        a = a % 65521
+        s = s % 65521
+        at = upto
+    }
+    return unsigned int(s << 16 | a)
+}
+
+// FNV-1a, 64 bits: quick, for tables and the like, not for secrets
+fn fnv1a(byte[] b) -> unsigned int.long {
+    unsigned int.long h := 14695981039346656037
+    for x in b {
+        h = wrap_mul(h ^ x, 1099511628211)
+    }
+    return h
+}
+
+// ---------- SHA-2 ----------
+
+priv fn sha_k256() -> unsigned int[] {
+    unsigned int[] k := [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]
+    return k
+}
+
+priv fn sha_k512() -> unsigned int.long[] {
+    unsigned int.long[] k := [
+        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc, 0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2, 0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65, 0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4, 0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df, 0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30, 0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8, 0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec, 0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178, 0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c, 0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    ]
+    return k
+}
+
+// A SHA-2 hash being worked out: data goes in with add, the hash comes
+// out of finish (after which it starts over).
+struct Sha2 {
+    int bits
+    unsigned int.long[] h
+    // the round constants: 32-bit for SHA-224/256, 64-bit for 384/512
+    unsigned int[] k32
+    unsigned int.long[] k64
+    // room for the expanded message, kept from block to block
+    unsigned int[] w32
+    unsigned int.long[] w64
+    // bytes not yet a whole block
+    byte[] buf
+    int.long total
+}
+
+fn sha2_new(int bits) -> Sha2 {
+    s := Sha2(bits = bits)
+    s.start()
+    return s
+}
+
+priv fn Sha2.start(mut self) {
+    switch self.bits {
+        case 224:
+            self.h = [0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4]
+        case 384:
+            self.h = [0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939, 0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4]
+        case 512:
+            self.h = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179]
+        default:
+            self.bits = 256
+            self.h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    }
+    if self.bits <= 256 {
+        if self.k32.len == 0 {
+            self.k32 = sha_k256()
+            self.w32 = [0].repeat(64)
+        }
+    } else if self.k64.len == 0 {
+        self.k64 = sha_k512()
+        self.w64 = [0].repeat(80)
+    }
+    self.buf.clear()
+    self.total = 0
+}
+
+// bytes in a block: 64 for SHA-224/256, 128 for SHA-384/512
+fn Sha2.block_size(self) -> int {
+    if self.bits <= 256 {
+        return 64
+    }
+    return 128
+}
+
+// One 64-byte block of m, from at (8 rounds at a time: the letters
+// change places instead of being moved along each round).
+priv fn Sha2.block256(mut self, byte[] m, int at) {
+    for i in 0..16 {
+        j := at + 4 * i
+        self.w32[i] = unsigned int(m[j]) << 24 | unsigned int(m[j + 1]) << 16 | unsigned int(m[j + 2]) << 8 | unsigned int(m[j + 3])
+    }
+    for i in 16..64 {
+        x := self.w32[i - 15]
+        y := self.w32[i - 2]
+        self.w32[i] = wrap_add(wrap_add(self.w32[i - 16], (x >> 7 | x << 25) ^ (x >> 18 | x << 14) ^ (x >> 3)), wrap_add(self.w32[i - 7], (y >> 17 | y << 15) ^ (y >> 19 | y << 13) ^ (y >> 10)))
+    }
+    // the round constants added in now: the rounds then read one list
+    for i in 0..64 {
+        self.w32[i] = wrap_add(self.w32[i], self.k32[i])
+    }
+    a := unsigned int(self.h[0])
+    b := unsigned int(self.h[1])
+    c := unsigned int(self.h[2])
+    d := unsigned int(self.h[3])
+    e := unsigned int(self.h[4])
+    f := unsigned int(self.h[5])
+    g := unsigned int(self.h[6])
+    hh := unsigned int(self.h[7])
+    i := 0
+    while i < 64 {
+        hh = wrap_add(wrap_add(hh, (e >> 6 | e << 26) ^ (e >> 11 | e << 21) ^ (e >> 25 | e << 7)), wrap_add(g ^ (e & (f ^ g)), self.w32[i]))
+        d = wrap_add(d, hh)
+        hh = wrap_add(hh, wrap_add((a >> 2 | a << 30) ^ (a >> 13 | a << 19) ^ (a >> 22 | a << 10), (a & b) | (c & (a | b))))
+        g = wrap_add(wrap_add(g, (d >> 6 | d << 26) ^ (d >> 11 | d << 21) ^ (d >> 25 | d << 7)), wrap_add(f ^ (d & (e ^ f)), self.w32[i + 1]))
+        c = wrap_add(c, g)
+        g = wrap_add(g, wrap_add((hh >> 2 | hh << 30) ^ (hh >> 13 | hh << 19) ^ (hh >> 22 | hh << 10), (hh & a) | (b & (hh | a))))
+        f = wrap_add(wrap_add(f, (c >> 6 | c << 26) ^ (c >> 11 | c << 21) ^ (c >> 25 | c << 7)), wrap_add(e ^ (c & (d ^ e)), self.w32[i + 2]))
+        b = wrap_add(b, f)
+        f = wrap_add(f, wrap_add((g >> 2 | g << 30) ^ (g >> 13 | g << 19) ^ (g >> 22 | g << 10), (g & hh) | (a & (g | hh))))
+        e = wrap_add(wrap_add(e, (b >> 6 | b << 26) ^ (b >> 11 | b << 21) ^ (b >> 25 | b << 7)), wrap_add(d ^ (b & (c ^ d)), self.w32[i + 3]))
+        a = wrap_add(a, e)
+        e = wrap_add(e, wrap_add((f >> 2 | f << 30) ^ (f >> 13 | f << 19) ^ (f >> 22 | f << 10), (f & g) | (hh & (f | g))))
+        d = wrap_add(wrap_add(d, (a >> 6 | a << 26) ^ (a >> 11 | a << 21) ^ (a >> 25 | a << 7)), wrap_add(c ^ (a & (b ^ c)), self.w32[i + 4]))
+        hh = wrap_add(hh, d)
+        d = wrap_add(d, wrap_add((e >> 2 | e << 30) ^ (e >> 13 | e << 19) ^ (e >> 22 | e << 10), (e & f) | (g & (e | f))))
+        c = wrap_add(wrap_add(c, (hh >> 6 | hh << 26) ^ (hh >> 11 | hh << 21) ^ (hh >> 25 | hh << 7)), wrap_add(b ^ (hh & (a ^ b)), self.w32[i + 5]))
+        g = wrap_add(g, c)
+        c = wrap_add(c, wrap_add((d >> 2 | d << 30) ^ (d >> 13 | d << 19) ^ (d >> 22 | d << 10), (d & e) | (f & (d | e))))
+        b = wrap_add(wrap_add(b, (g >> 6 | g << 26) ^ (g >> 11 | g << 21) ^ (g >> 25 | g << 7)), wrap_add(a ^ (g & (hh ^ a)), self.w32[i + 6]))
+        f = wrap_add(f, b)
+        b = wrap_add(b, wrap_add((c >> 2 | c << 30) ^ (c >> 13 | c << 19) ^ (c >> 22 | c << 10), (c & d) | (e & (c | d))))
+        a = wrap_add(wrap_add(a, (f >> 6 | f << 26) ^ (f >> 11 | f << 21) ^ (f >> 25 | f << 7)), wrap_add(hh ^ (f & (g ^ hh)), self.w32[i + 7]))
+        e = wrap_add(e, a)
+        a = wrap_add(a, wrap_add((b >> 2 | b << 30) ^ (b >> 13 | b << 19) ^ (b >> 22 | b << 10), (b & c) | (d & (b | c))))
+        i += 8
+    }
+    self.h[0] = wrap_add(unsigned int(self.h[0]), a)
+    self.h[1] = wrap_add(unsigned int(self.h[1]), b)
+    self.h[2] = wrap_add(unsigned int(self.h[2]), c)
+    self.h[3] = wrap_add(unsigned int(self.h[3]), d)
+    self.h[4] = wrap_add(unsigned int(self.h[4]), e)
+    self.h[5] = wrap_add(unsigned int(self.h[5]), f)
+    self.h[6] = wrap_add(unsigned int(self.h[6]), g)
+    self.h[7] = wrap_add(unsigned int(self.h[7]), hh)
+}
+
+// One 128-byte block of m, from at (the same, with 64-bit words).
+priv fn Sha2.block512(mut self, byte[] m, int at) {
+    for i in 0..16 {
+        j := at + 8 * i
+        unsigned int.long v := 0
+        for q in 0..8 {
+            v = v << 8 | m[j + q]
+        }
+        self.w64[i] = v
+    }
+    for i in 16..80 {
+        x := self.w64[i - 15]
+        y := self.w64[i - 2]
+        self.w64[i] = wrap_add(wrap_add(self.w64[i - 16], (x >> 1 | x << 63) ^ (x >> 8 | x << 56) ^ (x >> 7)), wrap_add(self.w64[i - 7], (y >> 19 | y << 45) ^ (y >> 61 | y << 3) ^ (y >> 6)))
+    }
+    for i in 0..80 {
+        self.w64[i] = wrap_add(self.w64[i], self.k64[i])
+    }
+    a := self.h[0]
+    b := self.h[1]
+    c := self.h[2]
+    d := self.h[3]
+    e := self.h[4]
+    f := self.h[5]
+    g := self.h[6]
+    hh := self.h[7]
+    i := 0
+    while i < 80 {
+        hh = wrap_add(wrap_add(hh, (e >> 14 | e << 50) ^ (e >> 18 | e << 46) ^ (e >> 41 | e << 23)), wrap_add(g ^ (e & (f ^ g)), self.w64[i]))
+        d = wrap_add(d, hh)
+        hh = wrap_add(hh, wrap_add((a >> 28 | a << 36) ^ (a >> 34 | a << 30) ^ (a >> 39 | a << 25), (a & b) | (c & (a | b))))
+        g = wrap_add(wrap_add(g, (d >> 14 | d << 50) ^ (d >> 18 | d << 46) ^ (d >> 41 | d << 23)), wrap_add(f ^ (d & (e ^ f)), self.w64[i + 1]))
+        c = wrap_add(c, g)
+        g = wrap_add(g, wrap_add((hh >> 28 | hh << 36) ^ (hh >> 34 | hh << 30) ^ (hh >> 39 | hh << 25), (hh & a) | (b & (hh | a))))
+        f = wrap_add(wrap_add(f, (c >> 14 | c << 50) ^ (c >> 18 | c << 46) ^ (c >> 41 | c << 23)), wrap_add(e ^ (c & (d ^ e)), self.w64[i + 2]))
+        b = wrap_add(b, f)
+        f = wrap_add(f, wrap_add((g >> 28 | g << 36) ^ (g >> 34 | g << 30) ^ (g >> 39 | g << 25), (g & hh) | (a & (g | hh))))
+        e = wrap_add(wrap_add(e, (b >> 14 | b << 50) ^ (b >> 18 | b << 46) ^ (b >> 41 | b << 23)), wrap_add(d ^ (b & (c ^ d)), self.w64[i + 3]))
+        a = wrap_add(a, e)
+        e = wrap_add(e, wrap_add((f >> 28 | f << 36) ^ (f >> 34 | f << 30) ^ (f >> 39 | f << 25), (f & g) | (hh & (f | g))))
+        d = wrap_add(wrap_add(d, (a >> 14 | a << 50) ^ (a >> 18 | a << 46) ^ (a >> 41 | a << 23)), wrap_add(c ^ (a & (b ^ c)), self.w64[i + 4]))
+        hh = wrap_add(hh, d)
+        d = wrap_add(d, wrap_add((e >> 28 | e << 36) ^ (e >> 34 | e << 30) ^ (e >> 39 | e << 25), (e & f) | (g & (e | f))))
+        c = wrap_add(wrap_add(c, (hh >> 14 | hh << 50) ^ (hh >> 18 | hh << 46) ^ (hh >> 41 | hh << 23)), wrap_add(b ^ (hh & (a ^ b)), self.w64[i + 5]))
+        g = wrap_add(g, c)
+        c = wrap_add(c, wrap_add((d >> 28 | d << 36) ^ (d >> 34 | d << 30) ^ (d >> 39 | d << 25), (d & e) | (f & (d | e))))
+        b = wrap_add(wrap_add(b, (g >> 14 | g << 50) ^ (g >> 18 | g << 46) ^ (g >> 41 | g << 23)), wrap_add(a ^ (g & (hh ^ a)), self.w64[i + 6]))
+        f = wrap_add(f, b)
+        b = wrap_add(b, wrap_add((c >> 28 | c << 36) ^ (c >> 34 | c << 30) ^ (c >> 39 | c << 25), (c & d) | (e & (c | d))))
+        a = wrap_add(wrap_add(a, (f >> 14 | f << 50) ^ (f >> 18 | f << 46) ^ (f >> 41 | f << 23)), wrap_add(hh ^ (f & (g ^ hh)), self.w64[i + 7]))
+        e = wrap_add(e, a)
+        a = wrap_add(a, wrap_add((b >> 28 | b << 36) ^ (b >> 34 | b << 30) ^ (b >> 39 | b << 25), (b & c) | (d & (b | c))))
+        i += 8
+    }
+    self.h[0] = wrap_add(self.h[0], a)
+    self.h[1] = wrap_add(self.h[1], b)
+    self.h[2] = wrap_add(self.h[2], c)
+    self.h[3] = wrap_add(self.h[3], d)
+    self.h[4] = wrap_add(self.h[4], e)
+    self.h[5] = wrap_add(self.h[5], f)
+    self.h[6] = wrap_add(self.h[6], g)
+    self.h[7] = wrap_add(self.h[7], hh)
+}
+
+priv fn Sha2.block(mut self, byte[] m, int at) {
+    if self.bits <= 256 {
+        self.block256(m, at)
+    } else {
+        self.block512(m, at)
+    }
+}
+
+// More data for the hash.
+fn Sha2.add(mut self, byte[] data) {
+    size := self.block_size()
+    self.total += data.len
+    at := 0
+    if self.buf.len > 0 {
+        take := min(size - self.buf.len, data.len)
+        for i in 0..take {
+            self.buf.add(data[i])
+        }
+        at = take
+        if self.buf.len < size {
+            return
+        }
+        whole := self.buf
+        self.block(whole, 0)
+        self.buf.clear()
+    }
+    while at + size <= data.len {
+        self.block(data, at)
+        at += size
+    }
+    for i in at..data.len {
+        self.buf.add(data[i])
+    }
+}
+
+// The hash of everything added; then it starts over.
+fn Sha2.finish(mut self) -> byte[] {
+    size := self.block_size()
+    // a 1 bit, zeros, and the length in bits at the end of the last block
+    tail := self.buf
+    tail.add(0x80)
+    while (tail.len + size / 8) % size != 0 {
+        tail.add(0)
+    }
+    for i in 8..size / 8 {
+        tail.add(0)
+    }
+    bits := unsigned int.long(self.total) * 8
+    for i in 0..8 {
+        tail.add(byte(bits >> (56 - 8 * i) & 255))
+    }
+    at := 0
+    while at < tail.len {
+        self.block(tail, at)
+        at += size
+    }
+    byte[] out := []
+    words := 8
+    if self.bits == 224 {
+        words = 7
+    } else if self.bits == 384 {
+        words = 6
+    }
+    width := 4
+    if self.bits > 256 {
+        width = 8
+    }
+    for i in 0..words {
+        for q in 0..width {
+            out.add(byte(self.h[i] >> (8 * (width - 1 - q)) & 255))
+        }
+    }
+    self.start()
+    return out
+}
+
+fn sha224(byte[] m) -> byte[] {
+    s := sha2_new(224)
+    s.add(m)
+    return s.finish()
+}
+
+fn sha256(byte[] m) -> byte[] {
+    s := sha2_new(256)
+    s.add(m)
+    return s.finish()
+}
+
+fn sha384(byte[] m) -> byte[] {
+    s := sha2_new(384)
+    s.add(m)
+    return s.finish()
+}
+
+fn sha512(byte[] m) -> byte[] {
+    s := sha2_new(512)
+    s.add(m)
+    return s.finish()
+}
+
+// The SHA-2 hash by its size in bits: 224, 256, 384 or 512.
+fn sha(int bits, byte[] m) -> byte[] {
+    s := sha2_new(bits)
+    s.add(m)
+    return s.finish()
+}
+
+// ---------- MD5 and SHA-1 ----------
+
+priv fn le_word(byte[] b, int at) -> unsigned int {
+    return unsigned int(b[at]) | unsigned int(b[at + 1]) << 8 | unsigned int(b[at + 2]) << 16 | unsigned int(b[at + 3]) << 24
+}
+
+// m with its padding: a 1 bit, zeros, the length in bits (little-endian
+// for MD5, big-endian for SHA-1), to a whole number of 64-byte blocks,
+// from where the whole blocks of m end
+priv fn pad64(byte[] m, bool little) -> byte[] {
+    tail := m.slice(m.len / 64 * 64, m.len)
+    tail.add(0x80)
+    while tail.len % 64 != 56 {
+        tail.add(0)
+    }
+    bits := unsigned int.long(m.len) * 8
+    for i in 0..8 {
+        if little {
+            tail.add(byte(bits >> (8 * i) & 255))
+        } else {
+            tail.add(byte(bits >> (56 - 8 * i) & 255))
+        }
+    }
+    return tail
+}
+
+priv fn md5_block(mut unsigned int[] h, byte[] m, int at, mut unsigned int[] x) {
+    for i in 0..16 {
+        x[i] = le_word(m, at + 4 * i)
+    }
+    a := h[0]
+    b := h[1]
+    c := h[2]
+    d := h[3]
+    unsigned int t := 0
+    t = wrap_add(wrap_add(a, d ^ (b & (c ^ d))), wrap_add(0xd76aa478, x[0]))
+    a = wrap_add(b, t << 7 | t >> 25)
+    t = wrap_add(wrap_add(d, c ^ (a & (b ^ c))), wrap_add(0xe8c7b756, x[1]))
+    d = wrap_add(a, t << 12 | t >> 20)
+    t = wrap_add(wrap_add(c, b ^ (d & (a ^ b))), wrap_add(0x242070db, x[2]))
+    c = wrap_add(d, t << 17 | t >> 15)
+    t = wrap_add(wrap_add(b, a ^ (c & (d ^ a))), wrap_add(0xc1bdceee, x[3]))
+    b = wrap_add(c, t << 22 | t >> 10)
+    t = wrap_add(wrap_add(a, d ^ (b & (c ^ d))), wrap_add(0xf57c0faf, x[4]))
+    a = wrap_add(b, t << 7 | t >> 25)
+    t = wrap_add(wrap_add(d, c ^ (a & (b ^ c))), wrap_add(0x4787c62a, x[5]))
+    d = wrap_add(a, t << 12 | t >> 20)
+    t = wrap_add(wrap_add(c, b ^ (d & (a ^ b))), wrap_add(0xa8304613, x[6]))
+    c = wrap_add(d, t << 17 | t >> 15)
+    t = wrap_add(wrap_add(b, a ^ (c & (d ^ a))), wrap_add(0xfd469501, x[7]))
+    b = wrap_add(c, t << 22 | t >> 10)
+    t = wrap_add(wrap_add(a, d ^ (b & (c ^ d))), wrap_add(0x698098d8, x[8]))
+    a = wrap_add(b, t << 7 | t >> 25)
+    t = wrap_add(wrap_add(d, c ^ (a & (b ^ c))), wrap_add(0x8b44f7af, x[9]))
+    d = wrap_add(a, t << 12 | t >> 20)
+    t = wrap_add(wrap_add(c, b ^ (d & (a ^ b))), wrap_add(0xffff5bb1, x[10]))
+    c = wrap_add(d, t << 17 | t >> 15)
+    t = wrap_add(wrap_add(b, a ^ (c & (d ^ a))), wrap_add(0x895cd7be, x[11]))
+    b = wrap_add(c, t << 22 | t >> 10)
+    t = wrap_add(wrap_add(a, d ^ (b & (c ^ d))), wrap_add(0x6b901122, x[12]))
+    a = wrap_add(b, t << 7 | t >> 25)
+    t = wrap_add(wrap_add(d, c ^ (a & (b ^ c))), wrap_add(0xfd987193, x[13]))
+    d = wrap_add(a, t << 12 | t >> 20)
+    t = wrap_add(wrap_add(c, b ^ (d & (a ^ b))), wrap_add(0xa679438e, x[14]))
+    c = wrap_add(d, t << 17 | t >> 15)
+    t = wrap_add(wrap_add(b, a ^ (c & (d ^ a))), wrap_add(0x49b40821, x[15]))
+    b = wrap_add(c, t << 22 | t >> 10)
+    t = wrap_add(wrap_add(a, c ^ (d & (b ^ c))), wrap_add(0xf61e2562, x[1]))
+    a = wrap_add(b, t << 5 | t >> 27)
+    t = wrap_add(wrap_add(d, b ^ (c & (a ^ b))), wrap_add(0xc040b340, x[6]))
+    d = wrap_add(a, t << 9 | t >> 23)
+    t = wrap_add(wrap_add(c, a ^ (b & (d ^ a))), wrap_add(0x265e5a51, x[11]))
+    c = wrap_add(d, t << 14 | t >> 18)
+    t = wrap_add(wrap_add(b, d ^ (a & (c ^ d))), wrap_add(0xe9b6c7aa, x[0]))
+    b = wrap_add(c, t << 20 | t >> 12)
+    t = wrap_add(wrap_add(a, c ^ (d & (b ^ c))), wrap_add(0xd62f105d, x[5]))
+    a = wrap_add(b, t << 5 | t >> 27)
+    t = wrap_add(wrap_add(d, b ^ (c & (a ^ b))), wrap_add(0x02441453, x[10]))
+    d = wrap_add(a, t << 9 | t >> 23)
+    t = wrap_add(wrap_add(c, a ^ (b & (d ^ a))), wrap_add(0xd8a1e681, x[15]))
+    c = wrap_add(d, t << 14 | t >> 18)
+    t = wrap_add(wrap_add(b, d ^ (a & (c ^ d))), wrap_add(0xe7d3fbc8, x[4]))
+    b = wrap_add(c, t << 20 | t >> 12)
+    t = wrap_add(wrap_add(a, c ^ (d & (b ^ c))), wrap_add(0x21e1cde6, x[9]))
+    a = wrap_add(b, t << 5 | t >> 27)
+    t = wrap_add(wrap_add(d, b ^ (c & (a ^ b))), wrap_add(0xc33707d6, x[14]))
+    d = wrap_add(a, t << 9 | t >> 23)
+    t = wrap_add(wrap_add(c, a ^ (b & (d ^ a))), wrap_add(0xf4d50d87, x[3]))
+    c = wrap_add(d, t << 14 | t >> 18)
+    t = wrap_add(wrap_add(b, d ^ (a & (c ^ d))), wrap_add(0x455a14ed, x[8]))
+    b = wrap_add(c, t << 20 | t >> 12)
+    t = wrap_add(wrap_add(a, c ^ (d & (b ^ c))), wrap_add(0xa9e3e905, x[13]))
+    a = wrap_add(b, t << 5 | t >> 27)
+    t = wrap_add(wrap_add(d, b ^ (c & (a ^ b))), wrap_add(0xfcefa3f8, x[2]))
+    d = wrap_add(a, t << 9 | t >> 23)
+    t = wrap_add(wrap_add(c, a ^ (b & (d ^ a))), wrap_add(0x676f02d9, x[7]))
+    c = wrap_add(d, t << 14 | t >> 18)
+    t = wrap_add(wrap_add(b, d ^ (a & (c ^ d))), wrap_add(0x8d2a4c8a, x[12]))
+    b = wrap_add(c, t << 20 | t >> 12)
+    t = wrap_add(wrap_add(a, b ^ c ^ d), wrap_add(0xfffa3942, x[5]))
+    a = wrap_add(b, t << 4 | t >> 28)
+    t = wrap_add(wrap_add(d, a ^ b ^ c), wrap_add(0x8771f681, x[8]))
+    d = wrap_add(a, t << 11 | t >> 21)
+    t = wrap_add(wrap_add(c, d ^ a ^ b), wrap_add(0x6d9d6122, x[11]))
+    c = wrap_add(d, t << 16 | t >> 16)
+    t = wrap_add(wrap_add(b, c ^ d ^ a), wrap_add(0xfde5380c, x[14]))
+    b = wrap_add(c, t << 23 | t >> 9)
+    t = wrap_add(wrap_add(a, b ^ c ^ d), wrap_add(0xa4beea44, x[1]))
+    a = wrap_add(b, t << 4 | t >> 28)
+    t = wrap_add(wrap_add(d, a ^ b ^ c), wrap_add(0x4bdecfa9, x[4]))
+    d = wrap_add(a, t << 11 | t >> 21)
+    t = wrap_add(wrap_add(c, d ^ a ^ b), wrap_add(0xf6bb4b60, x[7]))
+    c = wrap_add(d, t << 16 | t >> 16)
+    t = wrap_add(wrap_add(b, c ^ d ^ a), wrap_add(0xbebfbc70, x[10]))
+    b = wrap_add(c, t << 23 | t >> 9)
+    t = wrap_add(wrap_add(a, b ^ c ^ d), wrap_add(0x289b7ec6, x[13]))
+    a = wrap_add(b, t << 4 | t >> 28)
+    t = wrap_add(wrap_add(d, a ^ b ^ c), wrap_add(0xeaa127fa, x[0]))
+    d = wrap_add(a, t << 11 | t >> 21)
+    t = wrap_add(wrap_add(c, d ^ a ^ b), wrap_add(0xd4ef3085, x[3]))
+    c = wrap_add(d, t << 16 | t >> 16)
+    t = wrap_add(wrap_add(b, c ^ d ^ a), wrap_add(0x04881d05, x[6]))
+    b = wrap_add(c, t << 23 | t >> 9)
+    t = wrap_add(wrap_add(a, b ^ c ^ d), wrap_add(0xd9d4d039, x[9]))
+    a = wrap_add(b, t << 4 | t >> 28)
+    t = wrap_add(wrap_add(d, a ^ b ^ c), wrap_add(0xe6db99e5, x[12]))
+    d = wrap_add(a, t << 11 | t >> 21)
+    t = wrap_add(wrap_add(c, d ^ a ^ b), wrap_add(0x1fa27cf8, x[15]))
+    c = wrap_add(d, t << 16 | t >> 16)
+    t = wrap_add(wrap_add(b, c ^ d ^ a), wrap_add(0xc4ac5665, x[2]))
+    b = wrap_add(c, t << 23 | t >> 9)
+    t = wrap_add(wrap_add(a, c ^ (b | ~d)), wrap_add(0xf4292244, x[0]))
+    a = wrap_add(b, t << 6 | t >> 26)
+    t = wrap_add(wrap_add(d, b ^ (a | ~c)), wrap_add(0x432aff97, x[7]))
+    d = wrap_add(a, t << 10 | t >> 22)
+    t = wrap_add(wrap_add(c, a ^ (d | ~b)), wrap_add(0xab9423a7, x[14]))
+    c = wrap_add(d, t << 15 | t >> 17)
+    t = wrap_add(wrap_add(b, d ^ (c | ~a)), wrap_add(0xfc93a039, x[5]))
+    b = wrap_add(c, t << 21 | t >> 11)
+    t = wrap_add(wrap_add(a, c ^ (b | ~d)), wrap_add(0x655b59c3, x[12]))
+    a = wrap_add(b, t << 6 | t >> 26)
+    t = wrap_add(wrap_add(d, b ^ (a | ~c)), wrap_add(0x8f0ccc92, x[3]))
+    d = wrap_add(a, t << 10 | t >> 22)
+    t = wrap_add(wrap_add(c, a ^ (d | ~b)), wrap_add(0xffeff47d, x[10]))
+    c = wrap_add(d, t << 15 | t >> 17)
+    t = wrap_add(wrap_add(b, d ^ (c | ~a)), wrap_add(0x85845dd1, x[1]))
+    b = wrap_add(c, t << 21 | t >> 11)
+    t = wrap_add(wrap_add(a, c ^ (b | ~d)), wrap_add(0x6fa87e4f, x[8]))
+    a = wrap_add(b, t << 6 | t >> 26)
+    t = wrap_add(wrap_add(d, b ^ (a | ~c)), wrap_add(0xfe2ce6e0, x[15]))
+    d = wrap_add(a, t << 10 | t >> 22)
+    t = wrap_add(wrap_add(c, a ^ (d | ~b)), wrap_add(0xa3014314, x[6]))
+    c = wrap_add(d, t << 15 | t >> 17)
+    t = wrap_add(wrap_add(b, d ^ (c | ~a)), wrap_add(0x4e0811a1, x[13]))
+    b = wrap_add(c, t << 21 | t >> 11)
+    t = wrap_add(wrap_add(a, c ^ (b | ~d)), wrap_add(0xf7537e82, x[4]))
+    a = wrap_add(b, t << 6 | t >> 26)
+    t = wrap_add(wrap_add(d, b ^ (a | ~c)), wrap_add(0xbd3af235, x[11]))
+    d = wrap_add(a, t << 10 | t >> 22)
+    t = wrap_add(wrap_add(c, a ^ (d | ~b)), wrap_add(0x2ad7d2bb, x[2]))
+    c = wrap_add(d, t << 15 | t >> 17)
+    t = wrap_add(wrap_add(b, d ^ (c | ~a)), wrap_add(0xeb86d391, x[9]))
+    b = wrap_add(c, t << 21 | t >> 11)
+    h[0] = wrap_add(h[0], a)
+    h[1] = wrap_add(h[1], b)
+    h[2] = wrap_add(h[2], c)
+    h[3] = wrap_add(h[3], d)
+}
+
+// MD5: broken for security (collisions are easy); for checking old sums.
+fn md5(byte[] m) -> byte[] {
+    unsigned int[] h := [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]
+    unsigned int[] x := [0].repeat(16)
+    for blk in 0..m.len / 64 {
+        md5_block(h, m, blk * 64, x)
+    }
+    tail := pad64(m, true)
+    for at in 0..tail.len / 64 {
+        md5_block(h, tail, at * 64, x)
+    }
+    byte[] out := []
+    for v in h {
+        for q in 0..4 {
+            out.add(byte(v >> (8 * q) & 255))
+        }
+    }
+    return out
+}
+
+priv fn sha1_block(mut unsigned int[] h, byte[] m, int at, mut unsigned int[] w) {
+    for i in 0..16 {
+        j := at + 4 * i
+        w[i] = unsigned int(m[j]) << 24 | unsigned int(m[j + 1]) << 16 | unsigned int(m[j + 2]) << 8 | unsigned int(m[j + 3])
+    }
+    for i in 16..80 {
+        x := w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+        w[i] = x << 1 | x >> 31
+    }
+    a := h[0]
+    b := h[1]
+    c := h[2]
+    d := h[3]
+    e := h[4]
+    for q in 0..4 {
+        i := 0 + 5 * q
+            e = wrap_add(wrap_add(e, a << 5 | a >> 27), wrap_add(d ^ (b & (c ^ d)), wrap_add(0x5A827999, w[i])))
+            b = b << 30 | b >> 2
+            d = wrap_add(wrap_add(d, e << 5 | e >> 27), wrap_add(c ^ (a & (b ^ c)), wrap_add(0x5A827999, w[i + 1])))
+            a = a << 30 | a >> 2
+            c = wrap_add(wrap_add(c, d << 5 | d >> 27), wrap_add(b ^ (e & (a ^ b)), wrap_add(0x5A827999, w[i + 2])))
+            e = e << 30 | e >> 2
+            b = wrap_add(wrap_add(b, c << 5 | c >> 27), wrap_add(a ^ (d & (e ^ a)), wrap_add(0x5A827999, w[i + 3])))
+            d = d << 30 | d >> 2
+            a = wrap_add(wrap_add(a, b << 5 | b >> 27), wrap_add(e ^ (c & (d ^ e)), wrap_add(0x5A827999, w[i + 4])))
+            c = c << 30 | c >> 2
+    }
+    for q in 0..4 {
+        i := 20 + 5 * q
+            e = wrap_add(wrap_add(e, a << 5 | a >> 27), wrap_add(b ^ c ^ d, wrap_add(0x6ED9EBA1, w[i])))
+            b = b << 30 | b >> 2
+            d = wrap_add(wrap_add(d, e << 5 | e >> 27), wrap_add(a ^ b ^ c, wrap_add(0x6ED9EBA1, w[i + 1])))
+            a = a << 30 | a >> 2
+            c = wrap_add(wrap_add(c, d << 5 | d >> 27), wrap_add(e ^ a ^ b, wrap_add(0x6ED9EBA1, w[i + 2])))
+            e = e << 30 | e >> 2
+            b = wrap_add(wrap_add(b, c << 5 | c >> 27), wrap_add(d ^ e ^ a, wrap_add(0x6ED9EBA1, w[i + 3])))
+            d = d << 30 | d >> 2
+            a = wrap_add(wrap_add(a, b << 5 | b >> 27), wrap_add(c ^ d ^ e, wrap_add(0x6ED9EBA1, w[i + 4])))
+            c = c << 30 | c >> 2
+    }
+    for q in 0..4 {
+        i := 40 + 5 * q
+            e = wrap_add(wrap_add(e, a << 5 | a >> 27), wrap_add((b & c) | (d & (b | c)), wrap_add(0x8F1BBCDC, w[i])))
+            b = b << 30 | b >> 2
+            d = wrap_add(wrap_add(d, e << 5 | e >> 27), wrap_add((a & b) | (c & (a | b)), wrap_add(0x8F1BBCDC, w[i + 1])))
+            a = a << 30 | a >> 2
+            c = wrap_add(wrap_add(c, d << 5 | d >> 27), wrap_add((e & a) | (b & (e | a)), wrap_add(0x8F1BBCDC, w[i + 2])))
+            e = e << 30 | e >> 2
+            b = wrap_add(wrap_add(b, c << 5 | c >> 27), wrap_add((d & e) | (a & (d | e)), wrap_add(0x8F1BBCDC, w[i + 3])))
+            d = d << 30 | d >> 2
+            a = wrap_add(wrap_add(a, b << 5 | b >> 27), wrap_add((c & d) | (e & (c | d)), wrap_add(0x8F1BBCDC, w[i + 4])))
+            c = c << 30 | c >> 2
+    }
+    for q in 0..4 {
+        i := 60 + 5 * q
+            e = wrap_add(wrap_add(e, a << 5 | a >> 27), wrap_add(b ^ c ^ d, wrap_add(0xCA62C1D6, w[i])))
+            b = b << 30 | b >> 2
+            d = wrap_add(wrap_add(d, e << 5 | e >> 27), wrap_add(a ^ b ^ c, wrap_add(0xCA62C1D6, w[i + 1])))
+            a = a << 30 | a >> 2
+            c = wrap_add(wrap_add(c, d << 5 | d >> 27), wrap_add(e ^ a ^ b, wrap_add(0xCA62C1D6, w[i + 2])))
+            e = e << 30 | e >> 2
+            b = wrap_add(wrap_add(b, c << 5 | c >> 27), wrap_add(d ^ e ^ a, wrap_add(0xCA62C1D6, w[i + 3])))
+            d = d << 30 | d >> 2
+            a = wrap_add(wrap_add(a, b << 5 | b >> 27), wrap_add(c ^ d ^ e, wrap_add(0xCA62C1D6, w[i + 4])))
+            c = c << 30 | c >> 2
+    }
+    h[0] = wrap_add(h[0], a)
+    h[1] = wrap_add(h[1], b)
+    h[2] = wrap_add(h[2], c)
+    h[3] = wrap_add(h[3], d)
+    h[4] = wrap_add(h[4], e)
+}
+
+// SHA-1: broken for security too; for checking old sums (and git's names).
+fn sha1(byte[] m) -> byte[] {
+    unsigned int[] h := [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    unsigned int[] w := [0].repeat(80)
+    for blk in 0..m.len / 64 {
+        sha1_block(h, m, blk * 64, w)
+    }
+    tail := pad64(m, false)
+    for at in 0..tail.len / 64 {
+        sha1_block(h, tail, at * 64, w)
+    }
+    byte[] out := []
+    for v in h {
+        for q in 0..4 {
+            out.add(byte(v >> (24 - 8 * q) & 255))
+        }
+    }
+    return out
+}
+
+// Any of the hashes by name: "md5", "sha1", "sha224", "sha256", "sha384",
+// "sha512". Another name stops the program.
+fn digest(string name, byte[] m) -> byte[] {
+    switch name {
+        case "md5": return md5(m)
+        case "sha1": return sha1(m)
+        case "sha224": return sha224(m)
+        case "sha256": return sha256(m)
+        case "sha384": return sha384(m)
+        case "sha512": return sha512(m)
+        default: fail("there's no hash called {name}: md5, sha1, sha224, sha256, sha384 or sha512")
+    }
+    return m
+}
+
+// A string's hash, as hex: digest_text("sha256", "hello").
+fn digest_text(string name, string s) -> string {
+    return bytes_hex(digest(name, to_bytes(s)))
+}
+
+// A file's hash, as hex: digest_file("sha256", "setup.exe") is what
+// sha256sum prints for it.
+fn digest_file(string name, string path) -> string {
+    return bytes_hex(digest(name, read_bytes(path)))
+}
+
+// ---------- keyed hashes and keys ----------
+
+// HMAC: a hash only someone with the key can make. bits: 224, 256, 384
+// or 512 (the SHA-2 used).
+fn hmac(int bits, byte[] key, byte[] m) -> byte[] {
+    inner, outer := hmac_states(bits, key)
+    inner.add(m)
+    outer.add(inner.finish())
+    return outer.finish()
+}
+
+// The hashes with the key's two pads already in: what HMAC starts each
+// message from (pbkdf2 uses them again and again)
+priv fn hmac_states(int bits, byte[] key) -> (Sha2, Sha2) {
+    inner := sha2_new(bits)
+    outer := sha2_new(bits)
+    size := inner.block_size()
+    k := key
+    if k.len > size {
+        k = sha(bits, k)
+    }
+    byte[] ipad := []
+    byte[] opad := []
+    for i in 0..size {
+        unsigned int v := 0
+        if i < k.len {
+            v = unsigned int(k[i])
+        }
+        ipad.add(byte(v ^ 0x36))
+        opad.add(byte(v ^ 0x5c))
+    }
+    inner.add(ipad)
+    outer.add(opad)
+    return inner, outer
+}
+
+priv fn hmac_old(string name, byte[] key, byte[] m) -> byte[] {
+    k := key
+    if k.len > 64 {
+        k = digest(name, k)
+    }
+    byte[] inner := []
+    byte[] outer := []
+    for i in 0..64 {
+        unsigned int v := 0
+        if i < k.len {
+            v = unsigned int(k[i])
+        }
+        inner.add(byte(v ^ 0x36))
+        outer.add(byte(v ^ 0x5c))
+    }
+    inner.extend(m)
+    outer.extend(digest(name, inner))
+    return digest(name, outer)
+}
+
+fn hmac_sha1(byte[] key, byte[] m) -> byte[] {
+    return hmac_old("sha1", key, m)
+}
+
+fn hmac_md5(byte[] key, byte[] m) -> byte[] {
+    return hmac_old("md5", key, m)
+}
+
+// HKDF (RFC 5869): a key from some secret, then as many bytes from that
+// key as needed.
+fn hkdf_extract(int bits, byte[] salt, byte[] secret) -> byte[] {
+    return hmac(bits, salt, secret)
+}
+
+fn hkdf_expand(int bits, byte[] key, byte[] info, int n) -> byte[] {
+    byte[] out := []
+    byte[] last := []
+    counter := 1
+    while out.len < n {
+        m := last
+        m.extend(info)
+        m.add(byte(counter))
+        last = hmac(bits, key, m)
+        out.extend(last)
+        counter += 1
+    }
+    return out.slice(0, n)
+}
+
+// PBKDF2 (RFC 8018) with HMAC-SHA-2: n bytes of key from a password, made
+// slow on purpose by `rounds` (100000 or more for passwords kept on disk).
+fn pbkdf2(int bits, byte[] password, byte[] salt, int rounds, int n) -> byte[] {
+    inner, outer := hmac_states(bits, password)
+    byte[] out := []
+    part := 1
+    while out.len < n {
+        first := salt
+        for q in 0..4 {
+            first.add(byte(part >> (24 - 8 * q) & 255))
+        }
+        a := inner
+        a.add(first)
+        b := outer
+        b.add(a.finish())
+        u := b.finish()
+        t := u
+        for r in 1..rounds {
+            a = inner
+            a.add(u)
+            b = outer
+            b.add(a.finish())
+            u = b.finish()
+            for i in 0..t.len {
+                t[i] = t[i] ^ u[i]
+            }
+        }
+        out.extend(t)
+        part += 1
+    }
+    return out.slice(0, n)
+}
+
+// ---------- bytes as text ----------
+
+// Bytes as text in hexadecimal, and back (anything that isn't hex is
+// skipped).
+fn bytes_hex(byte[] b) -> string {
+    digits := to_bytes("0123456789abcdef")
+    byte[] out := []
+    for v in b {
+        out.add(digits[int(v >> 4)])
+        out.add(digits[int(v & 15)])
+    }
+    return from_bytes(out)
+}
+
+fn hex_bytes(string s) -> byte[] {
+    byte[] out := []
+    have := false
+    last := 0
+    for c in to_bytes(s) {
+        v := -1
+        if c >= 48 and c <= 57 {
+            v = c - 48
+        } else if c >= 97 and c <= 102 {
+            v = c - 87
+        } else if c >= 65 and c <= 70 {
+            v = c - 55
+        }
+        if v < 0 {
+            continue
+        }
+        if have {
+            out.add(byte(last * 16 + v))
+            have = false
+        } else {
+            last = v
+            have = true
+        }
+    }
+    return out
+}
+
+// Bytes as base64 text (with = at the end), and back (what isn't base64
+// is skipped, so lines and spaces don't matter).
+fn base64(byte[] b) -> string {
+    abc := to_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    byte[] out := []
+    i := 0
+    while i + 3 <= b.len {
+        v := int(b[i]) << 16 | int(b[i + 1]) << 8 | int(b[i + 2])
+        out.add(abc[v >> 18])
+        out.add(abc[v >> 12 & 63])
+        out.add(abc[v >> 6 & 63])
+        out.add(abc[v & 63])
+        i += 3
+    }
+    left := b.len - i
+    if left == 1 {
+        v := int(b[i]) << 16
+        out.add(abc[v >> 18])
+        out.add(abc[v >> 12 & 63])
+        out.add(61)
+        out.add(61)
+    } else if left == 2 {
+        v := int(b[i]) << 16 | int(b[i + 1]) << 8
+        out.add(abc[v >> 18])
+        out.add(abc[v >> 12 & 63])
+        out.add(abc[v >> 6 & 63])
+        out.add(61)
+    }
+    return from_bytes(out)
+}
+
+fn unbase64(string s) -> byte[] {
+    byte[] out := []
+    v := 0
+    have := 0
+    for c in to_bytes(s) {
+        d := -1
+        if c >= 65 and c <= 90 {
+            d = c - 65
+        } else if c >= 97 and c <= 122 {
+            d = c - 71
+        } else if c >= 48 and c <= 57 {
+            d = c + 4
+        } else if c == 43 or c == 45 {
+            d = 62
+        } else if c == 47 or c == 95 {
+            d = 63
+        }
+        if d < 0 {
+            continue
+        }
+        v = (v << 6 | d) & 0xFFFFFF
+        have += 6
+        if have >= 8 {
+            have -= 8
+            out.add(byte(v >> have & 255))
+        }
+    }
+    return out
+}
+
+// Equal bytes, compared in the same time whatever they hold: for tags
+// and password hashes, where quitting at the first difference would tell
+// someone timing it how much they got right.
+fn same_bytes(byte[] a, byte[] b) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    diff := 0
+    for i in 0..a.len {
+        diff = diff | int(a[i] ^ b[i])
+    }
+    return diff == 0
+}

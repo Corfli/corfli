@@ -1,0 +1,332 @@
+// What code can do to a variable: whether a loop's body can change how
+// long a list is (or move its items).
+include ir.cfl
+
+// Does `e` read or write variable `key` anywhere inside?
+fn mentions(TExpr e, int key) -> bool {
+    switch e.kind {
+        case Load(p): return ref_key(place_var(p)) == key
+        case Take(p): return ref_key(place_var(p)) == key
+        case TakeField(p, sid, i): return ref_key(place_var(p)) == key
+        case Address(p): return ref_key(place_var(p)) == key
+        case TaskDone(p): return ref_key(place_var(p)) == key
+        case Await(p): return ref_key(place_var(p)) == key
+        case AwaitAll(p): return ref_key(place_var(p)) == key
+        case Call(f, args): return args_mention(args, key)
+        case Spawn(f, args): return args_mention(args, key)
+        case Thread(f, args): return args_mention(args, key)
+        case Wait(a, how): return mentions(a, key)
+        case Key(a): return mentions(a, key)
+        case Input(prompt, has_place, place, secret):
+            return pieces_mention(prompt, key) or (has_place and ref_key(place_var(place)) == key)
+        case ListPop(s): return slot_mentions(s, key)
+        case ListRemove(s, i): return slot_mentions(s, key) or mentions(i, key)
+        case Unary(op, a): return mentions(a, key)
+        case Cast(a): return mentions(a, key)
+        case StrLen(a): return mentions(a, key)
+        case OptValue(a): return mentions(a, key)
+        case Exit(a): return mentions(a, key)
+        case ListLen(a): return mentions(a, key)
+        case Field(a, i): return mentions(a, key)
+        case Parse(a): return mentions(a, key)
+        case Binary(op, a, b): return mentions(a, key) or mentions(b, key)
+        case StrEq(a, b): return mentions(a, key) or mentions(b, key)
+        case StrAt(a, b): return mentions(a, key) or mentions(b, key)
+        case StrDecode(a, b): return mentions(a, key) or mentions(b, key)
+        case StrNext(a, b): return mentions(a, key) or mentions(b, key)
+        case OptOr(a, b): return mentions(a, key) or mentions(b, key)
+        case RandRange(a, b): return mentions(a, key) or mentions(b, key)
+        case Index(a, b): return mentions(a, key) or mentions(b, key)
+        case Method(m, xs): return any_mentions(xs, key)
+        case File(op, xs): return any_mentions(xs, key)
+        case ListLit(xs): return any_mentions(xs, key)
+        case StructNew(id, xs): return any_mentions(xs, key)
+        case Concat(ps): return pieces_mention(ps, key)
+        default: return false
+    }
+}
+
+fn any_mentions(TExpr[] xs, int key) -> bool {
+    for x in xs {
+        if mentions(x, key) {
+            return true
+        }
+    }
+    return false
+}
+
+fn args_mention(TArg[] args, int key) -> bool {
+    for a in args {
+        switch a {
+            case Val(v):
+                if mentions(v, key) {
+                    return true
+                }
+            case Ref(p, sp):
+                if ref_key(place_var(p)) == key {
+                    return true
+                }
+        }
+    }
+    return false
+}
+
+fn pieces_mention(Piece[] ps, int key) -> bool {
+    for p in ps {
+        switch p {
+            case Value(v):
+                if mentions(v, key) {
+                    return true
+                }
+            default:
+        }
+    }
+    return false
+}
+
+fn slot_mentions(Slot s, int key) -> bool {
+    if ref_key(place_var(s.root)) == key {
+        return true
+    }
+    for st in s.path {
+        switch st {
+            case ItemStep(i):
+                if mentions(i, key) {
+                    return true
+                }
+            default:
+        }
+    }
+    return false
+}
+
+struct Resize {
+    int key
+    bool shared
+    bool found
+    // items replaced or moved count too
+    bool moves
+}
+
+fn Resize.whole(mut self, int.long p) {
+    if ref_key(place_var(p)) == self.key {
+        self.found = true
+    }
+}
+
+fn Resize.slot(mut self, Slot s, bool resizing) {
+    if resizing and s.path.len == 0 and ref_key(place_var(s.root)) == self.key {
+        self.found = true
+    }
+    for st in s.path {
+        switch st {
+            case ItemStep(i): self.expr(i)
+            default:
+        }
+    }
+}
+
+fn Resize.pieces(mut self, Piece[] ps) {
+    for p in ps {
+        switch p {
+            case Value(v): self.expr(v)
+            default:
+        }
+    }
+}
+
+fn Resize.exprs(mut self, TExpr[] xs) {
+    for x in xs {
+        self.expr(x)
+    }
+}
+
+fn Resize.stmts(mut self, TStmt[] ss) {
+    for s in ss {
+        if self.found {
+            return
+        }
+        self.stmt(s)
+    }
+}
+
+fn Resize.stmt(mut self, TStmt s) {
+    switch s {
+        case Decl(r, e):
+            if ref_key(r) == self.key {
+                self.found = true
+            }
+            self.expr(e)
+        case Replace(r, e):
+            if ref_key(r) == self.key {
+                self.found = true
+            }
+            self.expr(e)
+        case Assign(p, e, sp):
+            self.whole(p)
+            self.expr(e)
+        case OpAssign(p, op, e, sp):
+            self.whole(p)
+            self.expr(e)
+        case IncDec(p, inc, sp): self.whole(p)
+        case Do(e): self.expr(e)
+        case ReturnStmt(e):
+            if e != none {
+                self.expr(e.value)
+            }
+        case IfStmt(arms, els):
+            for a in arms {
+                self.expr(a.cond)
+                self.stmts(a.body)
+            }
+            self.stmts(els.stmts)
+        case WhileStmt(c, b):
+            self.expr(c)
+            self.stmts(b)
+        case ForStmt(loop):
+            self.expr(loop.start)
+            self.expr(loop.end)
+            self.stmts(loop.body)
+        case SwitchStmt(subject, cases, dflt):
+            if subject != none {
+                self.expr(subject.value)
+            }
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e): self.expr(e)
+                        default:
+                    }
+                }
+                self.stmts(c.body)
+            }
+            self.stmts(dflt.stmts)
+        case Destroy(r, ty, sp):
+            if ref_key(r) == self.key {
+                self.found = true
+            }
+        case Print(ps): self.pieces(ps)
+        case Assert(c, ps):
+            self.expr(c)
+            self.pieces(ps)
+        case SetField(at, op, value, sp):
+            self.expr(value)
+            if self.moves and at.path.len == 1 and ref_key(place_var(at.root)) == self.key {
+                self.found = true
+            }
+            self.slot(at, false)
+        case ListAdd(at, value):
+            self.expr(value)
+            self.slot(at, true)
+        case ListClear(at): self.slot(at, true)
+        case ListInsert(at, index, value, sp):
+            self.expr(index)
+            self.expr(value)
+            self.slot(at, true)
+        default:
+    }
+}
+
+fn Resize.args(mut self, TArg[] args) {
+    if self.shared {
+        self.found = true
+    }
+    for a in args {
+        switch a {
+            case Val(v): self.expr(v)
+            case Ref(p, sp): self.whole(p)
+        }
+    }
+}
+
+fn Resize.expr(mut self, TExpr e) {
+    switch e.kind {
+        case Call(f, args): self.args(args)
+        case Spawn(f, args): self.args(args)
+        case Thread(f, args): self.args(args)
+        case Await(p):
+            if self.shared {
+                self.found = true
+            }
+        case Wait(a, how):
+            if self.shared {
+                self.found = true
+            }
+            self.expr(a)
+        case Key(a):
+            if self.shared {
+                self.found = true
+            }
+            self.expr(a)
+        case Input(prompt, has_place, place, secret):
+            self.pieces(prompt)
+            if has_place {
+                self.whole(place)
+            }
+        case ListPop(s): self.slot(s, true)
+        case ListRemove(s, i):
+            self.slot(s, true)
+            self.expr(i)
+        case Unary(op, a): self.expr(a)
+        case Cast(a): self.expr(a)
+        case StrLen(a): self.expr(a)
+        case OptValue(a): self.expr(a)
+        case Exit(a): self.expr(a)
+        case ListLen(a): self.expr(a)
+        case Field(a, i): self.expr(a)
+        case Parse(a): self.expr(a)
+        case Binary(op, a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrEq(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrAt(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrDecode(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrNext(a, b):
+            self.expr(a)
+            self.expr(b)
+        case OptOr(a, b):
+            self.expr(a)
+            self.expr(b)
+        case RandRange(a, b):
+            self.expr(a)
+            self.expr(b)
+        case Index(a, b):
+            self.expr(a)
+            self.expr(b)
+        case Method(m, xs):
+            reorders := m.which == M.Sort or m.which == M.SortS or m.which == M.SortF or m.which == M.SortBy or m.which == M.Reverse or m.which == M.Shuffle
+            if self.moves and reorders and xs.len > 0 and mentions(xs[0], self.key) {
+                self.found = true
+            }
+            self.exprs(xs)
+        case File(op, xs): self.exprs(xs)
+        case ListLit(xs): self.exprs(xs)
+        case StructNew(id, xs): self.exprs(xs)
+        case Concat(ps): self.pieces(ps)
+        default:
+    }
+}
+
+// Can the loop body `body` change how long list `key` is? Adding to it
+// or taking out of it, or handing it to a mut parameter does. A list
+// others can reach (`shared`: a global, a mut parameter) also can in any
+// call or wait.
+fn resizes(TStmt[] body, int key, bool shared) -> bool {
+    r := Resize(key = key, shared = shared)
+    r.stmts(body)
+    return r.found
+}
+
+// Like `resizes`, and also true if an item can be replaced or moved:
+// `xs[i] = ...`, or sorting, reversing or shuffling xs.
+fn moves_items(TStmt[] body, int key, bool shared) -> bool {
+    r := Resize(key = key, shared = shared, moves = true)
+    r.stmts(body)
+    return r.found
+}

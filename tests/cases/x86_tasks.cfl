@@ -1,0 +1,51 @@
+// many tasks waking in a set order, passing 64-bit values and doubles through awaits
+int.long shared := 0
+string order := ""
+async fn step(int id, int ms, int.long v, double d) -> int.long {
+    wait(ms)
+    shared = wrap_add(shared, v)
+    order += "{id} "
+    wait(1)
+    int.long back := v / 3 + int.long(d * 1000)
+    return back
+}
+async fn group(int base) -> string {
+    a := step(base, 30, 9223372036854775807, -1.5)
+    b := step(base + 1, 10, -9223372036854775807, 2.25)
+    c := step(base + 2, 20, 4294967296, 1e-3)
+    x := await a
+    y := await b
+    z := await c
+    return "{x} {y} {z}"
+}
+g1 := group(0)
+g2 := group(10)
+wait(5)
+print(g1.done, g2.done)
+print(await g2)
+print(await g1)
+print(shared, order)
+async fn counter(int n) -> int.long {
+    int.long t := 0
+    for i in 0..n {
+        t += int.long(i) * 4294967296
+        if i % 10 == 0 {
+            wait(0)
+        }
+    }
+    return t
+}
+c1 := counter(100)
+c2 := counter(50)
+c3 := counter(1)
+print(await c3, await c2, await c1)
+start := clock()
+async fn sleeper(int ms) -> int.long {
+    wait(ms)
+    return clock()
+}
+s1 := sleeper(40)
+s2 := sleeper(20)
+t2 := await s2
+t1 := await s1
+print(t1 > t2, t2 - start >= 20000000, t1 - start >= 40000000, t1 - start < 5000000000)

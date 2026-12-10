@@ -1,0 +1,12 @@
+int[] xs := []
+for i in 0..200000 {
+    xs.add((i * 31) % 1000)
+}
+int.long total := 0
+for r in 0..30 {
+    ys := xs.slice(1000, 150000)
+    zs := xs.sorted()
+    total += ys.len + zs[100] + xs.count(7)
+    if xs == ys { total += 1 }
+}
+print(total)

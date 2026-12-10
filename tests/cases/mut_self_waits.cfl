@@ -1,0 +1,18 @@
+struct C { int n; string s }
+fn C.go(mut self, bool sleep) -> int {
+    if sleep {
+        wait(1)
+    }
+    self.n = 5
+    self.s = "set"
+    return 1
+}
+async fn f(int x) -> int {
+    wait(1)
+    return x
+}
+t := f(1)
+print(await t)
+c := C()
+r := c.go(false)
+print(r, c.n, c.s)

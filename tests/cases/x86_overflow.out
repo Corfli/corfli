@@ -1,0 +1,115 @@
+ f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/ft t/t/t t/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt
+-9223372036854775808 12345 -1
+ f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt t/t/t/tt t/t/t t/t/t/tt f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt
+-9223372036854775807 9223372036854775807 -1
+ f/f/t/tt f/f/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/t/f/tt
+-4294967296 4294967296 -1
+ f/f/t/tt f/f/t/tt f/t/t/tt f/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/t/f/tt
+-3037000500 3037000500 -1
+ f/f/t/tt f/f/t/tt f/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt f/t/t/tt f/t/t/tt f/t/f/tt
+-3037000499 3037000499 9223372030926249001
+ f/f/t/tt f/f/t/tt f/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt f/t/f/tt
+-2147483648 2147483648 4611686018427387904
+ f/f/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt
+-1 1 1
+ t/t/f/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt
+0 0 0
+ t/t/f/tt t/t/f/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/f/t/tt
+1 -1 1
+ f/t/f/tt f/t/f/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt f/f/t/tt
+2 -2 4
+ f/t/f/tt f/t/f/tt f/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt f/t/t/tt f/t/t/tt f/f/t/tt
+3037000499 -3037000499 9223372030926249001
+ f/t/f/tt f/t/f/tt f/t/t/tt f/t/t/tt t/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt t/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/f/t/tt
+3037000500 -3037000500 -1
+ f/t/f/tt f/t/f/tt f/t/t/tt f/t/t/tt f/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/f/t/tt
+4294967295 -4294967295 -1
+ f/t/f/tt f/t/f/tt f/t/t/tt f/t/t/tt f/t/t/tt t/t/t/tt t/t/t/tt t/t/t t/t/t/tt t/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/t/t/tt f/f/t/tt
+4294967296 -4294967296 -1
+ f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt f/t/f/tt t/t/f/tt t/t/t t/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt f/f/t/tt
+9223372036854775807 -9223372036854775807 -1
+the result doesn't fit in int.long (-9223372036854775808 to 9223372036854775807)
+ 7 7 7 7 0 -2147483648 7 7 7 7
+ 7 7 2147441940 46341 0 -46341 -2147441940 7 7 7
+ 7 2147441940 2147395600 46340 0 -46340 -2147395600 -2147441940 7 7
+ 7 46341 46340 1 0 -1 -46340 -46341 -65536 -2147483647
+ 0 0 0 0 0 0 0 0 0 0
+ -2147483648 -46341 -46340 -1 0 1 46340 46341 65536 2147483647
+ 7 -2147441940 -2147395600 -46340 0 46340 2147395600 2147441940 7 7
+ 7 7 -2147441940 -46341 0 46341 2147441940 7 7 7
+ 7 7 7 -65536 0 65536 7 7 7 7
+ 7 7 7 -2147483647 0 2147483647 7 7 7 7
+ fft fft fft fft fft fft tft ttt
+ fff fft ftt ftt ftt ftt ttt ttt
+ fff ftf ftt ttt ftf ttt ttt ttt
+ fff ftf ttf ttt ttf ttt ttt ttt
+ fff ftf ftt ttt ftt ttt ttt ttt
+ fff ftf ttf ttf ttf ttt ttt ttt
+ tff ttf ttf ttf ttf ttf ttt ttt
+ ttf ttf ttf ttf ttf ttf ttf ttt
+0 3 -3
+1 6 -6
+2 12 -12
+3 24 -24
+4 48 -48
+5 96 -96
+6 192 -192
+7 384 -384
+8 768 -768
+9 1536 -1536
+10 3072 -3072
+11 6144 -6144
+12 12288 -12288
+13 24576 -24576
+14 49152 -49152
+15 98304 -98304
+16 196608 -196608
+17 393216 -393216
+18 786432 -786432
+19 1572864 -1572864
+20 3145728 -3145728
+21 6291456 -6291456
+22 12582912 -12582912
+23 25165824 -25165824
+24 50331648 -50331648
+25 100663296 -100663296
+26 201326592 -201326592
+27 402653184 -402653184
+28 805306368 -805306368
+29 1610612736 -1610612736
+30 3221225472 -3221225472
+31 6442450944 -6442450944
+32 12884901888 -12884901888
+33 25769803776 -25769803776
+34 51539607552 -51539607552
+35 103079215104 -103079215104
+36 206158430208 -206158430208
+37 412316860416 -412316860416
+38 824633720832 -824633720832
+39 1649267441664 -1649267441664
+40 3298534883328 -3298534883328
+41 6597069766656 -6597069766656
+42 13194139533312 -13194139533312
+43 26388279066624 -26388279066624
+44 52776558133248 -52776558133248
+45 105553116266496 -105553116266496
+46 211106232532992 -211106232532992
+47 422212465065984 -422212465065984
+48 844424930131968 -844424930131968
+49 1688849860263936 -1688849860263936
+50 3377699720527872 -3377699720527872
+51 6755399441055744 -6755399441055744
+52 13510798882111488 -13510798882111488
+53 27021597764222976 -27021597764222976
+54 54043195528445952 -54043195528445952
+55 108086391056891904 -108086391056891904
+56 216172782113783808 -216172782113783808
+57 432345564227567616 -432345564227567616
+58 864691128455135232 -864691128455135232
+59 1729382256910270464 -1729382256910270464
+60 3458764513820540928 -3458764513820540928
+61 6917529027641081856 -6917529027641081856
+62 -4611686018427387904 4611686018427387904
+63 -9223372036854775808 -9223372036854775808
+the result doesn't fit in unsigned int.long (0 to 18446744073709551615)
+9223372030926249001

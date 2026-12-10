@@ -1,0 +1,39 @@
+// a list or struct parameter replaced with := in an inner block that
+// didn't run, then changed in place: the caller's value stays as it was
+struct P {
+    string name
+    int[] xs
+}
+
+fn field_after(P p, bool b) -> int {
+    if b {
+        p := P(name = "z")
+    }
+    p.xs.add(1)
+    p.name += "?"
+    return p.xs.len
+}
+
+fn list_after(int[] xs, bool b) -> int {
+    if b {
+        xs := [0]
+    }
+    xs.add(1)
+    xs[0] = 42
+    return xs.len
+}
+
+fn str_after(string s, bool b) -> string {
+    if b {
+        s := "new"
+    }
+    s += "!"
+    return s
+}
+
+pp := P(name = "pp", xs = [3])
+print(field_after(pp, true), field_after(pp, false), pp.xs, pp.name)
+l := [5, 6]
+print(list_after(l, true), list_after(l, false), l)
+s := "str" + "{1}"
+print(str_after(s, true), str_after(s, false), s)

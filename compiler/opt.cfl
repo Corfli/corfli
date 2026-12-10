@@ -1,0 +1,916 @@
+// The optimizer, part 1 (opt.rs): helpers, constant folding, division by
+// constants, forwarding loads, simplify.
+include lir.cfl
+include wide.cfl
+
+// ---------- 64-bit arithmetic as the machine does it ----------
+
+// The same 64 bits read as unsigned.
+fn u64_of(int.long x) -> unsigned int.long {
+    return wrap_add(wrap_mul(unsigned int.long((x >> 1) & 0x7FFFFFFFFFFFFFFF), 2), unsigned int.long(x & 1))
+}
+
+// The high 64 bits of the 128-bit product, unsigned.
+fn mulhi_u(unsigned int.long a, unsigned int.long b) -> unsigned int.long {
+    al := a & 0xFFFFFFFF
+    ah := a >> 32
+    bl := b & 0xFFFFFFFF
+    bh := b >> 32
+    p0 := al * bl
+    p1 := al * bh
+    p2 := ah * bl
+    p3 := ah * bh
+    mid := (p0 >> 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF)
+    return p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+}
+
+fn mulhi_s(int.long a, int.long b) -> int.long {
+    h := mulhi_u(u64_of(a), u64_of(b))
+    if a < 0 {
+        h = wrap_sub(h, u64_of(b))
+    }
+    if b < 0 {
+        h = wrap_sub(h, u64_of(a))
+    }
+    return i64_of(h)
+}
+
+fn sext32(int.long x) -> int.long {
+    return (x << 32) >> 32
+}
+
+fn shr_u(int.long a, int s) -> int.long {
+    return i64_of(u64_of(a) >> s)
+}
+
+fn f64_of(int.long bits) -> double {
+    return bits_float(u64_of(bits))
+}
+
+fn bits_of(double x) -> int.long {
+    return i64_of(float_bits(x))
+}
+
+// A double cut toward zero as Rust's `as` does it: NaN is 0, and past the
+// ends it stops at them.
+fn f2i_sat(double x) -> int.long {
+    if x != x {
+        return 0
+    }
+    if x >= 9223372036854775808.0 {
+        return 9223372036854775807
+    }
+    if x <= -9223372036854775808.0 {
+        return -9223372036854775807 - 1
+    }
+    return int.long(x)
+}
+
+fn ror64(int.long a, int s) -> int.long {
+    k := s & 63
+    if k == 0 {
+        return a
+    }
+    u := u64_of(a)
+    return i64_of(u >> k | u << (64 - k))
+}
+
+fn ror32(int.long a, int s) -> int.long {
+    k := s & 31
+    u := u64_of(a) & 0xFFFFFFFF
+    if k == 0 {
+        return i64_of(u)
+    }
+    return i64_of((u >> k | u << (32 - k)) & 0xFFFFFFFF)
+}
+
+const I64_MIN := -9223372036854775807 - 1
+
+// ---------- constant folding ----------
+
+// (ok, the value) of a op b, as the machine works it out.
+fn eval2(int op, int.long a, int.long b) -> (bool, int.long) {
+    s := int(b & 63)
+    if op == OP_FADD {
+        return true, bits_of(f64_of(a) + f64_of(b))
+    }
+    if op == OP_FSUB {
+        return true, bits_of(f64_of(a) - f64_of(b))
+    }
+    if op == OP_FMUL {
+        return true, bits_of(f64_of(a) * f64_of(b))
+    }
+    if op == OP_FDIV {
+        return true, bits_of(f64_of(a) / f64_of(b))
+    }
+    if op == OP_ADD {
+        return true, wrap_add(a, b)
+    }
+    if op == OP_SUB {
+        return true, wrap_sub(a, b)
+    }
+    if op == OP_MUL {
+        return true, wrap_mul(a, b)
+    }
+    if op == OP_AND {
+        return true, a & b
+    }
+    if op == OP_OR {
+        return true, a | b
+    }
+    if op == OP_XOR {
+        return true, a ^ b
+    }
+    if op == OP_SHL {
+        return true, a << s
+    }
+    if op == OP_SHR {
+        return true, shr_u(a, s)
+    }
+    if op == OP_SAR {
+        return true, a >> s
+    }
+    if op == OP_ROR {
+        return true, ror64(a, int(b & 63))
+    }
+    if op == OP_ROR32 {
+        return true, ror32(a, int(b & 31))
+    }
+    if op == OP_SDIV or op == OP_SREM {
+        if b == 0 or (a == I64_MIN and b == -1) {
+            return false, 0
+        }
+        if op == OP_SDIV {
+            return true, a / b
+        }
+        return true, a % b
+    }
+    if op == OP_UDIV or op == OP_UREM {
+        if b == 0 {
+            return false, 0
+        }
+        if op == OP_UDIV {
+            return true, i64_of(u64_of(a) / u64_of(b))
+        }
+        return true, i64_of(u64_of(a) % u64_of(b))
+    }
+    if op == OP_MULHIS {
+        return true, mulhi_s(a, b)
+    }
+    if op == OP_MULHIU {
+        return true, i64_of(mulhi_u(u64_of(a), u64_of(b)))
+    }
+    if op == OP_SDIV32 or op == OP_SREM32 {
+        x := sext32(a)
+        y := sext32(b)
+        if y == 0 or (x == -2147483648 and y == -1) {
+            return false, 0
+        }
+        if op == OP_SDIV32 {
+            return true, x / y
+        }
+        return true, x % y
+    }
+    // udiv32, urem32
+    x := a & 0xFFFFFFFF
+    y := b & 0xFFFFFFFF
+    if y == 0 {
+        return false, 0
+    }
+    if op == OP_UDIV32 {
+        return true, x / y
+    }
+    return true, x % y
+}
+
+fn eval1(int op, int.long a) -> int.long {
+    if op == U_NEG {
+        return wrap_sub(0, a)
+    }
+    if op == U_NOT {
+        return ~a
+    }
+    if op == U_SX16 {
+        return (a << 48) >> 48
+    }
+    if op == U_SX32 {
+        return sext32(a)
+    }
+    if op == U_ZX8 {
+        return a & 255
+    }
+    if op == U_ZX16 {
+        return a & 65535
+    }
+    if op == U_ZX32 {
+        return a & 0xFFFFFFFF
+    }
+    if op == U_I2F {
+        return bits_of(double(a))
+    }
+    if op == U_F2I {
+        return f2i_sat(f64_of(a))
+    }
+    return bits_of(sqrt(f64_of(a)))
+}
+
+fn eval_cc(int cc, int.long a, int.long b) -> bool {
+    ua := u64_of(a)
+    ub := u64_of(b)
+    if cc == CC_E {
+        return a == b
+    }
+    if cc == CC_NE {
+        return a != b
+    }
+    if cc == CC_L {
+        return a < b
+    }
+    if cc == CC_LE {
+        return a <= b
+    }
+    if cc == CC_G {
+        return a > b
+    }
+    if cc == CC_GE {
+        return a >= b
+    }
+    if cc == CC_B {
+        return ua < ub
+    }
+    if cc == CC_BE {
+        return ua <= ub
+    }
+    if cc == CC_A {
+        return ua > ub
+    }
+    if cc == CC_AE {
+        return ua >= ub
+    }
+    return false
+}
+
+fn invert(int c) -> int {
+    if c == CC_E {
+        return CC_NE
+    }
+    if c == CC_NE {
+        return CC_E
+    }
+    if c == CC_L {
+        return CC_GE
+    }
+    if c == CC_GE {
+        return CC_L
+    }
+    if c == CC_LE {
+        return CC_G
+    }
+    if c == CC_G {
+        return CC_LE
+    }
+    if c == CC_B {
+        return CC_AE
+    }
+    if c == CC_AE {
+        return CC_B
+    }
+    if c == CC_BE {
+        return CC_A
+    }
+    if c == CC_A {
+        return CC_BE
+    }
+    return c
+}
+
+// ---------- blocks ----------
+
+// How many blocks block b can go on to, and the i-th of them (in the order
+// Term.succs gives them), without making a list.
+fn succ_count(LFunc f, int b) -> int {
+    k := f.blocks[b].term.kind
+    if k == TM_JMP {
+        return 1
+    }
+    if k == TM_BR {
+        return 2
+    }
+    if k == TM_TABLE {
+        return f.blocks[b].term.vals.len + 1
+    }
+    return 0
+}
+
+fn succ_at(LFunc f, int b, int i) -> int {
+    k := f.blocks[b].term.kind
+    if k == TM_TABLE {
+        if i < f.blocks[b].term.vals.len {
+            return f.blocks[b].term.vals[i]
+        }
+        return f.blocks[b].term.other
+    }
+    if k == TM_BR and i == 1 {
+        return f.blocks[b].term.f
+    }
+    return f.blocks[b].term.t
+}
+
+fn lf_reachable(LFunc f) -> bool[] {
+    bool[] seen := [false].repeat(f.blocks.len)
+    int[] stack := [0]
+    while stack.len > 0 {
+        b := stack.pop()
+        if seen[b] {
+            continue
+        }
+        seen[b] = true
+        for i in 0..succ_count(f, b) {
+            s := succ_at(f, b, i)
+            if !seen[s] {
+                stack.add(s)
+            }
+        }
+    }
+    return seen
+}
+
+// Blocks in reverse postorder from the entry.
+fn rpo(LFunc f) -> int[] {
+    n := f.blocks.len
+    bool[] seen := [false].repeat(n)
+    int[] post := []
+    // the blocks being walked and how far each one's successors are done
+    // (a block goes in once, so n places are enough)
+    sb := [0].repeat(n)
+    si := [0].repeat(n)
+    top := 0
+    seen[0] = true
+    while top >= 0 {
+        b := sb[top]
+        i := si[top]
+        // visiting the last successor first puts the first one right after b
+        ns := succ_count(f, b)
+        if i < ns {
+            si[top] = i + 1
+            s := succ_at(f, b, ns - 1 - i)
+            if !seen[s] {
+                seen[s] = true
+                top += 1
+                sb[top] = s
+                si[top] = 0
+            }
+        } else {
+            post.add(b)
+            top -= 1
+        }
+    }
+    post.reverse()
+    return post
+}
+
+fn clear_block(mut LBlock b) {
+    b.phis.clear()
+    b.insts.clear()
+    b.term = Term(kind = TM_UNREACHABLE)
+    b.preds.clear()
+}
+
+fn remove_unreachable(mut LFunc f) -> bool {
+    r := lf_reachable(f)
+    // (most of the time every block can be reached: nothing to do)
+    all := true
+    for x in r {
+        if !x {
+            all = false
+            break
+        }
+    }
+    if all {
+        return false
+    }
+    changed := false
+    for i in 0..f.blocks.len {
+        if !r[i] {
+            if f.blocks[i].insts.len > 0 or f.blocks[i].phis.len > 0 or f.blocks[i].preds.len > 0 or f.blocks[i].term.kind != TM_UNREACHABLE {
+                f.blocks[i].phis.clear()
+                f.blocks[i].insts.clear()
+                f.blocks[i].term = Term(kind = TM_UNREACHABLE)
+                f.blocks[i].preds.clear()
+                changed = true
+            }
+            continue
+        }
+        // (new lists only where something goes)
+        lost := false
+        for p in f.blocks[i].preds {
+            if !r[p] {
+                lost = true
+            }
+        }
+        if lost {
+            int[] kept := []
+            for p in f.blocks[i].preds {
+                if r[p] {
+                    kept.add(p)
+                }
+            }
+            changed = true
+            f.blocks[i].preds = kept
+        }
+        for k in 0..f.blocks[i].phis.len {
+            lost = false
+            for p in f.blocks[i].phis[k].from {
+                if !r[p] {
+                    lost = true
+                }
+            }
+            if !lost {
+                continue
+            }
+            int[] from := []
+            int[] vals := []
+            for j in 0..f.blocks[i].phis[k].from.len {
+                p := f.blocks[i].phis[k].from[j]
+                if r[p] {
+                    from.add(p)
+                    vals.add(f.blocks[i].phis[k].vals[j])
+                }
+            }
+            f.blocks[i].phis[k].from = from
+            f.blocks[i].phis[k].vals = vals
+        }
+    }
+    return changed
+}
+
+fn resolve(mut int[] alias, int start) -> int {
+    v := start
+    // values made during a pass (by strength reduction) have no alias yet
+    if v >= alias.len {
+        return v
+    }
+    while alias[v] != v {
+        n := alias[v]
+        alias[v] = alias[n]
+        v = n
+    }
+    return v
+}
+
+fn apply_alias(mut LFunc f, mut int[] alias) {
+    // (no value stands for another: nothing to rewrite)
+    same := true
+    for v in 0..alias.len {
+        if alias[v] != v {
+            same = false
+            break
+        }
+    }
+    if same {
+        return
+    }
+    int[] map := [0].repeat(alias.len)
+    for v in 0..alias.len {
+        map[v] = resolve(alias, v)
+    }
+    for b in 0..f.blocks.len {
+        for k in 0..f.blocks[b].phis.len {
+            for j in 0..f.blocks[b].phis[k].vals.len {
+                x := f.blocks[b].phis[k].vals[j]
+                if x < map.len and map[x] != x {
+                    f.blocks[b].phis[k].vals[j] = map[x]
+                }
+            }
+        }
+        for k in 0..f.blocks[b].insts.len {
+            f.blocks[b].insts[k].remap(map)
+        }
+        f.blocks[b].term.remap(map)
+    }
+}
+
+// Every value an instruction reads, through the alias chains.
+fn resolve_uses(mut Inst i, mut int[] alias) {
+    op := i.op
+    if op == I_PARAM or op == I_CONST or op == I_VZERO {
+        return
+    }
+    if op == I_CALL or op == I_PARCOPY {
+        for k in 0..i.args.len {
+            i.args[k] = resolve(alias, i.args[k])
+        }
+        return
+    }
+    if i.has_addr() {
+        if i.addr.base == A_VAL or i.addr.base == A_IDX {
+            i.addr.x = resolve(alias, i.addr.x)
+        }
+        if i.addr.base == A_IDX {
+            i.addr.y = resolve(alias, i.addr.y)
+        }
+        if op == I_STORE {
+            if i.b.is_v {
+                i.b.v = resolve(alias, i.b.v)
+            }
+        } else if op == I_STOREN or op == I_VSTOREF {
+            i.a = resolve(alias, i.a)
+        }
+        return
+    }
+    i.a = resolve(alias, i.a)
+    if i.b.is_v {
+        i.b.v = resolve(alias, i.b.v)
+    }
+}
+
+// The same, for an instruction where it is (nothing copied).
+fn Inst.resolve_in(mut self, mut int[] alias) {
+    op := self.op
+    if op == I_PARAM or op == I_CONST or op == I_VZERO {
+        return
+    }
+    if op == I_CALL or op == I_PARCOPY {
+        for k in 0..self.args.len {
+            v := self.args[k]
+            if v < alias.len and alias[v] != v {
+                self.args[k] = resolve(alias, v)
+            }
+        }
+        return
+    }
+    // (most values stand for themselves: those are left as they are)
+    if self.has_addr() {
+        if self.addr.base == A_VAL or self.addr.base == A_IDX {
+            x := self.addr.x
+            if x < alias.len and alias[x] != x {
+                self.addr.x = resolve(alias, x)
+            }
+        }
+        if self.addr.base == A_IDX {
+            y := self.addr.y
+            if y < alias.len and alias[y] != y {
+                self.addr.y = resolve(alias, y)
+            }
+        }
+        if op == I_STORE {
+            if self.b.is_v {
+                v := self.b.v
+                if v < alias.len and alias[v] != v {
+                    self.b.v = resolve(alias, v)
+                }
+            }
+        } else if op == I_STOREN or op == I_VSTOREF {
+            a := self.a
+            if a < alias.len and alias[a] != a {
+                self.a = resolve(alias, a)
+            }
+        }
+        return
+    }
+    a := self.a
+    if a < alias.len and alias[a] != a {
+        self.a = resolve(alias, a)
+    }
+    if self.b.is_v {
+        v := self.b.v
+        if v < alias.len and alias[v] != v {
+            self.b.v = resolve(alias, v)
+        }
+    }
+}
+
+fn identity_alias(int n) -> int[] {
+    int[] a := [0].repeat(n)
+    for v in 0..n {
+        a[v] = v
+    }
+    return a
+}
+
+// ---------- magic numbers (Hacker's Delight, chapter 10) ----------
+
+// (multiplier, shift) for signed 64-bit division by d (|d| >= 2).
+fn magic_s64(int.long d) -> (int.long, int) {
+    unsigned int.long two63 := 9223372036854775808
+    ud := u64_of(d)
+    unsigned int.long ad := ud
+    if d < 0 {
+        ad = wrap_sub(unsigned int.long(0), ud)
+    }
+    t := wrap_add(two63, ud >> 63)
+    anc := wrap_sub(wrap_sub(t, 1), t % ad)
+    p := 63
+    q1 := two63 / anc
+    r1 := wrap_sub(two63, wrap_mul(q1, anc))
+    q2 := two63 / ad
+    r2 := wrap_sub(two63, wrap_mul(q2, ad))
+    while true {
+        p += 1
+        q1 = wrap_mul(q1, 2)
+        r1 = wrap_mul(r1, 2)
+        if r1 >= anc {
+            q1 = wrap_add(q1, 1)
+            r1 = wrap_sub(r1, anc)
+        }
+        q2 = wrap_mul(q2, 2)
+        r2 = wrap_mul(r2, 2)
+        if r2 >= ad {
+            q2 = wrap_add(q2, 1)
+            r2 = wrap_sub(r2, ad)
+        }
+        delta := wrap_sub(ad, r2)
+        if !(q1 < delta or (q1 == delta and r1 == 0)) {
+            break
+        }
+    }
+    m := i64_of(wrap_add(q2, 1))
+    if d < 0 {
+        m = wrap_sub(0, m)
+    }
+    return m, p - 64
+}
+
+// (multiplier, shift) for signed 32-bit division by d (|d| >= 2), done in
+// 32-bit unsigned arithmetic (kept in int.long, masked).
+fn magic_s32(int d) -> (int, int) {
+    int.long M := 0xFFFFFFFF
+    int.long two31 := 2147483648
+    int.long ud := int.long(d) & M
+    int.long ad := int.long(d)
+    if d < 0 {
+        ad = -int.long(d)
+    }
+    t := (two31 + (ud >> 31)) & M
+    anc := (t - 1 - t % ad) & M
+    p := 31
+    q1 := two31 / anc
+    r1 := (two31 - q1 * anc) & M
+    q2 := two31 / ad
+    r2 := (two31 - q2 * ad) & M
+    while true {
+        p += 1
+        q1 = (q1 * 2) & M
+        r1 = (r1 * 2) & M
+        if r1 >= anc {
+            q1 = (q1 + 1) & M
+            r1 = (r1 - anc) & M
+        }
+        q2 = (q2 * 2) & M
+        r2 = (r2 * 2) & M
+        if r2 >= ad {
+            q2 = (q2 + 1) & M
+            r2 = (r2 - ad) & M
+        }
+        delta := (ad - r2) & M
+        if !(q1 < delta or (q1 == delta and r1 == 0)) {
+            break
+        }
+    }
+    m := sext32((q2 + 1) & M)
+    if d < 0 {
+        m = sext32(-m & M)
+    }
+    return int(m), p - 32
+}
+
+// (multiplier, shift, needs the extra add) for unsigned 64-bit division.
+fn magic_u64(unsigned int.long d) -> (unsigned int.long, int, bool) {
+    unsigned int.long all := 18446744073709551615
+    a := false
+    nc := wrap_sub(all, wrap_sub(unsigned int.long(0), d) % d)
+    p := 63
+    unsigned int.long two63 := 9223372036854775808
+    q1 := two63 / nc
+    r1 := wrap_sub(two63, wrap_mul(q1, nc))
+    q2 := (all >> 1) / d
+    r2 := wrap_sub(all >> 1, wrap_mul(q2, d))
+    while true {
+        p += 1
+        if r1 >= wrap_sub(nc, r1) {
+            q1 = wrap_add(wrap_mul(q1, 2), 1)
+            r1 = wrap_sub(wrap_mul(r1, 2), nc)
+        } else {
+            q1 = wrap_mul(q1, 2)
+            r1 = wrap_mul(r1, 2)
+        }
+        if wrap_add(r2, 1) >= wrap_sub(d, r2) {
+            if q2 >= all >> 1 {
+                a = true
+            }
+            q2 = wrap_add(wrap_mul(q2, 2), 1)
+            r2 = wrap_sub(wrap_add(wrap_mul(r2, 2), 1), d)
+        } else {
+            if q2 >= two63 {
+                a = true
+            }
+            q2 = wrap_mul(q2, 2)
+            r2 = wrap_add(wrap_mul(r2, 2), 1)
+        }
+        delta := wrap_sub(wrap_sub(d, 1), r2)
+        if !(p < 128 and (q1 < delta or (q1 == delta and r1 == 0))) {
+            break
+        }
+    }
+    return wrap_add(q2, 1), p - 64, a
+}
+
+fn is_pow2(unsigned int.long x) -> bool {
+    return x != 0 and x & wrap_sub(x, 1) == 0
+}
+
+fn tz(unsigned int.long x) -> int {
+    n := 0
+    v := x
+    while v & 1 == 0 and n < 64 {
+        v = v >> 1
+        n += 1
+    }
+    return n
+}
+
+// (strength reduction writes new instructions into `out`)
+struct Emitter {
+    Inst[] out
+}
+
+fn emit_bin(mut LFunc f, mut Inst[] out, int op, int a, Opd b) -> int {
+    v := f.new_v()
+    out.add(i_bin(v, op, a, b))
+    return v
+}
+
+// A constant operand; one too big for an instruction becomes its own value.
+fn big_const(mut LFunc f, mut Inst[] out, int.long c) -> Opd {
+    if c >= -2147483648 and c <= 2147483647 {
+        return opd_i(c)
+    }
+    d := f.new_v()
+    out.add(i_const(d, c))
+    return opd_v(d)
+}
+
+// n / d or n % d for an int and a constant d that isn't a power of two:
+// the 32-bit magic number, one imul.
+fn divide_by_const32(mut LFunc f, mut Inst[] out, int d_out, int op, int n, int.long d) -> bool {
+    d32 := sext32(d)
+    if d32 != d or d32 == 0 or d32 == 1 or d32 == -1 or d32 == -2147483648 {
+        return false
+    }
+    ad := d32
+    if ad < 0 {
+        ad = -ad
+    }
+    if is_pow2(u64_of(ad)) {
+        return false
+    }
+    m, s := magic_s32(int(d32))
+    p := emit_bin(f, out, OP_MUL, n, opd_i(m))
+    q := emit_bin(f, out, OP_SAR, p, opd_i(32))
+    if d > 0 and m < 0 {
+        q = emit_bin(f, out, OP_ADD, q, opd_v(n))
+    } else if d < 0 and m > 0 {
+        q = emit_bin(f, out, OP_SUB, q, opd_v(n))
+    }
+    if s > 0 {
+        q = emit_bin(f, out, OP_SAR, q, opd_i(s))
+    }
+    t := emit_bin(f, out, OP_SHR, q, opd_i(63))
+    q2 := emit_bin(f, out, OP_ADD, q, opd_v(t))
+    if op == OP_SREM32 {
+        t2 := emit_bin(f, out, OP_MUL, q2, opd_i(d))
+        out.add(i_bin(d_out, OP_SUB, n, opd_v(t2)))
+    } else {
+        out.add(i_copy(d_out, q2))
+    }
+    return true
+}
+
+// Instructions for n / d (or n % d) with a constant d; the result is d_out.
+fn divide_by_const(mut LFunc f, mut Inst[] out, int d_out, int op, int n, int.long d) -> bool {
+    signed := op == OP_SDIV or op == OP_SREM
+    rem := op == OP_SREM or op == OP_UREM
+    q := 0
+    if signed {
+        if d == 0 or d == 1 or d == -1 or d == I64_MIN {
+            return false
+        }
+        ad := u64_of(d)
+        if d < 0 {
+            ad = wrap_sub(unsigned int.long(0), ad)
+        }
+        if is_pow2(ad) {
+            k := tz(ad)
+            t1 := emit_bin(f, out, OP_SAR, n, opd_i(63))
+            t2 := emit_bin(f, out, OP_SHR, t1, opd_i(64 - k))
+            t3 := emit_bin(f, out, OP_ADD, n, opd_v(t2))
+            q = emit_bin(f, out, OP_SAR, t3, opd_i(k))
+        } else {
+            m, s := magic_s64(d)
+            mv := big_const(f, out, m)
+            q = emit_bin(f, out, OP_MULHIS, n, mv)
+            if d > 0 and m < 0 {
+                q = emit_bin(f, out, OP_ADD, q, opd_v(n))
+            } else if d < 0 and m > 0 {
+                q = emit_bin(f, out, OP_SUB, q, opd_v(n))
+            }
+            if s > 0 {
+                q = emit_bin(f, out, OP_SAR, q, opd_i(s))
+            }
+            t := emit_bin(f, out, OP_SHR, q, opd_i(63))
+            q = emit_bin(f, out, OP_ADD, q, opd_v(t))
+        }
+        if d < 0 and is_pow2(ad) {
+            v := f.new_v()
+            out.add(i_un(v, U_NEG, q))
+            q = v
+        }
+    } else {
+        du := u64_of(d)
+        if du <= 1 {
+            return false
+        }
+        if is_pow2(du) {
+            k := tz(du)
+            if rem {
+                out.add(i_bin(d_out, OP_AND, n, opd_i(d - 1)))
+            } else {
+                out.add(i_bin(d_out, OP_SHR, n, opd_i(k)))
+            }
+            return true
+        }
+        if d < 0 {
+            q = f.new_v()
+            out.add(i_cmp(q, CC_AE, n, opd_i(d)))
+        } else {
+            m, s, add := magic_u64(du)
+            mv := big_const(f, out, i64_of(m))
+            q = emit_bin(f, out, OP_MULHIU, n, mv)
+            if add {
+                t := emit_bin(f, out, OP_SUB, n, opd_v(q))
+                t2 := emit_bin(f, out, OP_SHR, t, opd_i(1))
+                t3 := emit_bin(f, out, OP_ADD, t2, opd_v(q))
+                q = emit_bin(f, out, OP_SHR, t3, opd_i(s - 1))
+            } else if s > 0 {
+                q = emit_bin(f, out, OP_SHR, q, opd_i(s))
+            }
+        }
+    }
+    if rem {
+        t := emit_bin(f, out, OP_MUL, q, opd_i(d))
+        out.add(i_bin(d_out, OP_SUB, n, opd_v(t)))
+    } else {
+        out.add(i_copy(d_out, q))
+    }
+    return true
+}
+
+// n / d or n % d for an n known to lie in 0..=hi and a constant d > 1:
+// q = (n * m) >> k with m = ceil(2^k / d), no sign fix-up.
+fn divide_nonneg(mut LFunc f, mut Inst[] out, int d_out, bool rem, int n, int.long d, int.long hi) -> bool {
+    if d <= 1 or hi < 0 {
+        return false
+    }
+    if is_pow2(u64_of(d)) {
+        if rem {
+            out.add(i_bin(d_out, OP_AND, n, opd_i(d - 1)))
+        } else {
+            out.add(i_bin(d_out, OP_SHR, n, opd_i(tz(u64_of(d)))))
+        }
+        return true
+    }
+    du := wide_i(d)
+    hu := wide_i(hi)
+    one := wide_i(1)
+    found := false
+    int.long m := 0
+    k := 0
+    for kk in 1..64 {
+        p := wide_shl(one, kk)
+        mw := wide_div(wide_sub(wide_add(p, du), one), du)
+        e := wide_sub(wide_mul(mw, du), p)
+        if wide_cmp(wide_mul(hu, e), p) < 0 and wide_cmp(wide_mul(hu, mw), wide_shl(one, 63)) < 0 {
+            m = int.long(mw.lo_bits())
+            k = kk
+            found = true
+            break
+        }
+    }
+    if !found {
+        return false
+    }
+    mv := big_const(f, out, m)
+    p := f.new_v()
+    out.add(i_bin(p, OP_MUL, n, mv))
+    q := d_out
+    if rem {
+        q = f.new_v()
+    }
+    out.add(i_bin(q, OP_SHR, p, opd_i(k)))
+    if rem {
+        t := f.new_v()
+        out.add(i_bin(t, OP_MUL, q, opd_i(d)))
+        out.add(i_bin(d_out, OP_SUB, n, opd_v(t)))
+    }
+    return true
+}

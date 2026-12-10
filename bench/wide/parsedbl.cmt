@@ -1,0 +1,15 @@
+use basic
+fun main() {
+    xs = [""]
+    xs.pop()
+    for (i in 0 to 1000) {
+        xs.add("{i * 3.25 + 0.125}")
+    }
+    s = 0.0
+    for (r in 0 to 1000) {
+        for (x in xs) {
+            s += num(x)
+        }
+    }
+    printl(s)
+}

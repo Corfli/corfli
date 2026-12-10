@@ -1,0 +1,16 @@
+use basic
+fun main() {
+    names = [""]
+    names.pop()
+    for (i in 0 to 1000) {
+        names.add("user_{i % 100}_name")
+    }
+    total = 0
+    for (r in 0 to 3000) {
+        for (i in 0 to 999) {
+            if (names[i] == names[i + 1]) { total += 1 }
+            if (names[i] < names[i + 1]) { total += 2 }
+        }
+    }
+    printl(total)
+}

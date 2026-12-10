@@ -1,0 +1,772 @@
+// Certificates (X.509) for TLS: reading them, and deciding whether a
+// server's certificate can be trusted:
+//
+//   - it's made for the host name being connected to,
+//   - it's inside its dates (and so is every certificate above it),
+//   - each certificate is signed by the next one up, ending at an authority
+//     this computer trusts (Linux: the system's CA bundle; Windows: the
+//     system's root store).
+//
+// Signatures: RSA (PKCS#1 v1.5 and PSS) and ECDSA on P-256 and P-384, with
+// SHA-256, SHA-384 or SHA-512. SHA-1 signatures are refused. Not checked:
+// whether a certificate was revoked, and name limits on authorities.
+
+include ../sockets/sockets.cfl
+include ../hash/hash.cfl
+include big.cfl
+
+// One piece of DER: its tag, where it starts (`at`), where its content
+// is and how long, and where the next piece starts.
+struct Der {
+    bool ok
+    int tag
+    int at
+    int start
+    int size
+    int next
+}
+
+fn der_read(byte[] d, int at, int stop) -> Der {
+    r := Der(at = at)
+    if at + 2 > stop or stop > d.len {
+        return r
+    }
+    r.tag = int(d[at])
+    n := int(d[at + 1])
+    p := at + 2
+    if n >= 0x80 {
+        count := n & 0x7f
+        if count == 0 or count > 4 or p + count > stop {
+            return r
+        }
+        n = 0
+        for k in 0..count {
+            n = n << 8 | int(d[p + k])
+        }
+        p += count
+        if n < 0 {
+            return r
+        }
+    }
+    if p + n > stop {
+        return r
+    }
+    r.start = p
+    r.size = n
+    r.next = p + n
+    r.ok = true
+    return r
+}
+
+// A number's bytes without the zeros in front.
+fn der_trim(byte[] b) -> byte[] {
+    i := 0
+    while i < b.len - 1 and b[i] == 0 {
+        i += 1
+    }
+    return b.slice(i, b.len)
+}
+
+struct Cert {
+    bool ok
+    byte[] raw
+    // the signed part, and who signed it / whom it's for (as written)
+    byte[] tbs
+    byte[] issuer
+    byte[] subject
+    // dates as 14 digits: YYYYMMDDHHMMSS (UTC)
+    string not_before
+    string not_after
+    // its key: "rsa" (n, e), "ec" (the curve's bits, x, y), or "" (unknown)
+    string key_kind
+    byte[] key_n
+    byte[] key_e
+    int key_bits
+    byte[] key_x
+    byte[] key_y
+    // how it was signed: "pkcs1", "pss" or "ecdsa" with a hash's bits
+    // ("" for something this module doesn't check), and the signature
+    string sig_kind
+    int sig_hash
+    byte[] signature
+    // the names and addresses it's for
+    string[] names
+    string[] ips
+    // may it sign other certificates?
+    bool ca
+}
+
+// A date field as 14 digits.
+fn x509_date(byte[] d, Der t) -> string {
+    text := net_text_part(d, t.start, t.next)
+    if t.tag == 0x17 and text.len >= 12 {
+        // two-digit year: 50-99 are 19xx
+        if int(text.slice(0, 2)) >= 50 {
+            return "19" + text.slice(0, 12)
+        }
+        return "20" + text.slice(0, 12)
+    }
+    if t.tag == 0x18 and text.len >= 14 {
+        return text.slice(0, 14)
+    }
+    return ""
+}
+
+// What a signature algorithm's number (its bytes in hex) means, into c.
+fn x509_sig_alg(mut Cert c, string oid) {
+    switch oid {
+        case "2a864886f70d01010b":
+            c.sig_kind = "pkcs1"
+            c.sig_hash = 256
+        case "2a864886f70d01010c":
+            c.sig_kind = "pkcs1"
+            c.sig_hash = 384
+        case "2a864886f70d01010d":
+            c.sig_kind = "pkcs1"
+            c.sig_hash = 512
+        case "2a864886f70d01010a":
+            c.sig_kind = "pss"
+        case "2a8648ce3d040302":
+            c.sig_kind = "ecdsa"
+            c.sig_hash = 256
+        case "2a8648ce3d040303":
+            c.sig_kind = "ecdsa"
+            c.sig_hash = 384
+        case "2a8648ce3d040304":
+            c.sig_kind = "ecdsa"
+            c.sig_hash = 512
+        case "2a864886f70d010105", "2a8648ce3d0401":
+            c.sig_kind = "sha1"
+    }
+}
+
+fn x509_parse(byte[] d) -> Cert {
+    c := Cert(raw = d)
+    top := der_read(d, 0, d.len)
+    if !top.ok or top.tag != 0x30 {
+        return c
+    }
+    tbs := der_read(d, top.start, top.next)
+    if !tbs.ok or tbs.tag != 0x30 {
+        return c
+    }
+    c.tbs = d.slice(tbs.at, tbs.next)
+    alg := der_read(d, tbs.next, top.next)
+    if !alg.ok or alg.tag != 0x30 {
+        return c
+    }
+    oid := der_read(d, alg.start, alg.next)
+    if !oid.ok or oid.tag != 0x06 {
+        return c
+    }
+    x509_sig_alg(c, bytes_hex(d.slice(oid.start, oid.next)))
+    if c.sig_kind == "pss" {
+        // its parameters name the hash: [0] { algorithm { oid } }
+        c.sig_hash = 0
+        params := der_read(d, oid.next, alg.next)
+        if params.ok and params.tag == 0x30 {
+            h := der_read(d, params.start, params.next)
+            if h.ok and h.tag == 0xA0 {
+                hs := der_read(d, h.start, h.next)
+                if hs.ok {
+                    ho := der_read(d, hs.start, hs.next)
+                    if ho.ok and ho.tag == 0x06 {
+                        switch bytes_hex(d.slice(ho.start, ho.next)) {
+                            case "608648016503040201":
+                                c.sig_hash = 256
+                            case "608648016503040202":
+                                c.sig_hash = 384
+                            case "608648016503040203":
+                                c.sig_hash = 512
+                        }
+                    }
+                }
+            }
+        }
+        if c.sig_hash == 0 {
+            c.sig_kind = "sha1"
+        }
+    }
+    sig := der_read(d, alg.next, top.next)
+    if !sig.ok or sig.tag != 0x03 or sig.size < 2 {
+        return c
+    }
+    c.signature = d.slice(sig.start + 1, sig.next)
+
+    // inside the signed part
+    p := tbs.start
+    f := der_read(d, p, tbs.next)
+    if f.ok and f.tag == 0xA0 {
+        p = f.next
+    }
+    // serial number, signature algorithm (again)
+    for k in 0..2 {
+        f = der_read(d, p, tbs.next)
+        if !f.ok {
+            return c
+        }
+        p = f.next
+    }
+    f = der_read(d, p, tbs.next)
+    if !f.ok or f.tag != 0x30 {
+        return c
+    }
+    c.issuer = d.slice(f.at, f.next)
+    p = f.next
+    f = der_read(d, p, tbs.next)
+    if !f.ok or f.tag != 0x30 {
+        return c
+    }
+    t1 := der_read(d, f.start, f.next)
+    if !t1.ok {
+        return c
+    }
+    t2 := der_read(d, t1.next, f.next)
+    if !t2.ok {
+        return c
+    }
+    c.not_before = x509_date(d, t1)
+    c.not_after = x509_date(d, t2)
+    p = f.next
+    f = der_read(d, p, tbs.next)
+    if !f.ok or f.tag != 0x30 {
+        return c
+    }
+    c.subject = d.slice(f.at, f.next)
+    p = f.next
+    // the key: { algorithm { oid, parameters }, bits }
+    f = der_read(d, p, tbs.next)
+    if !f.ok or f.tag != 0x30 {
+        return c
+    }
+    p = f.next
+    ka := der_read(d, f.start, f.next)
+    if !ka.ok {
+        return c
+    }
+    ko := der_read(d, ka.start, ka.next)
+    kb := der_read(d, ka.next, f.next)
+    if !ko.ok or !kb.ok or kb.tag != 0x03 or kb.size < 2 {
+        return c
+    }
+    key_oid := bytes_hex(d.slice(ko.start, ko.next))
+    if key_oid == "2a864886f70d010101" {
+        seq := der_read(d, kb.start + 1, kb.next)
+        if seq.ok and seq.tag == 0x30 {
+            n := der_read(d, seq.start, seq.next)
+            if n.ok and n.tag == 0x02 {
+                e := der_read(d, n.next, seq.next)
+                if e.ok and e.tag == 0x02 {
+                    c.key_kind = "rsa"
+                    c.key_n = der_trim(d.slice(n.start, n.next))
+                    c.key_e = der_trim(d.slice(e.start, e.next))
+                }
+            }
+        }
+    } else if key_oid == "2a8648ce3d0201" {
+        curve := der_read(d, ko.next, ka.next)
+        if curve.ok and curve.tag == 0x06 {
+            name := bytes_hex(d.slice(curve.start, curve.next))
+            bits := 0
+            if name == "2a8648ce3d030107" {
+                bits = 256
+            } else if name == "2b81040022" {
+                bits = 384
+            }
+            size := bits / 8
+            if bits > 0 and kb.size == 2 + 2 * size and d[kb.start + 1] == 4 {
+                c.key_kind = "ec"
+                c.key_bits = bits
+                c.key_x = d.slice(kb.start + 2, kb.start + 2 + size)
+                c.key_y = d.slice(kb.start + 2 + size, kb.next)
+            }
+        }
+    }
+    // the extensions, in [3]
+    while p < tbs.next {
+        f = der_read(d, p, tbs.next)
+        if !f.ok {
+            return c
+        }
+        p = f.next
+        if f.tag != 0xA3 {
+            continue
+        }
+        list := der_read(d, f.start, f.next)
+        if !list.ok {
+            return c
+        }
+        q := list.start
+        while q < list.next {
+            ext := der_read(d, q, list.next)
+            if !ext.ok {
+                return c
+            }
+            q = ext.next
+            eo := der_read(d, ext.start, ext.next)
+            if !eo.ok {
+                return c
+            }
+            val := der_read(d, eo.next, ext.next)
+            if val.ok and val.tag == 0x01 {
+                val = der_read(d, val.next, ext.next)
+            }
+            if !val.ok or val.tag != 0x04 {
+                return c
+            }
+            which := bytes_hex(d.slice(eo.start, eo.next))
+            if which == "551d11" {
+                names := der_read(d, val.start, val.next)
+                if !names.ok {
+                    return c
+                }
+                r := names.start
+                while r < names.next {
+                    gn := der_read(d, r, names.next)
+                    if !gn.ok {
+                        return c
+                    }
+                    r = gn.next
+                    if gn.tag == 0x82 {
+                        c.names.add(net_text_part(d, gn.start, gn.next).lower())
+                    } else if gn.tag == 0x87 and gn.size == 4 {
+                        c.ips.add("{d[gn.start]}.{d[gn.start + 1]}.{d[gn.start + 2]}.{d[gn.start + 3]}")
+                    }
+                }
+            } else if which == "551d13" {
+                bc := der_read(d, val.start, val.next)
+                if bc.ok and bc.size > 0 {
+                    flag := der_read(d, bc.start, bc.next)
+                    c.ca = flag.ok and flag.tag == 0x01 and flag.size == 1 and d[flag.start] != 0
+                }
+            }
+        }
+    }
+    c.ok = c.not_before.len == 14 and c.not_after.len == 14
+    return c
+}
+
+// Now, as 14 digits (UTC).
+fn x509_now() -> string {
+    if os == "windows" {
+        byte[] t := [0].repeat(16)
+        unsafe win("GetSystemTime", unsafe memory(t))
+        year := int(net_get(t, 0, 2))
+        return "{year:04}{net_get(t, 2, 2):02}{net_get(t, 6, 2):02}{net_get(t, 8, 2):02}{net_get(t, 10, 2):02}{net_get(t, 12, 2):02}"
+    }
+    secs := unsafe sys(201, 0)
+    days := secs / 86400
+    rest := secs % 86400
+    z := days + 719468
+    era := z / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    year := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    day := doy - (153 * mp + 2) / 5 + 1
+    month := mp + 3
+    if mp >= 10 {
+        month = mp - 9
+    }
+    if month <= 2 {
+        year += 1
+    }
+    return "{year:04}{month:02}{day:02}{rest / 3600:02}{rest % 3600 / 60:02}{rest % 60:02}"
+}
+
+// A 14-digit date for people: 2026-03-01.
+fn x509_day(string d) -> string {
+    return "{d.slice(0, 4)}-{d.slice(4, 6)}-{d.slice(6, 8)}"
+}
+
+// Does the key in `signer` confirm `signature` over `data`? how: "pkcs1",
+// "pss" or "ecdsa"; bits: the hash.
+fn x509_signed_by(Cert signer, string how, int bits, byte[] data, byte[] signature) -> bool {
+    hash := sha(bits, data)
+    if how == "ecdsa" {
+        if signer.key_kind != "ec" {
+            return false
+        }
+        seq := der_read(signature, 0, signature.len)
+        if !seq.ok or seq.tag != 0x30 {
+            return false
+        }
+        r := der_read(signature, seq.start, seq.next)
+        if !r.ok or r.tag != 0x02 {
+            return false
+        }
+        s := der_read(signature, r.next, seq.next)
+        if !s.ok or s.tag != 0x02 {
+            return false
+        }
+        rb := der_trim(signature.slice(r.start, r.next))
+        sb := der_trim(signature.slice(s.start, s.next))
+        return ecdsa_check(signer.key_bits, signer.key_x, signer.key_y, hash, rb, sb)
+    }
+    if signer.key_kind != "rsa" {
+        return false
+    }
+    em := rsa_open(signer.key_n, signer.key_e, signature)
+    if em.len == 0 {
+        return false
+    }
+    if how == "pkcs1" {
+        prefix := "3031300d060960864801650304020105000420"
+        if bits == 384 {
+            prefix = "3041300d060960864801650304020205000430"
+        } else if bits == 512 {
+            prefix = "3051300d060960864801650304020305000440"
+        }
+        tail := hex_bytes(prefix)
+        tail.extend(hash)
+        pad := em.len - tail.len - 3
+        if pad < 8 or em[0] != 0 or em[1] != 1 or em[2 + pad] != 0 {
+            return false
+        }
+        for k in 0..pad {
+            if em[2 + k] != 0xff {
+                return false
+            }
+        }
+        return em.slice(3 + pad, em.len) == tail
+    }
+    if how != "pss" {
+        return false
+    }
+    // RSA-PSS (RFC 8017, 9.1.2)
+    hlen := bits / 8
+    mod_bits := 8 * (signer.key_n.len - 1)
+    top := int(signer.key_n[0])
+    while top > 0 {
+        mod_bits += 1
+        top = top >> 1
+    }
+    em_bits := mod_bits - 1
+    em_len := (em_bits + 7) / 8
+    if em.len > em_len {
+        if em[0] != 0 {
+            return false
+        }
+        em = em.slice(em.len - em_len, em.len)
+    }
+    if em_len < hlen + 2 or em[-1] != 0xbc {
+        return false
+    }
+    db_len := em_len - hlen - 1
+    h := em.slice(db_len, db_len + hlen)
+    unused := 8 * em_len - em_bits
+    if int(em[0]) >> (8 - unused) != 0 {
+        return false
+    }
+    // the mask over the first part: hashes of h and a counter
+    byte[] mask := []
+    counter := 0
+    while mask.len < db_len {
+        block := h.slice(0, hlen)
+        block.extend([0, 0, byte(counter >> 8 & 255), byte(counter & 255)])
+        mask.extend(sha(bits, block))
+        counter += 1
+    }
+    byte[] db := []
+    for k in 0..db_len {
+        db.add(em[k] ^ mask[k])
+    }
+    db[0] = byte(int(db[0]) & (0xff >> unused))
+    at := 0
+    while at < db_len and db[at] == 0 {
+        at += 1
+    }
+    if at >= db_len or db[at] != 1 {
+        return false
+    }
+    byte[] m := [0].repeat(8)
+    m.extend(hash)
+    m.extend(db.slice(at + 1, db_len))
+    return sha(bits, m) == h
+}
+
+// Did `signer` sign the certificate `c`?
+fn x509_signed(Cert c, Cert signer) -> bool {
+    if c.sig_kind == "" or c.sig_kind == "sha1" {
+        return false
+    }
+    return x509_signed_by(signer, c.sig_kind, c.sig_hash, c.tbs, c.signature)
+}
+
+// TLS: the server's signature over the handshake, made with its
+// certificate's key. scheme is TLS's number for how; old: TLS 1.2's
+// rules. "" if it's right, else what's wrong.
+fn x509_check_signature(byte[] cert, int scheme, byte[] signed, byte[] signature, bool old := false) -> string {
+    c := x509_parse(cert)
+    if !c.ok {
+        return "its certificate can't be read"
+    }
+    how := ""
+    bits := 0
+    switch scheme {
+        case 0x0403:
+            how = "ecdsa"
+            bits = 256
+        case 0x0503:
+            how = "ecdsa"
+            bits = 384
+        case 0x0804:
+            how = "pss"
+            bits = 256
+        case 0x0805:
+            how = "pss"
+            bits = 384
+        case 0x0806:
+            how = "pss"
+            bits = 512
+        case 0x0401:
+            how = "pkcs1"
+            bits = 256
+        case 0x0501:
+            how = "pkcs1"
+            bits = 384
+        case 0x0601:
+            how = "pkcs1"
+            bits = 512
+        default:
+            return "it signed in a way this client didn't offer"
+    }
+    // (TLS 1.2, `old`, also signs the older RSA way, and doesn't tie the
+    // curve to the hash)
+    if how == "pkcs1" and !old {
+        return "it signed in a way TLS 1.3 doesn't allow"
+    }
+    if how == "ecdsa" and (c.key_kind != "ec" or (c.key_bits != bits and !old)) {
+        return "the signature doesn't fit the certificate's key"
+    }
+    if c.key_kind == "" {
+        return "the certificate has a kind of key this module doesn't know (RSA, P-256 and P-384 are known)"
+    }
+    if !x509_signed_by(c, how, bits, signed, signature) {
+        return "the signature is wrong"
+    }
+    return ""
+}
+
+// Is the certificate for this host? A name like *.example.com covers one
+// level: www.example.com, not example.com or a.b.example.com.
+fn x509_for_host(Cert c, string host) -> bool {
+    if net_is_ip(host) {
+        return host in c.ips
+    }
+    name := host.lower()
+    if name.ends_with(".") {
+        name = name.slice(0, name.len - 1)
+    }
+    for pattern in c.names {
+        if pattern == name {
+            return true
+        }
+        if pattern.starts_with("*.") {
+            dot := name.find(".")
+            if dot > 0 and name.slice(dot, name.len) == pattern.slice(1, pattern.len) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The certificates in a PEM file (the text between BEGIN/END CERTIFICATE
+// lines, as many as there are).
+fn x509_pem(string text) -> byte[][] {
+    byte[][] out := []
+    inside := false
+    body := ""
+    for line in text.lines() {
+        if line.starts_with("-----BEGIN CERTIFICATE") {
+            inside = true
+            body = ""
+        } else if line.starts_with("-----END CERTIFICATE") {
+            if inside {
+                out.add(base64_bytes(body))
+            }
+            inside = false
+        } else if inside {
+            body += line
+        }
+    }
+    return out
+}
+
+// The authorities this computer trusts, as certificates.
+fn x509_roots() -> byte[][] {
+    byte[][] out := []
+    if os == "windows" {
+        for store in ["ROOT", "AuthRoot", "CA"] {
+            name := net_bytes(store)
+            byte[] wide := []
+            for b in name {
+                wide.add(b)
+                wide.add(0)
+            }
+            wide.extend([0, 0])
+            h := unsafe win("crypt32.CertOpenSystemStoreW", 0, unsafe memory(wide))
+            if h == 0 {
+                continue
+            }
+            int.long prev := 0
+            while out.len < 2000 {
+                ctx := unsafe win("crypt32.CertEnumCertificatesInStore", h, prev)
+                if ctx == 0 {
+                    break
+                }
+                prev = ctx
+                // CERT_CONTEXT: encoding, the bytes' address, their count
+                byte[] head := [0].repeat(24)
+                unsafe win("RtlMoveMemory", unsafe memory(head), ctx, 24)
+                w := net_ptr()
+                at := net_get(head, w, w)
+                n := int(net_get(head, 2 * w, 4))
+                if at != 0 and n > 0 and n < 65536 {
+                    byte[] der := [0].repeat(n)
+                    unsafe win("RtlMoveMemory", unsafe memory(der), at, n)
+                    out.add(der)
+                }
+            }
+            unsafe win("crypt32.CertCloseStore", h, 0)
+        }
+        return out
+    }
+    // SSL_CERT_FILE names another list (as it does for most programs)
+    own := net_env("SSL_CERT_FILE")
+    if own != "" and file_exists(own) {
+        text := try read_file(own)
+        if text != none {
+            return x509_pem(text.value)
+        }
+    }
+    for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"] {
+        if file_exists(path) {
+            text := try read_file(path)
+            if text != none {
+                out = x509_pem(text.value)
+                if out.len > 0 {
+                    break
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Windows keeps only some authorities on disk and fetches the others the
+// first time they're needed: asking it to build a chain for a certificate
+// makes it fetch that one's.
+fn x509_windows_fetch(byte[] cert) {
+    if os == "windows" {
+        ctx := unsafe win("crypt32.CertCreateCertificateContext", 1, unsafe memory(cert), cert.len)
+        if ctx == 0 {
+            return
+        }
+        byte[] para := [0].repeat(32)
+        net_put(para, 0, 32, 4)
+        byte[] found := [0].repeat(8)
+        unsafe win("crypt32.CertGetCertificateChain", 0, ctx, 0, 0, unsafe memory(para), 0, 0, unsafe memory(found))
+        chain := net_get(found, 0, net_ptr())
+        if chain != 0 {
+            unsafe win("crypt32.CertFreeCertificateChain", chain)
+        }
+        unsafe win("crypt32.CertFreeCertificateContext", ctx)
+    }
+}
+
+// Follows the chain from `leaf` up to an authority in `roots`. "" if it
+// gets there, else what stopped it.
+fn x509_climb(Cert leaf, byte[][] chain, byte[][] roots, string now) -> string {
+    Cert[] trusted := []
+    for r in roots {
+        t := x509_parse(r)
+        if t.ok {
+            trusted.add(t)
+        }
+    }
+    if trusted.len == 0 {
+        return "this computer's list of trusted authorities wasn't found"
+    }
+    cur := leaf
+    for depth in 0..8 {
+        for t in trusted {
+            if t.raw == cur.raw {
+                return ""
+            }
+            if t.subject == cur.issuer and t.not_after >= now and t.not_before <= now and x509_signed(cur, t) {
+                return ""
+            }
+        }
+        found := false
+        for k in 1..chain.len {
+            up := x509_parse(chain[k])
+            if !up.ok or up.subject != cur.issuer or up.raw == cur.raw {
+                continue
+            }
+            if !up.ca {
+                return "it's signed by a certificate that isn't allowed to sign others"
+            }
+            if up.not_after < now {
+                return "a certificate above it expired on {x509_day(up.not_after)}"
+            }
+            if up.not_before > now {
+                return "a certificate above it isn't valid until {x509_day(up.not_before)}"
+            }
+            if cur.sig_kind == "sha1" {
+                return "it's signed with SHA-1, which isn't safe any more"
+            }
+            if !x509_signed(cur, up) {
+                return "a signature in its chain is wrong"
+            }
+            cur = up
+            found = true
+            break
+        }
+        if !found {
+            if cur.issuer == cur.subject {
+                return "it's signed by itself, not by an authority this computer trusts"
+            }
+            return "no authority this computer trusts signed it"
+        }
+    }
+    return "its chain of certificates is too long"
+}
+
+// Can the server's certificates (its own first) be trusted for `host`?
+// "" if so, else why not.
+fn x509_check_chain(byte[][] chain, string host) -> string {
+    if chain.len == 0 {
+        return "the server sent none"
+    }
+    leaf := x509_parse(chain[0])
+    if !leaf.ok {
+        return "it can't be read"
+    }
+    if !x509_for_host(leaf, host) {
+        shown := leaf.names.slice(0, min(leaf.names.len, 4)).join(", ")
+        if leaf.names.len > 4 {
+            shown += ", ..."
+        }
+        if shown == "" {
+            return "it isn't made for {host} (it names no host at all)"
+        }
+        return "it's made for {shown}, not for {host}"
+    }
+    now := x509_now()
+    if leaf.not_after < now {
+        return "it expired on {x509_day(leaf.not_after)}"
+    }
+    if leaf.not_before > now {
+        return "it isn't valid until {x509_day(leaf.not_before)} (is this computer's clock right?)"
+    }
+    why := x509_climb(leaf, chain, x509_roots(), now)
+    if why != "" and os == "windows" {
+        // the authority may be one Windows hasn't fetched yet
+        x509_windows_fetch(chain[chain.len - 1])
+        why = x509_climb(leaf, chain, x509_roots(), now)
+    }
+    return why
+}

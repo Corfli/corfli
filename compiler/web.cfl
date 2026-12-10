@@ -1,0 +1,74 @@
+// The compiler for the site's sandbox (what web.rs was), built as
+// WebAssembly with
+//
+//     corfli build --wasm compiler/web.cfl -o out/corfli
+//
+// The page's worker runs it with the runtime (wasm_rt.js) like any program:
+// the source files in the runtime's memory files, and two arguments, the
+// file to build and the target (0 wasm, 1 a Linux program, 2 a Windows
+// .exe). It hands back the program's bytes, or the errors as text:
+//
+//     unsafe web("corfli_done", true, bytes)
+//     unsafe web("corfli_done", false, text)
+//
+// The modules that come with corfli are put in first, under /modules, so
+// `include modules/table` works with nothing added.
+include passes.cfl
+include wasm.cfl
+include gen_debug.cfl
+include modules.cfl
+include render.cfl
+
+write_file("/modules/", "")
+for m in builtin_modules() {
+    write_file("/modules/{m.name}/", "")
+    for k, n in m.names {
+        write_file("/modules/{m.name}/{n}", m.texts[k])
+    }
+}
+entry := "/main.cfl"
+if args.len > 0 {
+    entry = args[0]
+}
+target := 0
+if args.len > 1 {
+    target = int(args[1])
+}
+prog, ok, diags, l := check_and_pass_in(entry, "/", target == 2, target == 0)
+byte[] made := []
+if ok and diags.len == 0 {
+    if target != 0 {
+        // the same program the corfli tool makes: its machine code and the
+        // file around it are written here, by this compiler alone
+        os_t := OS_LINUX
+        if target == 2 {
+            os_t = OS_WINDOWS
+        }
+        st := Stages()
+        lw := Lower(prog = prog, srcs = l.srcs)
+        made = make_exe(lw, os_t, st)
+    } else {
+        built, bytes, d := wasm_generate(prog, l.srcs, false)
+        if built {
+            made = bytes
+        } else {
+            diags = d
+        }
+    }
+}
+if (ok and diags.len == 0) {
+    unsafe web("corfli_done", true, made)
+} else {
+    st := Style(color = false)
+    text := ""
+    for d in diags {
+        text += render_diag(d, l.srcs, st) + "\n"
+    }
+    n := diags.len
+    s := "s"
+    if n == 1 {
+        s = ""
+    }
+    text += "error: couldn't compile ({n} error{s})\n"
+    unsafe web("corfli_done", false, text)
+}

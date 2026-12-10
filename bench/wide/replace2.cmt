@@ -1,0 +1,10 @@
+use basic
+fun main() {
+    string text = "<b>bold</b> and <i>italic</i> & more; " * 5000
+    total = 0
+    for (r in 0 to 100) {
+        string t = text.replace("<", "&lt;").replace(">", "&gt;").replace("&", "&amp;")
+        total += len(t)
+    }
+    printl(total)
+}

@@ -1,0 +1,1241 @@
+// Vector passes (vector.rs): list sums four items a round, pairs of
+// doubles worked out together, and loops of double divides two rounds a
+// time. They run after narrow, right before registers are given out.
+include opt6.cfl
+
+// Stands for the program's `pair_off` word until codegen gives it a place.
+const PAIR_OFF := 0x7FFFFFF0
+
+// ---------- list sums ----------
+
+struct SumLoop {
+    int pre
+    int out_b
+    int i0
+    int i1
+    int a0
+    int a1
+    Opd n
+    int list
+    int w
+    bool signed
+}
+
+fn sum_loops(mut LFunc f) -> bool {
+    any := false
+    nb := f.blocks.len
+    for h in 0..nb {
+        // (the shape match_sum_loop asks for first)
+        if f.blocks[h].preds.len != 2 or f.blocks[h].phis.len != 2 or f.blocks[h].insts.len != 3 {
+            continue
+        }
+        ok, l := match_sum_loop(f, h)
+        if ok {
+            sum_rewrite(f, h, l)
+            any = true
+        }
+    }
+    return any
+}
+
+// The instruction of block h that makes v (-1: none there).
+priv fn def_in(LFunc f, int h, int v) -> int {
+    for k, i in f.blocks[h].insts {
+        if v in i.defs() {
+            return k
+        }
+    }
+    return -1
+}
+
+priv fn phi_of(LFunc f, int h, int v) -> int {
+    for k, ph in f.blocks[h].phis {
+        if ph.d == v {
+            return k
+        }
+    }
+    return -1
+}
+
+fn match_sum_loop(LFunc f, int h) -> (bool, SumLoop) {
+    int[] ub2 := []
+    int[] ub1 := []
+    no := SumLoop()
+    blk := f.blocks[h]
+    if blk.preds.len != 2 or !(h in blk.preds) or blk.phis.len != 2 or blk.insts.len != 3 {
+        return false, no
+    }
+    pre := -1
+    for p in blk.preds {
+        if p != h {
+            pre = p
+            break
+        }
+    }
+    if pre < 0 {
+        return false, no
+    }
+    tm := blk.term
+    if tm.kind != TM_BR or tm.cc != CC_L {
+        return false, no
+    }
+    i1 := tm.a
+    n := tm.b
+    out_b := tm.f
+    if tm.t != h or out_b == h {
+        return false, no
+    }
+    // the counter: i1 = i + 1
+    k1 := def_in(f, h, i1)
+    if k1 < 0 {
+        return false, no
+    }
+    di := blk.insts[k1]
+    if di.op != I_BIN or di.sub != OP_ADD or di.b.is_v or di.b.i != 1 {
+        return false, no
+    }
+    i := di.a
+    ci := phi_of(f, h, i)
+    if ci < 0 or phi_from(blk.phis[ci], h) != i1 {
+        return false, no
+    }
+    i0 := phi_from(blk.phis[ci], pre)
+    if i0 < 0 {
+        return false, no
+    }
+    // the total: a1 = acc + x
+    ca := -1
+    for k, ph in blk.phis {
+        if ph.d != i {
+            ca = k
+            break
+        }
+    }
+    if ca < 0 {
+        return false, no
+    }
+    acc := blk.phis[ca].d
+    a1 := phi_from(blk.phis[ca], h)
+    a0 := phi_from(blk.phis[ca], pre)
+    if a1 < 0 or a0 < 0 {
+        return false, no
+    }
+    ka := def_in(f, h, a1)
+    if ka < 0 {
+        return false, no
+    }
+    da := blk.insts[ka]
+    if da.op != I_BIN or da.sub != OP_ADD or !da.b.is_v {
+        return false, no
+    }
+    s1 := da.a
+    s2 := da.b.v
+    x := -1
+    if s1 == acc and s2 != acc {
+        x = s2
+    } else if s2 == acc and s1 != acc {
+        x = s1
+    } else {
+        return false, no
+    }
+    // the item: x = load [list + i*w + ITEMS]
+    kx := def_in(f, h, x)
+    if kx < 0 {
+        return false, no
+    }
+    dx := blk.insts[kx]
+    list := 0
+    w := 0
+    signed := false
+    if dx.op == I_LOADN and dx.addr.base == A_IDX and dx.addr.y == i and dx.addr.scale == dx.w and dx.addr.disp == L_ITEMS {
+        list = dx.addr.x
+        w = dx.w
+        signed = dx.flag
+    } else if dx.op == I_LOAD and dx.addr.base == A_IDX and dx.addr.y == i and dx.addr.scale == 8 and dx.addr.disp == L_ITEMS {
+        list = dx.addr.x
+        w = 8
+        signed = true
+    } else {
+        return false, no
+    }
+    // the list and the end come from before the loop
+    if phi_of(f, h, list) >= 0 or def_in(f, h, list) >= 0 {
+        return false, no
+    }
+    if n.is_v and (phi_of(f, h, n.v) >= 0 or def_in(f, h, n.v) >= 0) {
+        return false, no
+    }
+    // nothing else reads what the loop makes; the total leaves it only
+    // through a phi of the exit block
+    mine := [i, acc, x, i1, a1]
+    for b, other in f.blocks {
+        if b == h {
+            continue
+        }
+        for ins in other.insts {
+            ins.uses_into(ub1)
+            for u in ub1 {
+                if u in mine {
+                    return false, no
+                }
+            }
+        }
+        other.term.uses_into(ub2)
+        for u in ub2 {
+            if u in mine {
+                return false, no
+            }
+        }
+        for ph in other.phis {
+            for j in 0..ph.from.len {
+                v := ph.vals[j]
+                if v in mine and !(b == out_b and ph.from[j] == h and (v == a1 or v == i1)) {
+                    return false, no
+                }
+            }
+        }
+    }
+    // in h: x only in a1, i only in the load and i1, acc only in a1
+    if count_uses(blk, x) != 1 or count_uses(blk, acc) != 1 or count_uses(blk, i) != 2 {
+        return false, no
+    }
+    return true, SumLoop(pre = pre, out_b = out_b, i0 = i0, i1 = i1, a0 = a0, a1 = a1, n = n, list = list, w = w, signed = signed)
+}
+
+priv fn count_uses(LBlock blk, int v) -> int {
+    int[] ub4 := []
+    int[] ub3 := []
+    c := 0
+    for ins in blk.insts {
+        ins.uses_into(ub3)
+        for u in ub3 {
+            if u == v {
+                c += 1
+            }
+        }
+    }
+    blk.term.uses_into(ub4)
+    for u in ub4 {
+        if u == v {
+            c += 1
+        }
+    }
+    return c
+}
+
+fn sum_rewrite(mut LFunc f, int h, SumLoop l) {
+    v0 := f.new_block()
+    vl := f.new_block()
+    vx := f.new_block()
+    // pre goes to v0 now, which decides: four at a time, or the plain loop
+    pt := f.blocks[l.pre].term
+    pt.retarget(h, v0)
+    f.blocks[l.pre].term = pt
+    f.blocks[v0].preds = [l.pre]
+    for k in 0..f.blocks[h].preds.len {
+        if f.blocks[h].preds[k] == l.pre {
+            f.blocks[h].preds[k] = v0
+        }
+    }
+    for pk in 0..f.blocks[h].phis.len {
+        for pj in 0..f.blocks[h].phis[pk].from.len {
+            if f.blocks[h].phis[pk].from[pj] == l.pre {
+                f.blocks[h].phis[pk].from[pj] = v0
+            }
+        }
+    }
+    // v0: n as a value; go four at a time if 8 or more are left
+    Inst[] ins := []
+    n := 0
+    if l.n.is_v {
+        n = l.n.v
+    } else {
+        n = f.new_v()
+        ins.add(i_const(n, l.n.i))
+    }
+    left := f.new_v()
+    ins.add(i_bin(left, OP_SUB, n, opd_v(l.i0)))
+    lim := f.new_v()
+    ins.add(i_bin(lim, OP_SUB, n, opd_i(3)))
+    zero := f.new_v()
+    ins.add(Inst(op = I_VZERO, d = zero))
+    f.blocks[v0].insts = ins
+    f.blocks[v0].term = t_br(CC_L, left, opd_i(8), h, vl)
+    // vl: items iv..iv+3 into two accumulators
+    iv := f.new_v()
+    iv1 := f.new_v()
+    va := f.new_v()
+    va1 := f.new_v()
+    vb := f.new_v()
+    vb1 := f.new_v()
+    x0 := f.new_v()
+    x1 := f.new_v()
+    f.blocks[vl].preds = [v0, vl]
+    f.blocks[vl].phis = [Phi(d = iv, from = [v0, vl], vals = [l.i0, iv1]), Phi(d = va, from = [v0, vl], vals = [zero, va1]), Phi(d = vb, from = [v0, vl], vals = [zero, vb1])]
+    f.blocks[vl].insts = [
+        Inst(op = I_VLOAD2, d = x0, addr = addr_idx(l.list, iv, l.w, L_ITEMS), w = l.w, flag = l.signed),
+        Inst(op = I_VLOAD2, d = x1, addr = addr_idx(l.list, iv, l.w, L_ITEMS + 2 * l.w), w = l.w, flag = l.signed),
+        Inst(op = I_VADD, d = va1, a = va, b = opd_v(x0)),
+        Inst(op = I_VADD, d = vb1, a = vb, b = opd_v(x1)),
+        i_bin(iv1, OP_ADD, iv, opd_i(4))
+    ]
+    f.blocks[vl].term = t_br(CC_L, iv1, opd_v(lim), vl, vx)
+    // vx: the lanes added up; the plain loop does what's left
+    both := f.new_v()
+    sum := f.new_v()
+    acc2 := f.new_v()
+    f.blocks[vx].preds = [vl]
+    f.blocks[vx].insts = [Inst(op = I_VADD, d = both, a = va1, b = opd_v(vb1)), Inst(op = I_VSUM, d = sum, a = both), i_bin(acc2, OP_ADD, l.a0, opd_v(sum))]
+    f.blocks[vx].term = t_br(CC_L, iv1, l.n, h, l.out_b)
+    f.blocks[h].preds.add(vx)
+    for pk in 0..f.blocks[h].phis.len {
+        counter := false
+        ph := f.blocks[h].phis[pk]
+        for j in 0..ph.from.len {
+            if ph.from[j] == h and ph.vals[j] == l.i1 {
+                counter = true
+            }
+        }
+        f.blocks[h].phis[pk].from.add(vx)
+        if counter {
+            f.blocks[h].phis[pk].vals.add(iv1)
+        } else {
+            f.blocks[h].phis[pk].vals.add(acc2)
+        }
+    }
+    f.blocks[l.out_b].preds.add(vx)
+    for pk in 0..f.blocks[l.out_b].phis.len {
+        v := phi_from(f.blocks[l.out_b].phis[pk], h)
+        if v < 0 {
+            continue
+        }
+        if v == l.i1 {
+            v = iv1
+        } else if v == l.a1 {
+            v = acc2
+        }
+        f.blocks[l.out_b].phis[pk].from.add(vx)
+        f.blocks[l.out_b].phis[pk].vals.add(v)
+    }
+}
+
+// ---------- pairs of doubles ----------
+
+const P_LOAD := 0
+const P_SPLAT := 1
+const P_SPLATK := 2
+const P_OP := 3
+
+// One step of the two lanes' work: how both lanes come about, and lane
+// 0's and lane 1's values.
+struct PNode {
+    int kind
+    Addr addr
+    int v
+    int.long k
+    int op
+    int l
+    int r
+    int x0
+    int x1
+}
+
+struct Plan {
+    int first
+    int second
+    Addr addr
+    PNode[] nodes
+    int root
+}
+
+fn pair_doubles(mut LFunc f) -> bool {
+    any := false
+    for b in 0..f.blocks.len {
+        // a pair takes two stores of values
+        stores := 0
+        for i in f.blocks[b].insts {
+            if i.op == I_STORE and i.b.is_v {
+                stores += 1
+            }
+        }
+        if stores < 2 {
+            continue
+        }
+        for round in 0..8 {
+            ok, plan := find_pair(f, b)
+            if !ok {
+                break
+            }
+            apply_pair(f, b, plan)
+            any = true
+        }
+    }
+    return any
+}
+
+// What an instruction writes: (whether it does, where, how many bytes).
+priv fn writes_at(Inst i) -> (bool, Addr, int) {
+    if i.op == I_STORE {
+        return true, i.addr, 8
+    }
+    if i.op == I_STOREN {
+        return true, i.addr, i.w
+    }
+    if i.op == I_VSTOREF {
+        return true, i.addr, 16
+    }
+    return false, Addr(), 0
+}
+
+// Whether two stretches of memory can share a byte.
+priv fn overlap(Addr a, int wa, Addr b, int wb) -> bool {
+    if base_eq(a, b) {
+        return a.disp < b.disp + wb and b.disp < a.disp + wa
+    }
+    if a.base == A_SLOT and b.base == A_SLOT {
+        return false
+    }
+    if (a.base == A_SLOT and b.base == A_RIP) or (a.base == A_RIP and b.base == A_SLOT) {
+        return false
+    }
+    return true
+}
+
+fn find_pair(LFunc f, int b) -> (bool, Plan) {
+    int[] db5 := []
+    insts := f.blocks[b].insts
+    int[int] at := {}
+    for k, i in insts {
+        i.defs_into(db5)
+        for d in db5 {
+            at[d] = k
+        }
+    }
+    for i1 in 0..insts.len {
+        s1 := insts[i1]
+        if s1.op != I_STORE or !s1.b.is_v {
+            continue
+        }
+        for i2 in i1 + 1..insts.len {
+            s2 := insts[i2]
+            if s2.op != I_STORE or !s2.b.is_v {
+                continue
+            }
+            a1 := s1.addr
+            a2 := s2.addr
+            if !base_eq(a1, a2) or abs(a2.disp - a1.disp) != 8 or a1.base != A_VAL {
+                continue
+            }
+            lo := a2
+            x0 := s2.b.v
+            x1 := s1.b.v
+            if a1.disp < a2.disp {
+                lo = a1
+                x0 = s1.b.v
+                x1 = s2.b.v
+            }
+            PNode[] nodes := []
+            int[string] memo := {}
+            root := pair_tree(insts, at, x0, x1, nodes, memo, 0)
+            if root < 0 or nodes[root].kind != P_OP {
+                continue
+            }
+            plan := Plan(first = i1, second = i2, addr = lo, nodes = nodes, root = root)
+            if pair_safe(f, b, at, plan) {
+                return true, plan
+            }
+        }
+    }
+    return false, Plan()
+}
+
+fn pair_tree(Inst[] insts, int[int] at, int x0, int x1, mut PNode[] nodes, mut int[string] memo, int depth) -> int {
+    key := "{x0}:{x1}"
+    if key in memo {
+        return memo[key]
+    }
+    if depth > 4 or nodes.len > 16 {
+        return -1
+    }
+    node := PNode()
+    if x0 == x1 {
+        node.kind = P_SPLAT
+        node.v = x0
+    } else {
+        if !(x0 in at) or !(x1 in at) {
+            return -1
+        }
+        d0 := insts[at[x0]]
+        d1 := insts[at[x1]]
+        if d0.op == I_LOAD and d1.op == I_LOAD and base_eq(d0.addr, d1.addr) and d1.addr.disp == d0.addr.disp + 8 {
+            node.kind = P_LOAD
+            node.addr = d0.addr
+        } else if d0.op == I_BIN and d1.op == I_BIN and d0.sub == d1.sub and (d0.sub == OP_FADD or d0.sub == OP_FSUB or d0.sub == OP_FMUL or d0.sub == OP_FDIV) {
+            op := d0.sub
+            mark := nodes.len
+            l := pair_tree(insts, at, d0.a, d1.a, nodes, memo, depth + 1)
+            r := -1
+            if l >= 0 {
+                r = pair_side(insts, at, d0.b, d1.b, nodes, memo, depth + 1)
+            }
+            if l >= 0 and r >= 0 {
+                node.kind = P_OP
+                node.op = op
+                node.l = l
+                node.r = r
+            } else if op2_commutes(op) {
+                while nodes.len > mark {
+                    nodes.pop()
+                }
+                int[string] kept := {}
+                for mk, mv in memo {
+                    if mv < mark {
+                        kept[mk] = mv
+                    }
+                }
+                memo = kept
+                // lane 1 written the other way round
+                if !d0.b.is_v or !d1.b.is_v {
+                    return -1
+                }
+                l2 := pair_tree(insts, at, d0.a, d1.b.v, nodes, memo, depth + 1)
+                if l2 < 0 {
+                    return -1
+                }
+                r2 := pair_tree(insts, at, d0.b.v, d1.a, nodes, memo, depth + 1)
+                if r2 < 0 {
+                    return -1
+                }
+                node.kind = P_OP
+                node.op = op
+                node.l = l2
+                node.r = r2
+            } else {
+                return -1
+            }
+        } else {
+            return -1
+        }
+    }
+    node.x0 = x0
+    node.x1 = x1
+    nodes.add(node)
+    memo[key] = nodes.len - 1
+    return nodes.len - 1
+}
+
+priv fn pair_side(Inst[] insts, int[int] at, Opd a, Opd b, mut PNode[] nodes, mut int[string] memo, int depth) -> int {
+    if a.is_v and b.is_v {
+        return pair_tree(insts, at, a.v, b.v, nodes, memo, depth)
+    }
+    if !a.is_v and !b.is_v and a.i == b.i {
+        nodes.add(PNode(kind = P_SPLATK, k = a.i))
+        return nodes.len - 1
+    }
+    return -1
+}
+
+// The values the pair replaces (both lanes).
+fn pair_members(Plan plan) -> bool[int] {
+    bool[int] out := {}
+    for n in plan.nodes {
+        if n.kind == P_LOAD or n.kind == P_OP {
+            out[n.x0] = true
+            out[n.x1] = true
+        }
+    }
+    return out
+}
+
+priv fn pair_gone(Inst[] insts, Plan plan, bool[int] mine, int k) -> bool {
+    int[] db6 := []
+    if k == plan.first or k == plan.second {
+        return true
+    }
+    insts[k].defs_into(db6)
+    for d in db6 {
+        if d in mine {
+            return true
+        }
+    }
+    return false
+}
+
+// Doing both lanes where the first store was keeps every load reading
+// what it read before, and every reader seeing what it saw.
+fn pair_safe(LFunc f, int b, int[int] at, Plan plan) -> bool {
+    int[] ub7 := []
+    insts := f.blocks[b].insts
+    first := plan.first
+    second := plan.second
+    mine := pair_members(plan)
+    // what the pair reads from outside it is there at `first`
+    for n in plan.nodes {
+        int[] outside := []
+        if n.kind == P_SPLAT {
+            outside.add(n.v)
+        } else if n.kind == P_LOAD {
+            addr_uses(n.addr, outside)
+        }
+        for v in outside {
+            if v in at and at[v] >= first {
+                return false
+            }
+        }
+    }
+    // each load keeps reading the same memory
+    for n in plan.nodes {
+        if n.kind != P_LOAD {
+            continue
+        }
+        for side in 0..2 {
+            x := n.x0
+            lane := n.addr
+            if side == 1 {
+                x = n.x1
+                lane = n.addr.plus(8)
+            }
+            j := at[x]
+            from := first
+            upto := j
+            if j < first {
+                from = j + 1
+                upto = first
+            }
+            for k in from..upto {
+                if k != first and pair_gone(insts, plan, mine, k) {
+                    continue
+                }
+                if insts[k].op == I_CALL {
+                    return false
+                }
+                w, wa, wn := writes_at(insts[k])
+                if w and overlap(wa, wn, lane, 8) {
+                    return false
+                }
+            }
+        }
+    }
+    // the second store moves up to `first`: nothing in between reads or
+    // writes where it goes
+    if insts[second].op != I_STORE {
+        return false
+    }
+    a2 := insts[second].addr
+    for k in first + 1..second {
+        if pair_gone(insts, plan, mine, k) {
+            continue
+        }
+        i := insts[k]
+        reads := false
+        if i.op == I_LOAD {
+            reads = overlap(i.addr, 8, a2, 8)
+        } else if i.op == I_LOADN {
+            reads = overlap(i.addr, i.w, a2, 8)
+        } else if i.op == I_VLOAD2 or i.op == I_VLOADF or i.op == I_CALL {
+            reads = true
+        }
+        w, wa, wn := writes_at(i)
+        if reads or (w and overlap(wa, wn, a2, 8)) {
+            return false
+        }
+    }
+    // a value of the pair read elsewhere in the block is read after `first`
+    for k, i in insts {
+        if pair_gone(insts, plan, mine, k) {
+            continue
+        }
+        if k < first {
+            i.uses_into(ub7)
+            for u in ub7 {
+                if u in mine {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn apply_pair(mut LFunc f, int b, Plan plan) {
+    int[] ub9 := []
+    int[] ub8 := []
+    // who reads each value of the pair besides the pair
+    mine := pair_members(plan)
+    insts := f.blocks[b].insts
+    bool[int] read_elsewhere := {}
+    for bi, blk in f.blocks {
+        for k, i in blk.insts {
+            if bi == b and pair_gone(insts, plan, mine, k) {
+                continue
+            }
+            i.uses_into(ub8)
+            for u in ub8 {
+                if u in mine {
+                    read_elsewhere[u] = true
+                }
+            }
+        }
+        blk.term.uses_into(ub9)
+        for u in ub9 {
+            if u in mine {
+                read_elsewhere[u] = true
+            }
+        }
+        for ph in blk.phis {
+            for v in ph.vals {
+                if v in mine {
+                    read_elsewhere[v] = true
+                }
+            }
+        }
+    }
+    // the pair, children first
+    Inst[] seq := []
+    int[] vec_of := [0].repeat(plan.nodes.len)
+    for k, n in plan.nodes {
+        d := f.new_v()
+        if n.kind == P_LOAD {
+            seq.add(Inst(op = I_VLOADF, d = d, addr = n.addr))
+        } else if n.kind == P_SPLAT {
+            seq.add(Inst(op = I_VSPLATF, d = d, a = n.v))
+        } else if n.kind == P_SPLATK {
+            kv := f.new_v()
+            seq.add(i_const(kv, n.k))
+            seq.add(Inst(op = I_VSPLATF, d = d, a = kv))
+        } else {
+            seq.add(Inst(op = I_VBINF, d = d, sub = n.op, a = vec_of[n.l], b = opd_v(vec_of[n.r])))
+        }
+        vec_of[k] = d
+        if n.kind == P_LOAD or n.kind == P_OP {
+            if n.x0 in read_elsewhere {
+                seq.add(Inst(op = I_VLO, d = n.x0, a = d))
+            }
+            if n.x1 in read_elsewhere {
+                seq.add(Inst(op = I_VHI, d = n.x1, a = d))
+            }
+        }
+    }
+    seq.add(Inst(op = I_VSTOREF, addr = plan.addr, a = vec_of[plan.root]))
+    Inst[] out := []
+    for k, i in insts {
+        if k == plan.first {
+            out.extend(seq)
+            continue
+        }
+        if pair_gone(insts, plan, mine, k) {
+            continue
+        }
+        out.add(i)
+    }
+    f.blocks[b].insts = out
+}
+
+// ---------- two rounds at once ----------
+
+const LN_SAME := 0
+const LN_TWO := 1
+const LN_VEC := 2
+
+// How a value of the loop looks in the paired rounds: the same in both
+// (a), one plain value per round (a, b), or both in one register (a).
+struct Lanes {
+    int kind
+    int a
+    int b
+}
+
+struct Rounds {
+    int h
+    int pre
+    int c
+    int c0
+    int s
+    int s0
+    int root
+    int y
+    int cc
+    Opd n
+    int.long ahead
+    int[] tree
+}
+
+fn pair_rounds(mut LFunc f) -> bool {
+    any := false
+    nb := f.blocks.len
+    for h in 0..nb {
+        // (the shape match_rounds asks for first)
+        if f.blocks[h].preds.len != 2 or f.blocks[h].phis.len != 2 {
+            continue
+        }
+        ok, r := match_rounds(f, h)
+        if ok and build_rounds(f, r) {
+            any = true
+        }
+    }
+    return any
+}
+
+priv fn defs_are(Inst i, int v) -> bool {
+    ds := i.defs()
+    return ds.len == 1 and ds[0] == v
+}
+
+fn match_rounds(LFunc f, int h) -> (bool, Rounds) {
+    int[] ub13 := []
+    int[] ub12 := []
+    int[] db11 := []
+    int[] ub10 := []
+    no := Rounds()
+    blk := f.blocks[h]
+    if blk.preds.len != 2 or blk.phis.len != 2 {
+        return false, no
+    }
+    // the back edge: h itself (test at the bottom) or a latch that only
+    // counts (test at the top)
+    pre := -1
+    latch := -1
+    if h in blk.preds {
+        for p in blk.preds {
+            if p != h {
+                pre = p
+                break
+            }
+        }
+        if pre < 0 {
+            return false, no
+        }
+        latch = h
+    } else {
+        for p in blk.preds {
+            lb := f.blocks[p]
+            if lb.preds.len == 1 and lb.preds[0] == h and lb.phis.len == 0 and lb.insts.len == 1 and lb.term.kind == TM_JMP and lb.term.t == h {
+                latch = p
+                break
+            }
+        }
+        if latch < 0 {
+            return false, no
+        }
+        for p in blk.preds {
+            if p != latch {
+                pre = p
+                break
+            }
+        }
+        if pre < 0 {
+            return false, no
+        }
+    }
+    // the counter: c1 = c + 1 comes back round
+    c := -1
+    c1 := -1
+    for ph in blk.phis {
+        back := phi_from(ph, latch)
+        if back < 0 {
+            return false, no
+        }
+        has := false
+        inc := Inst()
+        if latch == h {
+            k := def_in(f, h, back)
+            if k >= 0 {
+                has = true
+                inc = blk.insts[k]
+            }
+        } else if f.blocks[latch].insts.len > 0 and defs_are(f.blocks[latch].insts[0], back) {
+            has = true
+            inc = f.blocks[latch].insts[0]
+        }
+        if has and inc.op == I_BIN and inc.sub == OP_ADD and !inc.b.is_v and inc.b.i == 1 and inc.a == ph.d {
+            c = ph.d
+            c1 = back
+        }
+    }
+    if c < 0 {
+        return false, no
+    }
+    cph := phi_of(f, h, c)
+    sph := -1
+    for k, ph in blk.phis {
+        if ph.d != c {
+            sph = k
+            break
+        }
+    }
+    if cph < 0 or sph < 0 {
+        return false, no
+    }
+    s := blk.phis[sph].d
+    c0 := phi_from(blk.phis[cph], pre)
+    s0 := phi_from(blk.phis[sph], pre)
+    if c0 < 0 or s0 < 0 {
+        return false, no
+    }
+    s1 := phi_from(blk.phis[sph], latch)
+    if s1 < 0 {
+        return false, no
+    }
+    made := false
+    for i in blk.insts {
+        if defs_are(i, s1) {
+            made = true
+        }
+    }
+    if !made or s1 == c1 {
+        return false, no
+    }
+    // the total: s1 = s + y or s - y
+    root := def_in(f, h, s1)
+    if root < 0 {
+        return false, no
+    }
+    ri := blk.insts[root]
+    y := -1
+    if ri.op == I_BIN and ri.b.is_v and ri.sub == OP_FADD and ri.a == s and ri.b.v != s {
+        y = ri.b.v
+    } else if ri.op == I_BIN and ri.b.is_v and ri.sub == OP_FADD and ri.b.v == s and ri.a != s {
+        y = ri.a
+    } else if ri.op == I_BIN and ri.b.is_v and ri.sub == OP_FSUB and ri.a == s and ri.b.v != s {
+        y = ri.b.v
+    } else {
+        return false, no
+    }
+    // when the loop goes on, as a test on the counter
+    tm := blk.term
+    if tm.kind != TM_BR or !tm.w32 {
+        return false, no
+    }
+    cc := 0
+    int.long ahead := 0
+    if latch == h and tm.a == c1 and tm.t == h and tm.f != h {
+        cc = tm.cc
+        ahead = 2
+    } else if latch != h and tm.a == c and (tm.t == latch) != (tm.f == latch) {
+        cc = tm.cc
+        if tm.t != latch {
+            cc = invert(cc)
+        }
+        ahead = 1
+    } else {
+        return false, no
+    }
+    n := tm.b
+    if !(cc == CC_L or cc == CC_LE) {
+        return false, no
+    }
+    if n.is_v and (n.v == c or def_in(f, h, n.v) >= 0) {
+        return false, no
+    }
+    // every other instruction of h works out y, from the counter and
+    // values made before the loop; nothing else reads them
+    int[] tree := []
+    for k, i in blk.insts {
+        if k == root or (latch == h and defs_are(i, c1)) {
+            continue
+        }
+        o := i.op
+        pure := o == I_CONST or o == I_COPY or o == I_BIN or o == I_UN or o == I_CMP or o == I_FCMP or o == I_LEA
+        traps := o == I_BIN and is_divide(i.sub)
+        if !pure or traps {
+            return false, no
+        }
+        i.uses_into(ub10)
+        for u in ub10 {
+            if u == s or u == s1 or u == c1 {
+                return false, no
+            }
+        }
+        tree.add(k)
+    }
+    if tree.len == 0 or tree.len > 24 {
+        return false, no
+    }
+    bool[int] mine := {}
+    for k in tree {
+        blk.insts[k].defs_into(db11)
+        for d in db11 {
+            mine[d] = true
+        }
+    }
+    for b, other in f.blocks {
+        for k, i in other.insts {
+            if b == h and (k == root or k in tree) {
+                continue
+            }
+            i.uses_into(ub12)
+            for u in ub12 {
+                if u in mine {
+                    return false, no
+                }
+            }
+        }
+        other.term.uses_into(ub13)
+        for u in ub13 {
+            if u in mine {
+                return false, no
+            }
+        }
+        for ph in other.phis {
+            for v in ph.vals {
+                if v in mine {
+                    return false, no
+                }
+            }
+        }
+    }
+    return true, Rounds(h = h, pre = pre, c = c, c0 = c0, s = s, s0 = s0, root = root, y = y, cc = cc, n = n, ahead = ahead, tree = tree)
+}
+
+// What's been made while the paired loop is built.
+struct RoundsBuild {
+    Inst[] first
+    Inst[] body
+    Lanes[int] lanes
+    int[string] splat
+    int[int] split_lo
+    int[int] split_hi
+}
+
+fn RoundsBuild.lane(self, int v) -> Lanes {
+    return self.lanes.get(v, Lanes(kind = LN_SAME, a = v))
+}
+
+// As one vector (the same value's splat is made once, before the loop).
+fn RoundsBuild.vec_of(mut self, mut LFunc f, Lanes l) -> int {
+    if l.kind == LN_VEC {
+        return l.a
+    }
+    if l.kind == LN_TWO {
+        key := "{l.a}:{l.b}"
+        if key in self.splat {
+            return self.splat[key]
+        }
+        d := f.new_v()
+        self.body.add(Inst(op = I_VPACKF, d = d, a = l.a, b = opd_v(l.b)))
+        self.splat[key] = d
+        return d
+    }
+    key := "{l.a}:{l.a}"
+    if key in self.splat {
+        return self.splat[key]
+    }
+    d := f.new_v()
+    self.first.add(Inst(op = I_VSPLATF, d = d, a = l.a))
+    self.splat[key] = d
+    return d
+}
+
+// As one plain value per round.
+fn RoundsBuild.two_of(mut self, mut LFunc f, Lanes l) -> (int, int) {
+    if l.kind == LN_TWO {
+        return l.a, l.b
+    }
+    if l.kind == LN_SAME {
+        return l.a, l.a
+    }
+    if l.a in self.split_lo {
+        return self.split_lo[l.a], self.split_hi[l.a]
+    }
+    lo := f.new_v()
+    hi := f.new_v()
+    self.body.add(Inst(op = I_VLO, d = lo, a = l.a))
+    self.body.add(Inst(op = I_VHI, d = hi, a = l.a))
+    self.split_lo[l.a] = lo
+    self.split_hi[l.a] = hi
+    return lo, hi
+}
+
+// Renames the value an instruction makes.
+priv fn set_def(mut Inst i, int from, int dest) {
+    o := i.op
+    if (o == I_CONST or o == I_COPY or o == I_BIN or o == I_UN or o == I_CMP or o == I_FCMP or o == I_LEA) and i.d == from {
+        i.d = dest
+    }
+}
+
+fn build_rounds(mut LFunc f, Rounds r) -> bool {
+    int[] ub17 := []
+    int[] ub16 := []
+    int[] db15 := []
+    int[] ub14 := []
+    insts := f.blocks[r.h].insts
+    // which values differ between the two rounds, and which can be one
+    // xmm register: 0 the same, 1 two plain values, 2 a vector
+    int[int] kind := {}
+    kind[r.c] = 1
+    worth := false
+    for k in r.tree {
+        i := insts[k]
+        m := 0
+        i.uses_into(ub14)
+        for u in ub14 {
+            m = max(m, kind.get(u, 0))
+        }
+        kd := 0
+        if i.op == I_BIN and (i.sub == OP_FADD or i.sub == OP_FSUB or i.sub == OP_FMUL or i.sub == OP_FDIV) and m > 0 {
+            if i.sub == OP_FDIV {
+                worth = true
+            }
+            kd = 2
+        } else if m > 0 {
+            kd = 1
+        }
+        i.defs_into(db15)
+        for d in db15 {
+            kind[d] = kd
+        }
+    }
+    if !worth {
+        return false
+    }
+    chk := f.new_block()
+    pl := f.new_block()
+    st := RoundsBuild()
+    // the counter and the end as exact 64-bit values
+    c0x := f.new_v()
+    st.first.add(i_un(c0x, U_SX32, r.c0))
+    n64 := f.new_v()
+    if r.n.is_v {
+        st.first.add(i_un(n64, U_SX32, r.n.v))
+    } else {
+        st.first.add(i_const(n64, sext32(r.n.i)))
+    }
+    lim0 := f.new_v()
+    off := f.new_v()
+    gap := f.new_v()
+    lim := f.new_v()
+    st.first.add(i_bin(lim0, OP_SUB, n64, opd_i(r.ahead)))
+    // on a CPU where pairing doesn't pay, the end moves out of reach
+    st.first.add(i_load(off, addr_rip(TG_BSS, int.long(PAIR_OFF), 0)))
+    st.first.add(i_bin(gap, OP_SHL, off, opd_i(40)))
+    st.first.add(i_bin(lim, OP_SUB, lim0, opd_v(gap)))
+    ip := f.new_v()
+    ihi := f.new_v()
+    ip2 := f.new_v()
+    sp := f.new_v()
+    sp1 := f.new_v()
+    sp2 := f.new_v()
+    st.body.add(i_bin(ihi, OP_ADD, ip, opd_i(1)))
+    st.lanes[r.c] = Lanes(kind = LN_TWO, a = ip, b = ihi)
+    for k in r.tree {
+        i := insts[k]
+        old := i.defs()
+        kd := kind.get(old[0], 0)
+        if kd == 0 {
+            // the same both rounds: once, before the loop
+            c := i
+            int[int] m := {}
+            c.uses_into(ub16)
+            for u in ub16 {
+                m[u] = st.lane(u).a
+            }
+            remap_by(c, m)
+            for d in old {
+                nv := f.new_v()
+                set_def(c, d, nv)
+                st.lanes[d] = Lanes(kind = LN_SAME, a = nv)
+            }
+            st.first.add(c)
+        } else if kd == 1 {
+            Inst[] pair := [i, i]
+            int[][] news := []
+            for side in 0..2 {
+                c := pair[side]
+                int[int] got := {}
+                c.uses_into(ub17)
+                for u in ub17 {
+                    a, b := st.two_of(f, st.lane(u))
+                    if side == 0 {
+                        got[u] = a
+                    } else {
+                        got[u] = b
+                    }
+                }
+                remap_by(c, got)
+                int[] nd := []
+                for d in old {
+                    nv := f.new_v()
+                    set_def(c, d, nv)
+                    nd.add(nv)
+                }
+                news.add(nd)
+                pair[side] = c
+            }
+            for j, d in old {
+                st.lanes[d] = Lanes(kind = LN_TWO, a = news[0][j], b = news[1][j])
+            }
+            st.body.extend(pair)
+        } else {
+            la := st.lane(i.a)
+            lb := Lanes()
+            if i.b.is_v {
+                lb = st.lane(i.b.v)
+            } else {
+                kv := f.new_v()
+                st.first.add(i_const(kv, i.b.i))
+                lb = Lanes(kind = LN_SAME, a = kv)
+            }
+            va := st.vec_of(f, la)
+            vb := st.vec_of(f, lb)
+            d := f.new_v()
+            st.body.add(Inst(op = I_VBINF, d = d, sub = i.sub, a = va, b = opd_v(vb)))
+            st.lanes[old[0]] = Lanes(kind = LN_VEC, a = d)
+        }
+    }
+    // the two rounds' adds to the total, in order
+    y0, y1 := st.two_of(f, st.lane(r.y))
+    ri := insts[r.root]
+    for side in 0..2 {
+        d := sp1
+        acc := sp
+        yv := y0
+        if side == 1 {
+            d = sp2
+            acc = sp1
+            yv = y1
+        }
+        pa := yv
+        if ri.a == r.s {
+            pa = acc
+        }
+        pb := yv
+        if ri.b.v == r.s {
+            pb = acc
+        }
+        st.body.add(i_bin(d, ri.sub, pa, opd_v(pb)))
+    }
+    st.body.add(i_bin(ip2, OP_ADD, ip, opd_i(2)))
+    // chk: two rounds at a time if there are three or more to go
+    pt := f.blocks[r.pre].term
+    pt.retarget(r.h, chk)
+    f.blocks[r.pre].term = pt
+    f.blocks[chk].preds = [r.pre]
+    f.blocks[chk].insts = st.first
+    f.blocks[chk].term = t_br(r.cc, c0x, opd_v(lim), pl, r.h)
+    f.blocks[pl].preds = [chk, pl]
+    f.blocks[pl].phis = [Phi(d = ip, from = [chk, pl], vals = [c0x, ip2]), Phi(d = sp, from = [chk, pl], vals = [r.s0, sp2])]
+    f.blocks[pl].insts = st.body
+    f.blocks[pl].term = t_br(r.cc, ip2, opd_v(lim), pl, r.h)
+    // h: from chk where it was from pre, and from the paired loop
+    for k in 0..f.blocks[r.h].preds.len {
+        if f.blocks[r.h].preds[k] == r.pre {
+            f.blocks[r.h].preds[k] = chk
+        }
+    }
+    f.blocks[r.h].preds.add(pl)
+    for pk in 0..f.blocks[r.h].phis.len {
+        for pj in 0..f.blocks[r.h].phis[pk].from.len {
+            if f.blocks[r.h].phis[pk].from[pj] == r.pre {
+                f.blocks[r.h].phis[pk].from[pj] = chk
+            }
+        }
+        f.blocks[r.h].phis[pk].from.add(pl)
+        if f.blocks[r.h].phis[pk].d == r.c {
+            f.blocks[r.h].phis[pk].vals.add(ip2)
+        } else {
+            f.blocks[r.h].phis[pk].vals.add(sp2)
+        }
+    }
+    return true
+}

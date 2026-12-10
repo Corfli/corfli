@@ -1,0 +1,7 @@
+// a try around a function that waits (a state machine in a wasm build)
+fn sleepy(int x) -> int {
+    wait(1)
+    fail("sleepy")
+}
+r := try sleepy(1)
+print(r)

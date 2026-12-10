@@ -1,0 +1,14 @@
+use basic
+fun main() {
+    string line = "  key = value ; other = thing ;  x=1  "
+    total = 0
+    for (i in 0 to 300000) {
+        for (part in line.split(";")) {
+            kv = part.split("=")
+            if (kv.len() == 2) {
+                total += len(kv[0].trim()) + len(kv[1].trim())
+            }
+        }
+    }
+    printl(total)
+}

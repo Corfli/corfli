@@ -1,0 +1,12 @@
+use basic, random
+fun main() {
+    total = 0
+    for (i in 0 to 10000000) {
+        total += random(1 to 100)
+    }
+    d = 0.0
+    for (i in 0 to 5000000) {
+        d += float.random(0.0 to 1.0)
+    }
+    printl(total > 0, d > 0.0)
+}

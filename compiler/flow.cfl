@@ -1,0 +1,685 @@
+// After `x.destroy()` the name stops existing, and after `await t` the task
+// is used up: this pass reports any use that can happen after either (also
+// across ifs, loops and switches). (flow.rs)
+include ir.cfl
+include diag.cfl
+include files.cfl
+
+// how a variable stopped existing, and whether on every path
+const GONE_DESTROYED := 0
+const GONE_AWAITED := 1
+const GONE_MAYBE := 2
+
+// What's known at a point: for each variable that's gone (on some path),
+// where and how. `none`: the point can't be reached (after a return).
+struct St {
+    bool none
+    int.long[int] at
+    int[int] how
+}
+
+fn st_unreached() -> St {
+    return St(none = true)
+}
+
+fn St.same(self, St o) -> bool {
+    return self.none == o.none and self.at == o.at and self.how == o.how
+}
+
+fn st_merge(St a, St b) -> St {
+    if a.none {
+        return b
+    }
+    if b.none {
+        return a
+    }
+    out := St()
+    for k, sa in a.at {
+        h := a.how[k]
+        dead := h < GONE_MAYBE
+        if dead and k in b.how and b.how[k] < GONE_MAYBE {
+            out.at[k] = sa
+            out.how[k] = h
+        } else {
+            out.at[k] = sa
+            out.how[k] = (h & 1) | GONE_MAYBE
+        }
+    }
+    for k, sb in b.at {
+        if !(k in a.at) {
+            out.at[k] = sb
+            out.how[k] = (b.how[k] & 1) | GONE_MAYBE
+        }
+    }
+    return out
+}
+
+fn st_merge_all(St[] states) -> St {
+    acc := st_unreached()
+    for s in states {
+        if s.none {
+            continue
+        }
+        if acc.none {
+            acc = s
+        } else {
+            acc = st_merge(acc, s)
+        }
+    }
+    return acc
+}
+
+struct LoopExits {
+    St[] breaks
+    St[] conts
+}
+
+struct Flow {
+    Var[] locals
+    Var[] globals
+    SourceFile[] srcs
+    int quiet
+    Diag[] diags
+    LoopExits[] loops
+}
+
+// The diagnostics for one function.
+fn flow_check(Func func, Var[] globals, SourceFile[] srcs) -> Diag[] {
+    f := Flow(locals = func.locals, globals = globals, srcs = srcs)
+    return f.check(func)
+}
+
+// The diagnostics for every function of a program (one Flow for all: the
+// sources and the globals are kept once).
+fn flow_check_all(Program prog, SourceFile[] srcs) -> Diag[] {
+    bool[] gone := []
+    for func in prog.funcs {
+        gone.add(gone_stmts(func.body))
+    }
+    return flow_check_marked(prog, srcs, gone)
+}
+
+// The same, looking for the functions with something to report on up to
+// `jobs` threads (see gone_flags).
+fn flow_check_all_jobs(mut Program prog, SourceFile[] srcs, int jobs) -> Diag[] {
+    if jobs < 2 or prog.funcs.len < 512 {
+        return flow_check_all(prog, srcs)
+    }
+    gone := gone_flags(prog, jobs)
+    return flow_check_marked(prog, srcs, gone)
+}
+
+// (gone[k]: function k destroys or awaits something; most functions
+// don't, and have nothing to report)
+fn flow_check_marked(Program prog, SourceFile[] srcs, bool[] gone) -> Diag[] {
+    f := Flow()
+    ready := false
+    Diag[] out := []
+    for k, func in prog.funcs {
+        if !gone[k] {
+            continue
+        }
+        if !ready {
+            f.globals = prog.globals
+            f.srcs = srcs
+            ready = true
+        }
+        f.locals = func.locals
+        out.extend(f.check(func))
+    }
+    return out
+}
+
+// gone_stmts of each function's body, on up to `jobs` threads: function
+// k goes to part k % parts, lent to it and given back after.
+fn gone_flags(mut Program prog, int jobs) -> bool[] {
+    n := prog.funcs.len
+    parts := min(jobs, n / 256)
+    Func[][] pf := []
+    for q in 0..parts {
+        Func[] none_yet := []
+        pf.add(none_yet)
+    }
+    // (each part gets its functions last first)
+    k := n - 1
+    while k >= 0 {
+        pf[k % parts].add(prog.funcs.pop())
+        k -= 1
+    }
+    // (started last part first: done[j] is part parts - 1 - j)
+    thread GonePart[] jobs_ := []
+    while pf.len > 0 {
+        jobs_.add(thread gone_part(pf.pop()))
+    }
+    done := await jobs_
+    // each part gives its functions back first first: the next pop of
+    // function k's part is function k, from the last down
+    Func[] back := []
+    bool[] gone := []
+    k = n - 1
+    while k >= 0 {
+        j := parts - 1 - k % parts
+        back.add(done[j].funcs.pop())
+        gone.add(done[j].gone.pop())
+        k -= 1
+    }
+    back.reverse()
+    gone.reverse()
+    prog.funcs = back
+    return gone
+}
+
+struct GonePart {
+    Func[] funcs
+    bool[] gone
+}
+
+// gone_stmts of functions given last first, on a thread of its own; they
+// come back first first. (Only ever started as a thread: the functions
+// are its own, moved, not copied.)
+fn gone_part(Func[] fs) -> GonePart {
+    out := GonePart()
+    mine := fs
+    while mine.len > 0 {
+        f := mine.pop()
+        out.gone.add(gone_stmts(f.body))
+        out.funcs.add(f)
+    }
+    return out
+}
+
+// Is there a `destroy` or an `await` in these statements? Without one no
+// variable ever stops existing, so the check has nothing to find. (Looks
+// where Flow.stmt and Flow.expr look.)
+fn gone_stmts(TStmt[] ss) -> bool {
+    for s in ss {
+        if gone_stmt(s) {
+            return true
+        }
+    }
+    return false
+}
+
+fn gone_stmt(TStmt s) -> bool {
+    switch s {
+        case Decl(r, e): return gone_expr(e)
+        case Replace(r, e): return gone_expr(e)
+        case Assign(p, e, sp): return gone_expr(e)
+        case OpAssign(p, op, e, sp): return gone_expr(e)
+        case Do(e): return gone_expr(e)
+        case Print(ps): return gone_pieces(ps)
+        case Assert(c, ps): return gone_expr(c) or gone_pieces(ps)
+        case ListAdd(sl, v): return gone_expr(v) or gone_slot(sl)
+        case SetField(sl, op, v, sp): return gone_expr(v) or gone_slot(sl)
+        case ListClear(sl): return gone_slot(sl)
+        case ListInsert(sl, index, value, sp): return gone_expr(value) or gone_slot(sl) or gone_expr(index)
+        case Destroy(r, ty, sp): return true
+        case IfStmt(arms, els):
+            for a in arms {
+                if gone_expr(a.cond) or gone_stmts(a.body) {
+                    return true
+                }
+            }
+            return els.present and gone_stmts(els.stmts)
+        case WhileStmt(c, body): return gone_expr(c) or gone_stmts(body)
+        case ForStmt(fl): return gone_expr(fl.start) or gone_expr(fl.end) or gone_stmts(fl.body)
+        case SwitchStmt(subject, cases, dflt):
+            if subject != none {
+                if gone_expr(subject.value) {
+                    return true
+                }
+            }
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e):
+                            if gone_expr(e) {
+                                return true
+                            }
+                        default:
+                    }
+                }
+                if gone_stmts(c.body) {
+                    return true
+                }
+            }
+            return dflt.present and gone_stmts(dflt.stmts)
+        case ReturnStmt(e):
+            if e != none {
+                return gone_expr(e.value)
+            }
+            return false
+        default: return false
+    }
+}
+
+fn gone_slot(Slot s) -> bool {
+    for step in s.path {
+        switch step {
+            case ItemStep(i):
+                if gone_expr(i) {
+                    return true
+                }
+            default:
+        }
+    }
+    return false
+}
+
+fn gone_exprs(TExpr[] xs) -> bool {
+    for x in xs {
+        if gone_expr(x) {
+            return true
+        }
+    }
+    return false
+}
+
+fn gone_args(TArg[] args) -> bool {
+    for a in args {
+        switch a {
+            case Val(v):
+                if gone_expr(v) {
+                    return true
+                }
+            default:
+        }
+    }
+    return false
+}
+
+fn gone_pieces(Piece[] ps) -> bool {
+    for p in ps {
+        switch p {
+            case Value(v):
+                if gone_expr(v) {
+                    return true
+                }
+            default:
+        }
+    }
+    return false
+}
+
+fn gone_expr(TExpr e) -> bool {
+    switch e.kind {
+        case Await(p): return true
+        case Wait(a, how): return gone_expr(a)
+        case Key(a): return gone_expr(a)
+        case Unary(op, a): return gone_expr(a)
+        case Cast(a): return gone_expr(a)
+        case StrLen(a): return gone_expr(a)
+        case OptValue(a): return gone_expr(a)
+        case Exit(a): return gone_expr(a)
+        case Binary(op, a, b): return gone_expr(a) or gone_expr(b)
+        case StrEq(a, b): return gone_expr(a) or gone_expr(b)
+        case StrAt(a, b): return gone_expr(a) or gone_expr(b)
+        case StrDecode(a, b): return gone_expr(a) or gone_expr(b)
+        case StrNext(a, b): return gone_expr(a) or gone_expr(b)
+        case OptOr(a, b): return gone_expr(a) or gone_expr(b)
+        case RandRange(a, b): return gone_expr(a) or gone_expr(b)
+        case Call(f, args): return gone_args(args)
+        case Spawn(f, args): return gone_args(args)
+        case Thread(f, args): return gone_args(args)
+        case Concat(ps): return gone_pieces(ps)
+        case Method(m, xs): return gone_exprs(xs)
+        case ListLit(xs): return gone_exprs(xs)
+        case StructNew(id, xs): return gone_exprs(xs)
+        case File(op, xs): return gone_exprs(xs)
+        case Index(a, b): return gone_expr(a) or gone_expr(b)
+        case ListLen(a): return gone_expr(a)
+        case Parse(a): return gone_expr(a)
+        case Field(a, i): return gone_expr(a)
+        case ListPop(s): return gone_slot(s)
+        case ListRemove(s, i): return gone_slot(s) or gone_expr(i)
+        case Input(prompt, has_place, place, hidden): return gone_pieces(prompt)
+        default: return false
+    }
+}
+
+fn Flow.check(mut self, Func func) -> Diag[] {
+    self.quiet = 0
+    self.diags.clear()
+    self.loops.clear()
+    self.block(func.body, St())
+    // the same use can be reported from several passes; keep the first of each
+    bool[string] seen := {}
+    Diag[] out := []
+    for d in self.diags {
+        k := "{d.span}\x01{d.msg}"
+        if !(k in seen) {
+            seen[k] = true
+            out.add(d)
+        }
+    }
+    return out
+}
+
+fn Flow.name(self, int k) -> string {
+    if key_is_global(k) {
+        return self.globals[key_index(k)].name
+    }
+    return self.locals[k].name
+}
+
+fn Flow.line(self, int.long sp) -> int {
+    line, col := self.srcs[span_file(sp)].line_col(span_lo(sp))
+    return line
+}
+
+fn Flow.use_var(mut self, int k, int.long sp, St st) {
+    if self.quiet > 0 or !(k in st.at) {
+        return
+    }
+    name := self.name(k)
+    at := st.at[k]
+    line := self.line(at)
+    d := Diag(has_span = true, span = sp)
+    h := st.how[k]
+    if h == GONE_DESTROYED {
+        d.msg = "`{name}` was destroyed on line {line}"
+        d.label = "it doesn't exist anymore"
+        d.notes.add("make a new one with {name} := ...")
+    } else if h == GONE_MAYBE {
+        d.msg = "`{name}` might be destroyed here (line {line})"
+        d.label = "destroyed on some paths"
+        d.notes.add("make a new one with {name} := ... before using it")
+    } else if h == GONE_AWAITED {
+        d.msg = "`{name}` was already awaited on line {line}"
+        d.label = "a task gives its result once"
+        d.notes.add("keep the result in a variable: x := await t")
+    } else {
+        d.msg = "`{name}` might be awaited already here (line {line})"
+        d.label = "awaited on some paths"
+        d.notes.add("keep the result in a variable: x := await t")
+    }
+    self.diags.add(d)
+}
+
+fn Flow.place(mut self, int.long p, int.long sp, St st) {
+    self.use_var(ref_key(place_var(p)), sp, st)
+}
+
+fn Flow.slot(mut self, Slot s, mut St st) {
+    for step in s.path {
+        switch step {
+            case ItemStep(i): self.expr(i, st)
+            default:
+        }
+    }
+    self.place(s.root, s.span, st)
+}
+
+fn Flow.exprs(mut self, TExpr[] xs, mut St st) {
+    for x in xs {
+        self.expr(x, st)
+    }
+}
+
+fn Flow.args(mut self, TArg[] args, mut St st) {
+    for a in args {
+        switch a {
+            case Val(v): self.expr(v, st)
+            case Ref(p, sp): self.place(p, sp, st)
+        }
+    }
+}
+
+fn Flow.pieces(mut self, Piece[] ps, mut St st) {
+    for p in ps {
+        switch p {
+            case Value(v): self.expr(v, st)
+            default:
+        }
+    }
+}
+
+fn Flow.expr(mut self, TExpr e, mut St st) {
+    switch e.kind {
+        case Load(p): self.place(p, e.span, st)
+        case Take(p): self.place(p, e.span, st)
+        case TakeField(p, s, i): self.place(p, e.span, st)
+        case Address(p): self.place(p, e.span, st)
+        case TaskDone(p): self.place(p, e.span, st)
+        case AwaitAll(p): self.place(p, e.span, st)
+        case Await(p):
+            self.place(p, e.span, st)
+            k := ref_key(place_var(p))
+            st.at[k] = e.span
+            st.how[k] = GONE_AWAITED
+        case Wait(a, how): self.expr(a, st)
+        case Key(a): self.expr(a, st)
+        case Unary(op, a): self.expr(a, st)
+        case Cast(a): self.expr(a, st)
+        case StrLen(a): self.expr(a, st)
+        case OptValue(a): self.expr(a, st)
+        case Exit(a): self.expr(a, st)
+        case Binary(op, a, b):
+            self.expr(a, st)
+            self.expr(b, st)
+        case StrEq(a, b):
+            self.expr(a, st)
+            self.expr(b, st)
+        case StrAt(a, b):
+            self.expr(a, st)
+            self.expr(b, st)
+        case StrDecode(a, b):
+            self.expr(a, st)
+            self.expr(b, st)
+        case StrNext(a, b):
+            self.expr(a, st)
+            self.expr(b, st)
+        case OptOr(a, b):
+            self.expr(a, st)
+            self.expr(b, st)
+        case RandRange(a, b):
+            self.expr(a, st)
+            self.expr(b, st)
+        case Call(f, args): self.args(args, st)
+        case Spawn(f, args): self.args(args, st)
+        case Thread(f, args): self.args(args, st)
+        case Concat(ps): self.pieces(ps, st)
+        case Method(m, xs): self.exprs(xs, st)
+        case ListLit(xs): self.exprs(xs, st)
+        case StructNew(id, xs): self.exprs(xs, st)
+        case File(op, xs): self.exprs(xs, st)
+        case Index(a, b):
+            self.expr(a, st)
+            self.expr(b, st)
+        case ListLen(a): self.expr(a, st)
+        case Parse(a): self.expr(a, st)
+        case Field(a, i): self.expr(a, st)
+        case ListPop(s): self.slot(s, st)
+        case ListRemove(s, i):
+            self.slot(s, st)
+            self.expr(i, st)
+        case Input(prompt, has_place, place, hidden):
+            self.pieces(prompt, st)
+            if has_place {
+                self.place(place, e.span, st)
+            }
+        default:
+    }
+}
+
+fn Flow.block(mut self, TStmt[] ss, St st) -> St {
+    cur := st
+    for s in ss {
+        cur = self.stmt(s, cur)
+        if cur.none {
+            return cur
+        }
+    }
+    return cur
+}
+
+// A loop: the state at its top is found by going round quietly until it
+// stops changing (at most 8 times), then the body is checked once more,
+// reporting. `cond`: the while loop's condition (none for a for loop).
+fn Flow.run_loop(mut self, St entry, TExpr? cond, TStmt[] body) -> St {
+    head := entry
+    self.quiet += 1
+    for round in 0..8 {
+        s := head
+        if cond != none {
+            self.expr(cond.value, s)
+        }
+        self.loops.add(LoopExits())
+        end := self.block(body, s)
+        exits := self.loops.pop()
+        St[] backs := [end]
+        backs.extend(exits.conts)
+        back := st_merge_all(backs)
+        next := entry
+        if !back.none {
+            next = st_merge(entry, back)
+        }
+        if next.same(head) {
+            break
+        }
+        head = next
+    }
+    self.quiet -= 1
+    s := head
+    if cond != none {
+        self.expr(cond.value, s)
+    }
+    self.loops.add(LoopExits())
+    self.block(body, s)
+    exits := self.loops.pop()
+    St[] outs := [s]
+    outs.extend(exits.breaks)
+    return st_merge_all(outs)
+}
+
+fn Flow.stmt(mut self, TStmt s, St start) -> St {
+    st := start
+    switch s {
+        case Decl(r, e):
+            self.expr(e, st)
+            st.at.remove(ref_key(r))
+            st.how.remove(ref_key(r))
+        case Replace(r, e):
+            self.expr(e, st)
+            st.at.remove(ref_key(r))
+            st.how.remove(ref_key(r))
+        case Assign(p, e, sp):
+            self.expr(e, st)
+            self.place(p, sp, st)
+        case OpAssign(p, op, e, sp):
+            self.expr(e, st)
+            self.place(p, sp, st)
+        case IncDec(p, up, sp): self.place(p, sp, st)
+        case Do(e):
+            self.expr(e, st)
+            switch e.kind {
+                case Exit(a): return st_unreached()
+                default:
+            }
+        case Print(ps): self.pieces(ps, st)
+        case Assert(c, ps):
+            self.expr(c, st)
+            self.pieces(ps, st)
+        case ListAdd(sl, v):
+            self.expr(v, st)
+            self.slot(sl, st)
+        case SetField(sl, op, v, sp):
+            self.expr(v, st)
+            self.slot(sl, st)
+        case ListClear(sl): self.slot(sl, st)
+        case ListInsert(sl, index, value, sp):
+            self.expr(value, st)
+            self.slot(sl, st)
+            self.expr(index, st)
+        case Destroy(r, ty, sp):
+            k := ref_key(r)
+            if k in st.at and self.quiet == 0 {
+                name := self.name(k)
+                h := st.how[k]
+                word := "is already"
+                if h >= GONE_MAYBE {
+                    word = "might already be"
+                }
+                how := "destroyed"
+                if h & 1 == GONE_AWAITED {
+                    how = "awaited"
+                }
+                line := self.line(st.at[k])
+                self.diags.add(Diag(msg = "`{name}` {word} {how} (line {line})", has_span = true, span = sp))
+            }
+            st.at[k] = sp
+            st.how[k] = GONE_DESTROYED
+        case IfStmt(arms, els):
+            St[] outs := []
+            for a in arms {
+                self.expr(a.cond, st)
+                outs.add(self.block(a.body, st))
+            }
+            if els.present {
+                outs.add(self.block(els.stmts, st))
+            } else {
+                outs.add(st)
+            }
+            return st_merge_all(outs)
+        case WhileStmt(c, body): return self.run_loop(st, c, body)
+        case ForStmt(fl):
+            self.expr(fl.start, st)
+            self.expr(fl.end, st)
+            TExpr? no := none
+            return self.run_loop(st, no, fl.body)
+        case SwitchStmt(subject, cases, dflt):
+            if subject != none {
+                self.expr(subject.value, st)
+            }
+            for c in cases {
+                for p in c.pats {
+                    switch p {
+                        case CondPat(e): self.expr(e, st)
+                        default:
+                    }
+                }
+            }
+            St[] outs := []
+            carry := st_unreached()
+            for c in cases {
+                begin := st
+                if !carry.none {
+                    begin = st_merge(carry, st)
+                    carry = st_unreached()
+                }
+                end := self.block(c.body, begin)
+                if c.falls {
+                    // (an end that's never reached carries nothing on)
+                    carry = end
+                } else {
+                    outs.add(end)
+                }
+            }
+            if dflt.present {
+                begin := st
+                if !carry.none {
+                    begin = st_merge(carry, st)
+                }
+                outs.add(self.block(dflt.stmts, begin))
+            } else {
+                outs.add(st)
+            }
+            return st_merge_all(outs)
+        case BreakStmt:
+            if self.loops.len > 0 {
+                self.loops[self.loops.len - 1].breaks.add(st)
+            }
+            return st_unreached()
+        case ContinueStmt:
+            if self.loops.len > 0 {
+                self.loops[self.loops.len - 1].conts.add(st)
+            }
+            return st_unreached()
+        case ReturnStmt(e):
+            if e != none {
+                self.expr(e.value, st)
+            }
+            return st_unreached()
+    }
+    return st
+}

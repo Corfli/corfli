@@ -1,0 +1,59 @@
+include modules/sockets
+
+// An echo server and two clients, all in this program (the server runs on
+// another core). Nothing leaves the computer.
+fn echo_server(Socket listening, int clients) -> int {
+    listener := listening
+    lines := 0
+    for k in 0..clients {
+        c := listener.accept(5000)
+        if !c.open {
+            break
+        }
+        while true {
+            line := c.read_line()
+            if line == "" and !c.open {
+                break
+            }
+            lines += 1
+            if line == "bye" {
+                c.send("see you\n")
+                break
+            }
+            c.send("you said: {line}\n")
+        }
+        c.close()
+    }
+    listener.close()
+    return lines
+}
+
+server := tcp_listen(0, "127.0.0.1")
+print("listening:", server.open)
+worker := thread echo_server(server, 2)
+
+for who in ["noa", "dan"] {
+    s := tcp_connect("127.0.0.1", server.port)
+    s.send("hello from {who}\n")
+    print(s.read_line())
+    s.send("bye\n")
+    print(s.read_line(), "/ closed:", s.read_line() == "" and s.ended)
+    s.close()
+}
+print("lines the server got:", await worker)
+
+// UDP: single packets, no connection
+a := udp_open(0, "127.0.0.1")
+b := udp_open(0, "127.0.0.1")
+a.send_to("127.0.0.1", b.port, net_bytes("ping"))
+got := b.receive()
+print(net_text(got), "from", b.from_ip)
+b.reply([1, 2, 3])
+print(a.receive())
+
+// a connection that can't be made says why
+nobody := tcp_connect("no-such-host.invalid", 80)
+print(nobody.open, nobody.error)
+
+print(dns_lookup("localhost"), dns_lookup("10.1.2.3"))
+print(base64_text(net_bytes("corfli")), net_text(base64_bytes("Y29yZmxp")))

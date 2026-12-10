@@ -1,0 +1,12 @@
+int[string] m := {}
+for i in 0..300000 {
+    m["key{i}"] = i
+}
+int.long total := 0
+for r in 0..3 {
+    for i in 0..300000 {
+        total += m["key{i}"]
+        if m.has("no{i}") { total += 1 }
+    }
+}
+print(total, m.len)

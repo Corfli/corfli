@@ -1,0 +1,14 @@
+// maps with unsigned int.long keys of 2^63 and up (they hash by their bits)
+int[unsigned int.long] um := {}
+for i in 0..40 {
+    um[18446744073709551615 - unsigned int.long(i) * 1000000007] = i
+}
+um[9223372036854775808] = 99
+print(um.len, um[18446744073709551615], um[9223372036854775808], 5 in um)
+int[int.long] sm := {-1: 1, -9223372036854775807: 2, 9223372036854775807: 3}
+for i in 0..20 {
+    sm[int.long(i) * -77777777777] = i
+}
+print(sm.len, sm[-1], sm[9223372036854775807])
+um.remove(9223372036854775808)
+print(um.len, 9223372036854775808 in um)

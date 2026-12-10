@@ -1,0 +1,68 @@
+// x op= f(), x.f = f(), xs.add(f()) where f changes or replaces x: the
+// value is worked out first, then the slot is found (in the struct or
+// list as it is then) and changed; the same on every target
+struct S {
+    int a
+    string s
+    int[] l
+}
+int gi := 1
+S gst := S(a = 1, s = "o", l = [1])
+int[] gl := [1, 2]
+string gs := "o"
+string[] gsl := ["o"]
+
+fn fi() -> int {
+    gi = 100
+    gst.a = 100
+    gl[0] = 100
+    return 2
+}
+
+fn fs() -> string {
+    gs = "NEW"
+    gst.s = "NEW"
+    gsl[0] = "NEW"
+    return "+f"
+}
+
+fn rep() -> string {
+    gst = S(a = 9, s = "R", l = [9])
+    gsl = ["X", "Y"]
+    return "+r"
+}
+
+fn repn() -> int {
+    gst = S(a = 7, s = "R", l = [7])
+    gl = [5, 6]
+    return 3
+}
+
+fn more() -> int {
+    gl.add(50)
+    gst.l.add(60)
+    return 4
+}
+
+gi += fi()
+gst.a += fi()
+gl[0] += fi()
+print(gi, gst.a, gl)
+gs += fs()
+gst.s += fs()
+gsl[0] += fs()
+print(gs, gst.s, gsl)
+gst.s += rep()
+print(gst.a, gst.s, gst.l)
+gst.s = gst.s + rep()
+print(gst.a, gst.s)
+gsl[0] += rep()
+print(gsl)
+gst.a += repn()
+gl[1] += repn()
+print(gst.a, gst.l, gl)
+gl.add(more())
+gst.l.add(more())
+print(gl, gst.l)
+gl.add(repn())
+print(gl)

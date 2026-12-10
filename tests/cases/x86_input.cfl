@@ -1,0 +1,19 @@
+// reads 5000 int.long lines from input: sums with wrapping, min, max, order
+int.long total := 0
+int.long[] xs := []
+while true {
+    line := input()
+    if line == "end" {
+        break
+    }
+    int.long v := int.long(line)
+    xs.add(v)
+    total = wrap_add(total, v)
+}
+xs.sort()
+print(xs.len, total, xs[0], xs[xs.len - 1], xs[2500], xs.min(), xs.max())
+int.long h := 0
+for x in xs {
+    h = wrap_add(wrap_mul(h, 31), x >> 7)
+}
+print(h)

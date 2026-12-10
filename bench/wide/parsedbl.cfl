@@ -1,0 +1,11 @@
+string[] xs := []
+for i in 0..1000 {
+    xs.add("{double(i) * 3.25 + 0.125}")
+}
+s := 0.0
+for r in 0..1000 {
+    for x in xs {
+        s += double(x)
+    }
+}
+print(s)

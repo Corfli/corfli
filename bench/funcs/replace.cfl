@@ -1,0 +1,6 @@
+s := "the quick brown fox jumps over the lazy dog ".repeat(5000)
+total := 0
+for i in 0..200 {
+    total += s.replace("the", "a").len
+}
+print(total)

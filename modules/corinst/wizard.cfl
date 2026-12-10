@@ -1,0 +1,758 @@
+// corinst's window on Windows: the classic setup wizard. Windows' own
+// controls (buttons, check boxes, a text box, a progress bar) in a fixed
+// window, Windows' own DefWindowProc running it; corinst reads what happens
+// from the message queue. The white banner at the top and the colored panel
+// of the first and last pages are pictures drawn once per page, shown by
+// static controls, so Windows repaints them itself.
+//
+// Buttons are push-like check boxes: a click ticks one, and the loop sees
+// that, acts on it and unticks it (a plain button would tell only the
+// window procedure, which is Windows' here).
+
+include win.cfl
+
+const CI_W := 500
+const CI_H := 364
+const CI_SIDE := 164
+const CI_TOP := 58
+
+// what wait() reports
+const CI_EV_NEXT := 1
+const CI_EV_CANCEL := 2
+const CI_EV_BACK := 3
+const CI_EV_BROWSE := 4
+const CI_EV_CHANGE := 5
+const CI_EV_CLOSE := 6
+
+const CI_ID_NEXT := 1
+const CI_ID_CANCEL := 2
+const CI_ID_BACK := 3
+const CI_ID_BROWSE := 4
+
+struct CiWin {
+    bool open
+    bool shown
+    int.long hwnd
+    int.long inst
+    int dpi
+    int.long font
+    int.long bold
+    int.long big
+    int.long icon
+    int.long icon_small
+    int.long icon_head
+    int.long icon_side
+    // what stays: the banner, the side panel, the lines, the buttons
+    int.long banner
+    int.long banner_line
+    int.long side
+    int.long bottom_line
+    int.long bottom_full
+    int.long brand
+    int.long back
+    int.long next
+    int.long cancel
+    // the page's own controls
+    int.long[] page
+    // the check boxes and radio buttons the page has, and how they were
+    int.long[] checks
+    bool[] was
+    int.long browse
+    int.long edit
+    int.long bar
+    byte[] msg
+    string title
+    int accent
+    string brand_text
+}
+
+fn CiWin.px(self, int v) -> int {
+    return v * self.dpi / 96
+}
+
+// ---------- making it ----------
+
+// Windows' look for controls (Common Controls 6): an activation context
+// from a manifest, made before any window. Without it controls still work,
+// in the old look.
+fn ci_visual_styles() {
+    xml := "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n" + "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">" + "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>" + "</assembly>\r\n"
+    tmp := ci_expand("%TEMP%")
+    if tmp == "%TEMP%" or tmp == "" {
+        return
+    }
+    file := ci_join(tmp, "corinst-{unsafe win("GetCurrentProcessId") & 0xFFFFFFFF}.manifest")
+    if ci_write(file, to_bytes(xml)) != "" {
+        return
+    }
+    src := ci_wstr(file)
+    // ACTCTXW (56 bytes, 32 with 4-byte pointers)
+    ctx := ci_zeros(56)
+    asize := 56
+    if ci_ptr() == 4 {
+        asize = 32
+    }
+    ci_set32(ctx, 0, asize)
+    ci_set_ptr(ctx, 8, unsafe memory(src))
+    h := unsafe win("CreateActCtxW", unsafe memory(ctx))
+    if h != -1 and h != 0 {
+        cookie := ci_zeros(8)
+        unsafe win("ActivateActCtx", h, unsafe memory(cookie))
+    }
+    ci_remove_file(file)
+    // the progress bar's class, for the old look too (ICC_PROGRESS_CLASS)
+    icc := ci_zeros(8)
+    ci_set32(icc, 0, 8)
+    ci_set32(icc, 4, 0x20)
+    unsafe win("comctl32.InitCommonControlsEx", unsafe memory(icc))
+    // the license box
+    lib := ci_wstr("msftedit.dll")
+    unsafe win("LoadLibraryW", unsafe memory(lib))
+}
+
+// The fonts Windows uses in its own message boxes (Segoe UI 9 on Windows
+// 10), plain, bold, and bigger bold for page titles.
+fn CiWin.fonts(mut self) {
+    ncm := ci_zeros(504)
+    ci_set32(ncm, 0, 504)
+    // SPI_GETNONCLIENTMETRICS
+    if ci_u32(unsafe win("user32.SystemParametersInfoW", 0x29, 504, unsafe memory(ncm), 0)) == 0 {
+        // DEFAULT_GUI_FONT
+        self.font = unsafe win("gdi32.GetStockObject", 17)
+        self.bold = self.font
+        self.big = self.font
+        return
+    }
+    lf := ncm.slice(408, 500)
+    self.font = unsafe win("gdi32.CreateFontIndirectW", unsafe memory(lf))
+    ci_set32(lf, 16, 700)
+    self.bold = unsafe win("gdi32.CreateFontIndirectW", unsafe memory(lf))
+    height := ci_i32(ci_get32(lf, 0))
+    ci_set32(lf, 0, (height * 16 / 10) & 0xFFFFFFFF)
+    self.big = unsafe win("gdi32.CreateFontIndirectW", unsafe memory(lf))
+}
+
+// An icon at a size: from the installer's .ico (its bytes, or none) or
+// Windows Installer's own.
+fn ci_icon(byte[] ico, int size) -> int.long {
+    if ico.len >= 6 and ci_get32(ico, 0) & 0xFFFF == 0 and ci_get32(ico, 2) & 0xFFFF == 1 {
+        n := int(ci_get32(ico, 4) & 0xFFFF)
+        best := -1
+        best_w := 0
+        for k in 0..n {
+            e := 6 + 16 * k
+            if e + 16 > ico.len {
+                break
+            }
+            w := int(ico[e])
+            if w == 0 {
+                w = 256
+            }
+            // the smallest one at least as big, else the biggest
+            if best < 0 or (w >= size and (best_w < size or w < best_w)) or (best_w < size and w > best_w) {
+                best = k
+                best_w = w
+            }
+        }
+        if best >= 0 {
+            e := 6 + 16 * best
+            len := int(ci_get32(ico, e + 8))
+            at := int(ci_get32(ico, e + 12))
+            if at + len <= ico.len and len > 0 {
+                img := ico.slice(at, at + len)
+                h := unsafe win("user32.CreateIconFromResourceEx", unsafe memory(img), len, 1, 0x30000, size, size, 0)
+                if h != 0 {
+                    return h
+                }
+            }
+        }
+    }
+    file := ci_wstr(ci_expand("%SystemRoot%\\System32\\msiexec.exe"))
+    out := ci_zeros(8)
+    unsafe win("user32.PrivateExtractIconsW", unsafe memory(file), 0, size, size, unsafe memory(out), 0, 1, 0)
+    return ci_get64(out, 0)
+}
+
+fn CiWin.make(mut self, int.long ex, string cls, string text, int.long style, int x, int y, int w, int h, int id) -> int.long {
+    c := ci_wstr(cls)
+    t := ci_wstr(text.replace("\r\n", "\n").replace("\n", "\r\n"))
+    // WS_CHILD | WS_VISIBLE
+    hw := unsafe win("user32.CreateWindowExW", ex, unsafe memory(c), unsafe memory(t), style | 0x50000000, self.px(x), self.px(y), self.px(w), self.px(h), self.hwnd, id, self.inst, 0)
+    if hw != 0 {
+        // WM_SETFONT
+        unsafe win("user32.SendMessageW", hw, 0x30, self.font, 0)
+    }
+    return hw
+}
+
+fn ci_send(int.long hwnd, int msg, int.long w, int.long l) -> int.long {
+    return unsafe win("user32.SendMessageW", hwnd, msg, w, l)
+}
+
+fn ci_set_text(int.long hwnd, string text) {
+    t := ci_wstr(text.replace("\r\n", "\n").replace("\n", "\r\n"))
+    unsafe win("user32.SetWindowTextW", hwnd, unsafe memory(t))
+}
+
+fn ci_window_text(int.long hwnd) -> string {
+    n := int(ci_u32(unsafe win("user32.GetWindowTextLengthW", hwnd)))
+    buf := ci_zeros(2 * n + 4)
+    unsafe win("user32.GetWindowTextW", hwnd, unsafe memory(buf), n + 1)
+    return ci_from_wide(buf, 0, -1)
+}
+
+fn ci_show(int.long hwnd, bool on) {
+    if on {
+        unsafe win("user32.ShowWindow", hwnd, 5)
+    } else {
+        unsafe win("user32.ShowWindow", hwnd, 0)
+    }
+}
+
+fn ci_enable(int.long hwnd, bool on) {
+    v := 0
+    if on {
+        v = 1
+    }
+    unsafe win("user32.EnableWindow", hwnd, v)
+}
+
+fn ci_checked(int.long hwnd) -> bool {
+    // BM_GETCHECK
+    return ci_send(hwnd, 0xF0, 0, 0) & 0xFFFFFFFF == 1
+}
+
+fn ci_check(int.long hwnd, bool on) {
+    v := 0
+    if on {
+        v = 1
+    }
+    // BM_SETCHECK
+    ci_send(hwnd, 0xF1, v, 0)
+}
+
+// Opens the window (hidden until a page is shown). False: Windows wouldn't.
+fn CiWin.start(mut self, string title, byte[] ico, int accent, string brand) -> bool {
+    self.title = title
+    self.accent = accent
+    self.brand_text = brand
+    ci_visual_styles()
+    unsafe win("user32.SetProcessDPIAware")
+    dc := unsafe win("user32.GetDC", 0)
+    // LOGPIXELSX
+    self.dpi = int(ci_u32(unsafe win("gdi32.GetDeviceCaps", dc, 88)))
+    unsafe win("user32.ReleaseDC", 0, dc)
+    if self.dpi < 96 {
+        self.dpi = 96
+    }
+    self.fonts()
+    // COM, which the folder picker needs (COINIT_APARTMENTTHREADED)
+    unsafe win("ole32.CoInitializeEx", 0, 2)
+    self.inst = unsafe win("GetModuleHandleW", 0)
+    // SM_CXICON, SM_CXSMICON
+    self.icon = ci_icon(ico, int(ci_u32(unsafe win("user32.GetSystemMetrics", 11))))
+    self.icon_small = ci_icon(ico, int(ci_u32(unsafe win("user32.GetSystemMetrics", 49))))
+    self.icon_head = ci_icon(ico, self.px(32))
+    self.icon_side = ci_icon(ico, self.px(48))
+    cls := ci_wstr("CorinstSetup")
+    // WNDCLASSEXW: size, style, the procedure, 2 ints, then 7 handles and
+    // pointers (80 bytes, 48 with 4-byte pointers)
+    w := ci_ptr()
+    wc := ci_zeros(80)
+    ci_set32(wc, 0, 16 + 8 * w)
+    ci_set_ptr(wc, 8, unsafe win_function("user32.DefWindowProcW"))
+    ci_set_ptr(wc, 16 + w, self.inst)
+    ci_set_ptr(wc, 16 + 2 * w, self.icon)
+    ci_set_ptr(wc, 16 + 3 * w, unsafe win("user32.LoadCursorW", 0, 32512))
+    // COLOR_BTNFACE + 1
+    ci_set_ptr(wc, 16 + 4 * w, 16)
+    ci_set_ptr(wc, 16 + 6 * w, unsafe memory(cls))
+    ci_set_ptr(wc, 16 + 7 * w, self.icon_small)
+    unsafe win("user32.RegisterClassExW", unsafe memory(wc))
+    // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
+    style := int.long(0x00C00000 | 0x00080000 | 0x00020000 | 0x02000000)
+    rect := ci_zeros(16)
+    ci_set32(rect, 8, self.px(CI_W))
+    ci_set32(rect, 12, self.px(CI_H))
+    unsafe win("user32.AdjustWindowRectEx", unsafe memory(rect), style, 0, 0)
+    ow := ci_i32(ci_get32(rect, 8)) - ci_i32(ci_get32(rect, 0))
+    oh := ci_i32(ci_get32(rect, 12)) - ci_i32(ci_get32(rect, 4))
+    // in the middle of the work area (SPI_GETWORKAREA)
+    work := ci_zeros(16)
+    unsafe win("user32.SystemParametersInfoW", 0x30, 0, unsafe memory(work), 0)
+    wx := ci_i32(ci_get32(work, 0))
+    wy := ci_i32(ci_get32(work, 4))
+    ww := ci_i32(ci_get32(work, 8)) - wx
+    wh := ci_i32(ci_get32(work, 12)) - wy
+    x := wx + (ww - ow) / 2
+    y := wy + (wh - oh) / 2
+    t := ci_wstr(title)
+    self.hwnd = unsafe win("user32.CreateWindowExW", 0, unsafe memory(cls), unsafe memory(t), style, x, y, ow, oh, 0, 0, self.inst, 0)
+    if self.hwnd == 0 {
+        return false
+    }
+    self.msg = ci_zeros(48)
+    // the parts every page has
+    // SS_BITMAP
+    self.banner = self.make(0, "STATIC", "", 0x0E, 0, 0, CI_W, CI_TOP, 0)
+    self.banner_line = self.line(0, CI_TOP, CI_W)
+    self.side = self.make(0, "STATIC", "", 0x0E, 0, 0, CI_SIDE, CI_H - 48, 0)
+    // the line above the buttons: after the branding on inner pages, the
+    // whole width on the first and last
+    self.bottom_full = self.line(0, CI_H - 48, CI_W)
+    self.bottom_line = self.bottom_full
+    if brand != "" {
+        // greyed text (WS_DISABLED), SS_NOPREFIX, on the line
+        self.brand = self.make(0, "STATIC", brand, 0x08000000 | 0x80, 10, CI_H - 56, 200, 14, 0)
+        bw := self.text_width(brand, self.font) * 96 / self.dpi + 16
+        self.bottom_line = self.line(bw, CI_H - 48, CI_W - bw)
+    }
+    // BS_AUTOCHECKBOX | BS_PUSHLIKE | WS_TABSTOP
+    pushlike := int.long(0x3 | 0x1000 | 0x10000)
+    self.back = self.make(0, "BUTTON", "< &Back", pushlike, CI_W - 245, CI_H - 35, 75, 23, CI_ID_BACK)
+    self.next = self.make(0, "BUTTON", "&Next >", pushlike, CI_W - 170, CI_H - 35, 75, 23, CI_ID_NEXT)
+    self.cancel = self.make(0, "BUTTON", "Cancel", pushlike, CI_W - 85, CI_H - 35, 75, 23, CI_ID_CANCEL)
+    self.open = true
+    return true
+}
+
+// How wide text is in a font, in pixels.
+fn CiWin.text_width(self, string text, int.long font) -> int {
+    dc := unsafe win("user32.GetDC", self.hwnd)
+    old := unsafe win("gdi32.SelectObject", dc, font)
+    w := ci_wstr(text)
+    size := ci_zeros(8)
+    unsafe win("gdi32.GetTextExtentPoint32W", dc, unsafe memory(w), (w.len - 2) / 2, unsafe memory(size))
+    unsafe win("gdi32.SelectObject", dc, old)
+    unsafe win("user32.ReleaseDC", self.hwnd, dc)
+    return int(ci_get32(size, 0))
+}
+
+// A separator: an etched line (the shadow color over the highlight), as a
+// picture so it shows the same everywhere.
+fn CiWin.line(mut self, int x, int y, int w) -> int.long {
+    pw := self.px(w)
+    dc, bmp := ci_canvas(pw, 2)
+    // COLOR_3DSHADOW, COLOR_3DHILIGHT
+    ci_fill(dc, 0, 0, pw, 1, ci_u32(unsafe win("user32.GetSysColor", 16)))
+    ci_fill(dc, 0, 1, pw, 1, ci_u32(unsafe win("user32.GetSysColor", 20)))
+    unsafe win("gdi32.DeleteDC", dc)
+    hw := self.make(0, "STATIC", "", 0x0E, x, y, w, 2, 0)
+    // STM_SETIMAGE
+    ci_send(hw, 0x172, 0, bmp)
+    return hw
+}
+
+fn CiWin.close(mut self) {
+    if self.open {
+        unsafe win("user32.DestroyWindow", self.hwnd)
+        self.open = false
+    }
+}
+
+// ---------- the pictures ----------
+
+// A picture to draw into: a memory DC holding a 24-bit bitmap (no alpha,
+// so static controls show it as it is). Gives the DC and the bitmap.
+fn ci_canvas(int w, int h) -> (int.long, int.long) {
+    screen := unsafe win("user32.GetDC", 0)
+    dc := unsafe win("gdi32.CreateCompatibleDC", screen)
+    unsafe win("user32.ReleaseDC", 0, screen)
+    info := ci_zeros(44)
+    ci_set32(info, 0, 40)
+    ci_set32(info, 4, w)
+    ci_set32(info, 8, (-h) & 0xFFFFFFFF)
+    ci_set32(info, 12, 1 | 24 << 16)
+    bits := ci_zeros(8)
+    bmp := unsafe win("gdi32.CreateDIBSection", dc, unsafe memory(info), 0, unsafe memory(bits), 0, 0)
+    unsafe win("gdi32.SelectObject", dc, bmp)
+    return dc, bmp
+}
+
+fn ci_fill(int.long dc, int x, int y, int w, int h, int.long bgr) {
+    r := ci_zeros(16)
+    ci_set32(r, 0, x)
+    ci_set32(r, 4, y)
+    ci_set32(r, 8, x + w)
+    ci_set32(r, 12, y + h)
+    brush := unsafe win("gdi32.CreateSolidBrush", bgr)
+    unsafe win("user32.FillRect", dc, unsafe memory(r), brush)
+    unsafe win("gdi32.DeleteObject", brush)
+}
+
+// Text in a box (DT_ flags: 0x10 word break, 0x800 no & prefix, 0x8000
+// ... at the end, 0x20 one line, 1 centered).
+fn ci_draw_text(int.long dc, string text, int.long font, int.long bgr, int x, int y, int w, int h, int flags) {
+    unsafe win("gdi32.SelectObject", dc, font)
+    unsafe win("gdi32.SetTextColor", dc, bgr)
+    // TRANSPARENT
+    unsafe win("gdi32.SetBkMode", dc, 1)
+    r := ci_zeros(16)
+    ci_set32(r, 0, x)
+    ci_set32(r, 4, y)
+    ci_set32(r, 8, x + w)
+    ci_set32(r, 12, y + h)
+    t := ci_wstr(text)
+    unsafe win("user32.DrawTextW", dc, unsafe memory(t), -1, unsafe memory(r), flags | 0x800)
+}
+
+fn ci_bgr(int rgb) -> int.long {
+    return int.long((rgb & 255) << 16 | (rgb & 0xFF00) | (rgb >> 16 & 255))
+}
+
+// The banner of the inner pages: white, the page's title in bold and what
+// it's for, the icon on the right.
+fn CiWin.draw_banner(mut self, string heading, string sub) {
+    w := self.px(CI_W)
+    h := self.px(CI_TOP)
+    dc, bmp := ci_canvas(w, h)
+    // COLOR_WINDOW, COLOR_WINDOWTEXT
+    ci_fill(dc, 0, 0, w, h, ci_u32(unsafe win("user32.GetSysColor", 5)))
+    ink := ci_u32(unsafe win("user32.GetSysColor", 8))
+    ci_draw_text(dc, heading, self.bold, ink, self.px(20), self.px(10), w - self.px(90), self.px(18), 0x20 | 0x8000)
+    ci_draw_text(dc, sub, self.font, ink, self.px(34), self.px(29), w - self.px(104), self.px(28), 0x10)
+    if self.icon_head != 0 {
+        unsafe win("user32.DrawIconEx", dc, w - self.px(50), self.px(13), self.icon_head, self.px(32), self.px(32), 0, 0, 3)
+    }
+    unsafe win("gdi32.DeleteDC", dc)
+    // STM_SETIMAGE, IMAGE_BITMAP: the one it showed before goes
+    old := ci_send(self.banner, 0x172, 0, bmp)
+    if old != 0 and old != bmp {
+        unsafe win("gdi32.DeleteObject", old)
+    }
+}
+
+// The first and last pages' panel: the accent color, darker toward the
+// bottom, with the icon, the name and the version.
+fn CiWin.draw_side(mut self, string name, string version) {
+    w := self.px(CI_SIDE)
+    h := self.px(CI_H - 48)
+    dc, bmp := ci_canvas(w, h)
+    r0 := self.accent >> 16 & 255
+    g0 := self.accent >> 8 & 255
+    b0 := self.accent & 255
+    bands := 48
+    for k in 0..bands {
+        // from the color down to 55% of it
+        f := 100 - 45 * k / (bands - 1)
+        c := (r0 * f / 100) << 16 | (g0 * f / 100) << 8 | (b0 * f / 100)
+        y0 := h * k / bands
+        y1 := h * (k + 1) / bands
+        ci_fill(dc, 0, y0, w, y1 - y0, ci_bgr(c))
+    }
+    if self.icon_side != 0 {
+        unsafe win("user32.DrawIconEx", dc, (w - self.px(48)) / 2, self.px(40), self.icon_side, self.px(48), self.px(48), 0, 0, 3)
+    }
+    ci_draw_text(dc, name, self.bold, 0xFFFFFF, self.px(8), self.px(100), w - self.px(16), self.px(40), 0x10 | 1)
+    ci_draw_text(dc, version, self.font, ci_bgr(0xDDE6F0), self.px(8), self.px(140), w - self.px(16), self.px(18), 0x20 | 1)
+    unsafe win("gdi32.DeleteDC", dc)
+    old := ci_send(self.side, 0x172, 0, bmp)
+    if old != 0 and old != bmp {
+        unsafe win("gdi32.DeleteObject", old)
+    }
+}
+
+// ---------- pages ----------
+
+// Takes the last page's own controls away.
+fn CiWin.clear(mut self) {
+    for h in self.page {
+        unsafe win("user32.DestroyWindow", h)
+    }
+    self.page.clear()
+    self.checks.clear()
+    self.was.clear()
+    self.browse = 0
+    self.edit = 0
+    self.bar = 0
+}
+
+// An inner page: the banner with its heading.
+fn CiWin.inner(mut self, string heading, string sub) {
+    self.clear()
+    self.draw_banner(heading, sub)
+    ci_show(self.side, false)
+    ci_show(self.banner, true)
+    ci_show(self.banner_line, true)
+    self.bottom(true)
+}
+
+// The branding and its line (inner pages), or the line alone.
+fn CiWin.bottom(mut self, bool inner) {
+    if self.brand == 0 {
+        return
+    }
+    ci_show(self.brand, inner)
+    ci_show(self.bottom_line, inner)
+    ci_show(self.bottom_full, !inner)
+}
+
+// The first or last page: the panel on the left, a big title.
+fn CiWin.outer(mut self, string title, string text, string name, string version) {
+    self.clear()
+    self.draw_side(name, version)
+    ci_show(self.banner, false)
+    ci_show(self.banner_line, false)
+    ci_show(self.side, true)
+    self.bottom(false)
+    x := CI_SIDE + 16
+    w := CI_W - x - 18
+    t := self.make(0, "STATIC", title, 0x80, x, 16, w, 58, 0)
+    ci_send(t, 0x30, self.big, 1)
+    self.page.add(t)
+    self.page.add(self.make(0, "STATIC", text, 0x80, x, 82, w, 180, 0))
+}
+
+// Text on the page (SS_NOPREFIX).
+fn CiWin.text(mut self, string text, int x, int y, int w, int h) -> int.long {
+    hw := self.make(0, "STATIC", text, 0x80, x, y, w, h, 0)
+    self.page.add(hw)
+    return hw
+}
+
+// (an & in the label underlines the next letter, the key for it: write
+// && for an & itself)
+fn CiWin.checkbox(mut self, string label, bool on, int x, int y, int w) -> int.long {
+    // BS_AUTOCHECKBOX | WS_TABSTOP
+    hw := self.make(0, "BUTTON", label, 0x3 | 0x10000, x, y, w, 20, 0)
+    ci_check(hw, on)
+    self.page.add(hw)
+    self.checks.add(hw)
+    self.was.add(on)
+    return hw
+}
+
+fn CiWin.radio(mut self, string label, bool on, bool first, int x, int y, int w) -> int.long {
+    // BS_AUTORADIOBUTTON | WS_TABSTOP (| WS_GROUP for the first of a group)
+    style := int.long(0x9 | 0x10000)
+    if first {
+        style = style | 0x20000
+    }
+    hw := self.make(0, "BUTTON", label, style, x, y, w, 20, 0)
+    ci_check(hw, on)
+    self.page.add(hw)
+    self.checks.add(hw)
+    self.was.add(on)
+    return hw
+}
+
+// The folder box and its Browse button.
+fn CiWin.folder_box(mut self, string folder, int y) {
+    // WS_EX_CLIENTEDGE; ES_AUTOHSCROLL | WS_TABSTOP
+    self.edit = self.make(0x200, "EDIT", folder, 0x80 | 0x10000, 40, y, 330, 23, 10)
+    self.page.add(self.edit)
+    self.browse = self.make(0, "BUTTON", "B&rowse...", 0x3 | 0x1000 | 0x10000, 380, y - 1, 80, 25, CI_ID_BROWSE)
+    self.page.add(self.browse)
+}
+
+// A box to read long text in (the license), white even though it can't be
+// typed in. RTF text ({\rtf...) shows formatted.
+fn CiWin.reader(mut self, string text, int x, int y, int w, int h) {
+    // ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_TABSTOP
+    style := int.long(0x4 | 0x40 | 0x800 | 0x200000 | 0x10000)
+    hw := self.make(0x200, "RICHEDIT50W", "", style, x, y, w, h, 12)
+    if hw == 0 {
+        hw = self.make(0x200, "EDIT", "", style, x, y, w, h, 12)
+    } else {
+        // EM_SETBKGNDCOLOR to the window color
+        ci_send(hw, 0x443, 0, ci_u32(unsafe win("user32.GetSysColor", 5)))
+    }
+    ci_set_text(hw, text)
+    self.page.add(hw)
+}
+
+fn CiWin.progress(mut self, int x, int y, int w) {
+    self.bar = self.make(0, "msctls_progress32", "", 0, x, y, w, 18, 11)
+    // PBM_SETRANGE32 0..1000
+    ci_send(self.bar, 0x406, 0, 1000)
+    self.page.add(self.bar)
+}
+
+fn CiWin.set_progress(self, int permille) {
+    if self.bar != 0 {
+        // PBM_SETPOS
+        ci_send(self.bar, 0x402, permille, 0)
+    }
+}
+
+// The three buttons: their words, and whether each is there and can be
+// pressed.
+fn CiWin.buttons(mut self, string next, bool back_on, bool next_on, bool cancel_on) {
+    ci_set_text(self.next, next)
+    ci_enable(self.back, back_on)
+    ci_enable(self.next, next_on)
+    ci_enable(self.cancel, cancel_on)
+}
+
+// Shows the window (the first time) and puts the keyboard on a control.
+fn CiWin.ready(mut self, int.long focus) {
+    if !self.shown {
+        // a program's first ShowWindow does what its starter asked for
+        // instead (a script or a service may have asked for hidden): the
+        // second one is the window's own
+        unsafe win("user32.ShowWindow", self.hwnd, 1)
+        self.shown = true
+    }
+    unsafe win("user32.ShowWindow", self.hwnd, 5)
+    unsafe win("user32.SetForegroundWindow", self.hwnd)
+    f := focus
+    if f == 0 {
+        f = self.next
+    }
+    unsafe win("user32.SetFocus", f)
+}
+
+// ---------- what happens ----------
+
+// Takes in one message: an event (0: none). Keys that drive the wizard are
+// taken here, before the dialog keys (Tab and the like) are.
+fn CiWin.message(mut self) -> int {
+    // MSG: hwnd, message, wParam (pointer-sized)
+    h := ci_get_ptr(self.msg, 0)
+    m := ci_get32(self.msg, ci_ptr())
+    wp := ci_get_ptr(self.msg, 2 * ci_ptr())
+    // WM_KEYDOWN
+    if m == 0x100 {
+        // Escape: Cancel; Enter: the button with the keyboard, else Next
+        if wp == 0x1B {
+            if unsafe win("user32.IsWindowEnabled", self.cancel) & 0xFFFFFFFF != 0 {
+                return CI_EV_CANCEL
+            }
+            return 0
+        }
+        if wp == 0x0D {
+            f := unsafe win("user32.GetFocus")
+            if f == self.back {
+                return CI_EV_BACK
+            }
+            if f == self.cancel {
+                return CI_EV_CANCEL
+            }
+            if f == self.browse and self.browse != 0 {
+                return CI_EV_BROWSE
+            }
+            if unsafe win("user32.IsWindowEnabled", self.next) & 0xFFFFFFFF != 0 {
+                return CI_EV_NEXT
+            }
+            return 0
+        }
+    }
+    // Alt+F4, or a press on the window's X: close, asked about first
+    if m == 0x104 and wp == 0x73 {
+        return CI_EV_CLOSE
+    }
+    if m == 0xA1 and wp == 20 and h == self.hwnd {
+        return CI_EV_CLOSE
+    }
+    if ci_u32(unsafe win("user32.IsDialogMessageW", self.hwnd, unsafe memory(self.msg))) == 0 {
+        unsafe win("user32.TranslateMessage", unsafe memory(self.msg))
+        unsafe win("user32.DispatchMessageW", unsafe memory(self.msg))
+    }
+    return 0
+}
+
+// What the buttons and boxes say now (0: nothing happened).
+fn CiWin.look(mut self) -> int {
+    if !self.open or unsafe win("user32.IsWindow", self.hwnd) & 0xFFFFFFFF == 0 {
+        self.open = false
+        return CI_EV_CLOSE
+    }
+    if ci_checked(self.next) {
+        ci_check(self.next, false)
+        return CI_EV_NEXT
+    }
+    if ci_checked(self.back) {
+        ci_check(self.back, false)
+        return CI_EV_BACK
+    }
+    if ci_checked(self.cancel) {
+        ci_check(self.cancel, false)
+        return CI_EV_CANCEL
+    }
+    if self.browse != 0 and ci_checked(self.browse) {
+        ci_check(self.browse, false)
+        return CI_EV_BROWSE
+    }
+    for k, c in self.checks {
+        now := ci_checked(c)
+        if now != self.was[k] {
+            self.was[k] = now
+            return CI_EV_CHANGE
+        }
+    }
+    return 0
+}
+
+// Waits for the person to do something.
+fn CiWin.wait(mut self) -> int {
+    while true {
+        ev := self.look()
+        if ev != 0 {
+            return ev
+        }
+        // PM_REMOVE
+        if ci_u32(unsafe win("user32.PeekMessageW", unsafe memory(self.msg), 0, 0, 0, 1)) == 0 {
+            // a message sent from elsewhere (a screen reader pressing a
+            // button sends BM_CLICK) is handled inside PeekMessage, with
+            // nothing for the queue: look again before sleeping
+            ev = self.look()
+            if ev != 0 {
+                return ev
+            }
+            // INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE
+            unsafe win("user32.MsgWaitForMultipleObjectsEx", 0, 0, 0xFFFFFFFF, 0x4FF, 4)
+            continue
+        }
+        // WM_QUIT
+        if ci_get32(self.msg, ci_ptr()) == 0x12 {
+            return CI_EV_CLOSE
+        }
+        ev = self.message()
+        if ev != 0 {
+            return ev
+        }
+    }
+    return CI_EV_CLOSE
+}
+
+// Takes in what's waiting, without waiting (during the install): an event
+// or 0.
+fn CiWin.poll(mut self) -> int {
+    while ci_u32(unsafe win("user32.PeekMessageW", unsafe memory(self.msg), 0, 0, 0, 1)) != 0 {
+        ev := self.message()
+        if ev != 0 {
+            return ev
+        }
+    }
+    return self.look()
+}
+
+// Windows' folder picker: the folder chosen, or "".
+fn CiWin.pick_folder(mut self, string prompt) -> string {
+    name := ci_zeros(1040)
+    p := ci_wstr(prompt)
+    // BROWSEINFOW: owner, root, the name buffer, the title (pointer-sized),
+    // the flags
+    w := ci_ptr()
+    info := ci_zeros(64)
+    ci_set_ptr(info, 0, self.hwnd)
+    ci_set_ptr(info, 2 * w, unsafe memory(name))
+    ci_set_ptr(info, 3 * w, unsafe memory(p))
+    // BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE
+    ci_set32(info, 4 * w, 0x1 | 0x10 | 0x40)
+    pidl := unsafe win("shell32.SHBrowseForFolderW", unsafe memory(info))
+    if pidl == 0 {
+        return ""
+    }
+    buf := ci_zeros(2080)
+    ok := ci_u32(unsafe win("shell32.SHGetPathFromIDListW", pidl, unsafe memory(buf))) != 0
+    unsafe win("ole32.CoTaskMemFree", pidl)
+    if !ok {
+        return ""
+    }
+    return ci_from_wide(buf, 0, -1)
+}
+
+fn CiWin.ask(self, string text, int flags) -> int {
+    return ci_box(self.hwnd, self.title, text, flags)
+}

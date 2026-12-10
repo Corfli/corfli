@@ -1,0 +1,254 @@
+// The runtime routines (codegen.rs Rt), each a kind and up to two numbers,
+// packed in an int.long: the kind from bit 48, the first number from bit
+// 16, the second in the low 16 bits (ordered as Rust orders the enum).
+// Generated from src/codegen.rs; keep the order the same.
+
+const RT_WRITE := 0
+const RT_STRHASH := 1
+const RT_WRAPADD := 2
+const RT_WRAPSUB := 3
+const RT_WRAPMUL := 4
+const RT_WRITERAW := 5
+const RT_FLUSH := 6
+const RT_PANIC := 7
+const RT_OSALLOC := 8
+const RT_ALLOC := 9
+const RT_GROW := 10
+const RT_FREE := 11
+const RT_WIPEFREE := 12
+const RT_STRCOPY := 13
+const RT_SBAPPEND := 14
+const RT_SBINT := 15
+const RT_SBHEX := 16
+const RT_SBCHAR := 17
+const RT_SBFINISH := 18
+const RT_SBDOUBLE := 19
+const RT_U64TOF64 := 20
+const RT_F64TOU64 := 21
+const RT_PARSEDOUBLE := 22
+const RT_STRISDOUBLE := 23
+const RT_SCALE10 := 24
+const RT_FMOD := 25
+const RT_MSQRT := 26
+const RT_MFLOOR := 27
+const RT_MCEIL := 28
+const RT_MROUND := 29
+const RT_MABSF := 30
+const RT_MABSI := 31
+const RT_MMINF := 32
+const RT_MMAXF := 33
+const RT_MMINI := 34
+const RT_MMAXI := 35
+const RT_MMINU := 36
+const RT_MMAXU := 37
+const RT_MSIN := 38
+const RT_MCOS := 39
+const RT_MTAN := 40
+const RT_MATAN := 41
+const RT_MATAN2 := 42
+const RT_MEXP := 43
+const RT_MLOG := 44
+const RT_MLOG2 := 45
+const RT_MLOG10 := 46
+const RT_MPOW := 47
+const RT_STREQ := 48
+const RT_STRCHARS := 49
+const RT_REFILL := 50
+const RT_READLINE := 51
+const RT_PARSEINT := 52
+const RT_INPUT := 53
+const RT_ECHOOFF := 54
+const RT_ECHOON := 55
+const RT_SIGINT := 56
+const RT_STACKOVERFLOW := 57
+const RT_SIGRETURN := 58
+const RT_CTRLHANDLER := 59
+const RT_TASKSPAWN := 60
+const RT_TASKWORKER := 61
+const RT_TASKFINISH := 62
+const RT_TASKAWAIT := 63
+const RT_TASKDETACH := 64
+const RT_TASKISDONE := 65
+const RT_TASKDRAIN := 66
+const RT_THREADSTART := 67
+const RT_THREADENTRY := 68
+const RT_THREADJOIN := 69
+const RT_THREADADOPT := 70
+const RT_THREADDONE := 71
+const RT_THREADDROP := 72
+const RT_THREADLISTDROP := 73
+const RT_THREADAWAITALL := 74
+const RT_THREADFREE := 75
+const RT_CORES := 76
+const RT_SAME := 77
+const RT_SYS := 78
+const RT_WIN := 79
+const RT_WINFN := 80
+const RT_MEMORY := 81
+const RT_SCHEDULE := 82
+const RT_SWITCH := 83
+const RT_READYPUSH := 84
+const RT_READYPUSHFRONT := 85
+const RT_HEAPPUSH := 86
+const RT_HEAPPOP := 87
+const RT_STACKNEW := 88
+const RT_STACKFREE := 89
+const RT_CLOCKNS := 90
+const RT_VDSOFIND := 91
+const RT_CLOCK := 92
+const RT_WAITMS := 93
+const RT_WAITMSF := 94
+const RT_WAITNS := 95
+const RT_SLEEPUNTIL := 96
+const RT_STRUPPER := 97
+const RT_STRLOWER := 98
+const RT_STRCASE := 99
+const RT_STRDUP := 100
+const RT_STRTRIM := 101
+const RT_STRFINDBYTE := 102
+const RT_STRCONTAINS := 103
+const RT_STRFIND := 104
+const RT_STRSTARTS := 105
+const RT_STRENDS := 106
+const RT_STRREPEAT := 107
+const RT_STRREPLACE := 108
+const RT_STRSPLIT := 109
+const RT_STRWORDS := 110
+const RT_STRLINES := 111
+const RT_STRTOCHARS := 112
+const RT_STRISINT := 113
+const RT_STRSKIP := 114
+const RT_STRSLICE := 115
+const RT_STRAT := 116
+const RT_STRDECODE := 117
+const RT_STRNEXT := 118
+const RT_ARGSINIT := 119
+const RT_LISTNEW := 120
+const RT_LISTADD := 121
+const RT_LISTFREE := 122
+const RT_LISTCOPY := 123
+const RT_LISTCLEAR := 124
+const RT_SBLIST := 125
+const RT_LISTINSERT := 126
+const RT_LISTREMOVE := 127
+const RT_LISTJOIN := 128
+const RT_LISTFINDINT := 129
+const RT_LISTFINDSTR := 130
+const RT_LISTSORT := 131
+const RT_LISTRADIX := 132
+const RT_LISTSORTS := 133
+const RT_LISTSORTF := 134
+const RT_STRCMP := 135
+const RT_LISTSLICE := 136
+const RT_LISTREPEAT := 137
+const RT_LISTREVERSE := 138
+const RT_STRUCTFREE := 139
+const RT_STRUCTCOPY := 140
+const RT_SBSTRUCT := 141
+const RT_SBENUM := 142
+const RT_SBENUMLIST := 143
+const RT_EXIT := 144
+const RT_INDEXERROR := 145
+const RT_SCREENRESTORE := 146
+const RT_FMTFIXED := 147
+const RT_STRPAD := 148
+const RT_RANDNEXT := 149
+const RT_RANDRANGE := 150
+const RT_RANDDOUBLE := 151
+const RT_RANDSEED := 152
+const RT_LISTSHUFFLE := 153
+const RT_KEY := 154
+const RT_KEYBYTE := 155
+const RT_KEYWAIT := 156
+const RT_KEYRAW := 157
+const RT_KEYRESTORE := 158
+const RT_TERMEXEC := 159
+const RT_TERMRUN := 160
+const RT_TERMCAPTURE := 161
+const RT_TERMCODE := 162
+const RT_LASTERROR := 163
+const RT_SBADOPT := 164
+const RT_FILEPATH := 165
+const RT_FILEOPEN := 166
+const RT_FILEERR := 167
+const RT_FILEREAD := 168
+const RT_FILEWRITE := 169
+const RT_FILEEXISTS := 170
+const RT_FILEDELETE := 171
+const RT_STRUCTLISTFREE := 172
+const RT_STRUCTLISTCOPY := 173
+const RT_STRUCTLISTCLEAR := 174
+const RT_SBSTRUCTLIST := 175
+const RT_LISTSORTBY := 176
+const RT_LISTEQ := 177
+const RT_STRUCTEQ := 178
+const RT_LISTFINDSTRUCT := 179
+const RT_NESTEDFREE := 180
+const RT_NESTEDCLEAR := 181
+const RT_NESTEDCOPY := 182
+const RT_SBNESTED := 183
+const RT_LISTFINDNESTED := 184
+const RT_SBOPT := 185
+const RT_STRAPPEND := 186
+const RT_STRADDCHAR := 187
+
+fn rt_names() -> string[] {
+    string[] n := [
+        "Write", "StrHash", "WrapAdd", "WrapSub", "WrapMul", "WriteRaw",
+        "Flush", "Panic", "OsAlloc", "Alloc", "Grow", "Free",
+        "WipeFree", "StrCopy", "SbAppend", "SbInt", "SbHex", "SbChar",
+        "SbFinish", "SbDouble", "U64ToF64", "F64ToU64", "ParseDouble", "StrIsDouble",
+        "Scale10", "FMod", "MSqrt", "MFloor", "MCeil", "MRound",
+        "MAbsF", "MAbsI", "MMinF", "MMaxF", "MMinI", "MMaxI",
+        "MMinU", "MMaxU", "MSin", "MCos", "MTan", "MAtan",
+        "MAtan2", "MExp", "MLog", "MLog2", "MLog10", "MPow",
+        "StrEq", "StrChars", "Refill", "ReadLine", "ParseInt", "Input",
+        "EchoOff", "EchoOn", "SigInt", "StackOverflow", "SigReturn", "CtrlHandler",
+        "TaskSpawn", "TaskWorker", "TaskFinish", "TaskAwait", "TaskDetach", "TaskIsDone",
+        "TaskDrain", "ThreadStart", "ThreadEntry", "ThreadJoin", "ThreadAdopt", "ThreadDone",
+        "ThreadDrop", "ThreadListDrop", "ThreadAwaitAll", "ThreadFree", "Cores", "Same",
+        "Sys", "Win", "WinFn", "Memory", "Schedule", "Switch",
+        "ReadyPush", "ReadyPushFront", "HeapPush", "HeapPop", "StackNew", "StackFree",
+        "ClockNs", "VdsoFind", "Clock", "WaitMs", "WaitMsF", "WaitNs",
+        "SleepUntil", "StrUpper", "StrLower", "StrCase", "StrDup", "StrTrim",
+        "StrFindByte", "StrContains", "StrFind", "StrStarts", "StrEnds", "StrRepeat",
+        "StrReplace", "StrSplit", "StrWords", "StrLines", "StrToChars", "StrIsInt",
+        "StrSkip", "StrSlice", "StrAt", "StrDecode", "StrNext", "ArgsInit",
+        "ListNew", "ListAdd", "ListFree", "ListCopy", "ListClear", "SbList",
+        "ListInsert", "ListRemove", "ListJoin", "ListFindInt", "ListFindStr", "ListSort",
+        "ListRadix", "ListSortS", "ListSortF", "StrCmp", "ListSlice", "ListRepeat",
+        "ListReverse", "StructFree", "StructCopy", "SbStruct", "SbEnum", "SbEnumList",
+        "Exit", "IndexError", "ScreenRestore", "FmtFixed", "StrPad", "RandNext",
+        "RandRange", "RandDouble", "RandSeed", "ListShuffle", "Key", "KeyByte",
+        "KeyWait", "KeyRaw", "KeyRestore", "TermExec", "TermRun", "TermCapture",
+        "TermCode", "LastError", "SbAdopt", "FilePath", "FileOpen", "FileErr",
+        "FileRead", "FileWrite", "FileExists", "FileDelete", "StructListFree", "StructListCopy",
+        "StructListClear", "SbStructList", "ListSortBy", "ListEq", "StructEq", "ListFindStruct",
+        "NestedFree", "NestedClear", "NestedCopy", "SbNested", "ListFindNested", "SbOpt",
+        "StrAppend", "StrAddChar",
+    ]
+    return n
+}
+
+// what each kind carries: "" nothing, n a number, b a bool
+fn rt_shapes() -> string[] {
+    string[] s := [
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "n", "nb", "", "", "", "nn", "n", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "nb",
+        "nb", "", "", "", "n", "n", "n", "n", "n", "n", "n", "n",
+        "", "", "", "", "", "", "", "", "", "n", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "n", "n", "n", "n", "nn", "n", "n", "n",
+        "n", "n", "n", "n", "n", "nb", "", "",
+    ]
+    return s
+}

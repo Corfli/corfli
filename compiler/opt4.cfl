@@ -1,0 +1,1536 @@
+// The optimizer, part 4 (opt.rs): loops (moving work out of them, fields
+// kept in registers), reusing a struct's block.
+include opt3.cfl
+include ir.cfl
+include divcount.cfl
+
+// The same base: kind and what it starts from (not the displacement).
+fn base_eq(Addr a, Addr b) -> bool {
+    if a.base != b.base {
+        return false
+    }
+    if a.base == A_SLOT or a.base == A_VAL {
+        return a.x == b.x
+    }
+    if a.base == A_RIP {
+        return a.x == b.x and a.t == b.t
+    }
+    return a.x == b.x and a.y == b.y and a.scale == b.scale
+}
+
+// A runtime routine that only reads its values and gives back an answer.
+fn pure_call(Inst i) -> bool {
+    if i.op != I_CALL or i.ck != CK_RT or i.rets.len == 0 {
+        return false
+    }
+    k := rt_kind(i.cf)
+    return k == RT_STRFIND or k == RT_STRFINDBYTE or k == RT_STRCONTAINS or k == RT_STREQ or k == RT_STRHASH or k == RT_STRCMP or k == RT_STRCHARS or k == RT_STRSTARTS or k == RT_STRENDS or k == RT_MSIN or k == RT_MCOS or k == RT_MTAN or k == RT_MATAN or k == RT_MATAN2 or k == RT_MEXP or k == RT_MLOG or k == RT_MLOG2 or k == RT_MLOG10 or k == RT_MPOW
+}
+
+fn hoistable(Inst i) -> bool {
+    if i.op == I_BIN {
+        o := i.sub
+        if o == OP_SDIV or o == OP_SREM or o == OP_SDIV32 or o == OP_SREM32 {
+            return !i.b.is_v and i.b.i != 0 and i.b.i != -1
+        }
+        if o == OP_UDIV or o == OP_UREM or o == OP_UDIV32 or o == OP_UREM32 {
+            return !i.b.is_v and i.b.i != 0
+        }
+        return true
+    }
+    if i.op == I_UN or i.op == I_CMP {
+        return true
+    }
+    if i.op == I_CONST {
+        return i.imm < -2147483648 or i.imm > 2147483647
+    }
+    return false
+}
+
+// A load of the word at offset 0 of a heap block (a list's length).
+fn is_header_load(Inst i) -> bool {
+    return i.op == I_LOAD and i.addr.base == A_VAL and i.addr.disp == 0
+}
+
+// Could this change the word at offset 0 of some heap block?
+fn writes_header(Inst i) -> bool {
+    if i.op == I_CALL {
+        return true
+    }
+    if i.op == I_STORE or i.op == I_STOREN or i.op == I_VSTOREF {
+        return i.addr.disp == 0
+    }
+    return false
+}
+
+struct Loop {
+    int h
+    bool[int] body
+}
+
+// A loop as licm and loop_fields here use it: the blocks as a list (the
+// header first, then as the walk back from each jump back met them).
+struct LoopSet {
+    int h
+    int[] blocks
+}
+
+// Could there be a loop at all? Not when every jump goes to a block with
+// a higher number (most functions: nothing about loops is worth making).
+fn may_loop(LFunc f) -> bool {
+    int[] sb := []
+    for b in 0..f.blocks.len {
+        f.blocks[b].term.succs_into(sb)
+        for s in sb {
+            if s <= b {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Natural loops as (header, blocks in the loop), innermost first.
+fn natural_loops(LFunc f, int[] order, int[] idom) -> Loop[] {
+    Loop[] list := []
+    for ls in loop_sets(f, order, idom) {
+        bool[int] body := {}
+        for x in ls.blocks {
+            body[x] = true
+        }
+        list.add(Loop(h = ls.h, body = body))
+    }
+    return list
+}
+
+fn loop_sets(LFunc f, int[] order, int[] idom) -> LoopSet[] {
+    int[] sb1 := []
+    LoopSet[] list := []
+    n := f.blocks.len
+    // per block: -2 not met in the order yet, -1 met, else the loop it heads
+    int[] heads := [-2].repeat(n)
+    // the jumps back: where each comes from, and its loop
+    int[] es := []
+    int[] el := []
+    for s in order {
+        heads[s] = -1
+        f.blocks[s].term.succs_into(sb1)
+        for h in sb1 {
+            // (a block later in the order can't dominate s)
+            if heads[h] == -2 {
+                continue
+            }
+            if idom[h] >= 0 and dominates(idom, h, s) {
+                if heads[h] < 0 {
+                    heads[h] = list.len
+                    list.add(LoopSet(h = h, blocks = [h]))
+                }
+                es.add(s)
+                el.add(heads[h])
+            }
+        }
+    }
+    if list.len == 0 {
+        return list
+    }
+    // mark[x] == li + 1: x is in loop li (the one being filled)
+    int[] mark := [0].repeat(n)
+    int[] stack := []
+    for li in 0..list.len {
+        mark[list[li].h] = li + 1
+        for e in 0..es.len {
+            if el[e] != li {
+                continue
+            }
+            stack.add(es[e])
+            while stack.len > 0 {
+                x := stack.pop()
+                if mark[x] != li + 1 {
+                    mark[x] = li + 1
+                    list[li].blocks.add(x)
+                    stack.extend(f.blocks[x].preds)
+                }
+            }
+        }
+    }
+    // sorted by (size, header)
+    int[] at := []
+    for i in 0..list.len {
+        at.add(i)
+    }
+    sorted := true
+    for i in 1..list.len {
+        j := i
+        while j > 0 and (list[at[j - 1]].blocks.len > list[at[j]].blocks.len or (list[at[j - 1]].blocks.len == list[at[j]].blocks.len and list[at[j - 1]].h > list[at[j]].h)) {
+            t := at[j - 1]
+            at[j - 1] = at[j]
+            at[j] = t
+            j -= 1
+            sorted = false
+        }
+    }
+    if sorted {
+        return list
+    }
+    LoopSet[] out := []
+    for i in at {
+        out.add(list[i])
+    }
+    return out
+}
+
+// A block that runs right before the loop, outside it.
+fn preheader(mut LFunc f, int h, int[] outside) -> int {
+    if outside.len == 1 {
+        p := outside[0]
+        if f.blocks[p].term.kind == TM_JMP and f.blocks[p].term.t == h {
+            return p
+        }
+    }
+    pre := f.new_block()
+    for p in outside {
+        pt := f.blocks[p].term
+        pt.retarget(h, pre)
+        f.blocks[p].term = pt
+    }
+    f.blocks[pre].preds = outside
+    f.blocks[pre].term = t_jmp(h)
+    int[] kept := []
+    for p in f.blocks[h].preds {
+        if !(p in outside) {
+            kept.add(p)
+        }
+    }
+    kept.add(pre)
+    f.blocks[h].preds = kept
+    phis := f.blocks[h].phis
+    Phi[] new_phis := []
+    Phi[] pre_phis := []
+    for ph in phis {
+        int[] of := []
+        int[] ov := []
+        int[] inf := []
+        int[] inv := []
+        for j in 0..ph.from.len {
+            if ph.from[j] in outside {
+                of.add(ph.from[j])
+                ov.add(ph.vals[j])
+            } else {
+                inf.add(ph.from[j])
+                inv.add(ph.vals[j])
+            }
+        }
+        same := true
+        for x in ov {
+            if x != ov[0] {
+                same = false
+            }
+        }
+        v := 0
+        if ov.len == 1 or same {
+            v = ov[0]
+        } else {
+            v = f.new_v()
+            pre_phis.add(Phi(d = v, from = of, vals = ov))
+        }
+        inf.add(pre)
+        inv.add(v)
+        new_phis.add(Phi(d = ph.d, from = inf, vals = inv))
+    }
+    f.blocks[h].phis = new_phis
+    f.blocks[pre].phis = pre_phis
+    return pre
+}
+
+// ---------- loop-invariant code motion ----------
+
+// Where block db makes the constant or fixed address u (-1: it doesn't).
+priv fn remat_at(LFunc f, int db, int u) -> int {
+    for k in 0..f.blocks[db].insts.len {
+        if f.blocks[db].insts[k].d == u {
+            op := f.blocks[db].insts[k].op
+            if op == I_CONST or (op == I_LEA and f.blocks[db].insts[k].addr.base == A_RIP) {
+                return k
+            }
+        }
+    }
+    return -1
+}
+
+fn licm(mut LFunc f) -> bool {
+    if !may_loop(f) {
+        return false
+    }
+    int[] db6 := []
+    int[] ub4 := []
+    int[] ub3 := []
+    int[] db2 := []
+    order := rpo(f)
+    idom := dominators(f, order)
+    list := loop_sets(f, order, idom)
+    if list.len == 0 {
+        return false
+    }
+    // where every value is defined (-1: nowhere, -2: on its way out of the
+    // loop at hand); kept up as work moves, not made again for every loop
+    def_block := [-1].repeat(f.nv)
+    for bi, b in f.blocks {
+        for ph in b.phis {
+            def_block[ph.d] = bi
+        }
+        for i in b.insts {
+            i.defs_into(db2)
+            for d in db2 {
+                def_block[d] = bi
+            }
+        }
+    }
+    // in_body[b] == li + 1: block b is in the loop at hand
+    int[] in_body := [0].repeat(f.blocks.len)
+    // what each value was loaded from (-1: not a load from a block), made
+    // when a loop first asks
+    int[] loaded_from := []
+    lf_made := false
+    int[] outside := []
+    int[] latches := []
+    int[] body_order := []
+    // the loop's stores: base, x, disp, width
+    int[] st_base := []
+    int[] st_x := []
+    int[] st_disp := []
+    int[] st_w := []
+    changed := false
+    for li in 0..list.len {
+        h := list[li].h
+        stamp := li + 1
+        for x in list[li].blocks {
+            in_body[x] = stamp
+        }
+        // a call only moves out from a block every round goes through
+        // (the latches)
+        outside.clear()
+        latches.clear()
+        for p in f.blocks[h].preds {
+            if in_body[p] == stamp {
+                latches.add(p)
+            } else {
+                outside.add(p)
+            }
+        }
+        if outside.len == 0 {
+            continue
+        }
+        Inst[] hoisted := []
+        body_order.clear()
+        for b in order {
+            if in_body[b] == stamp {
+                body_order.add(b)
+            }
+        }
+        // a list's length can't change in a loop with no call and no store
+        // at offset 0 of anything (headers_stay); a loop that writes no
+        // memory and calls nothing is quiet
+        headers_stay := true
+        quiet := true
+        calls := false
+        st_base.clear()
+        st_x.clear()
+        st_disp.clear()
+        st_w.clear()
+        for b in body_order {
+            for i in f.blocks[b].insts {
+                op := i.op
+                if op == I_CALL {
+                    headers_stay = false
+                    quiet = false
+                    calls = true
+                } else if op == I_STORE or op == I_STOREN or op == I_VSTOREF {
+                    quiet = false
+                    if i.addr.disp == 0 {
+                        headers_stay = false
+                    }
+                    w := 8
+                    if op == I_STOREN {
+                        w = i.w
+                    } else if op == I_VSTOREF {
+                        w = 16
+                    }
+                    st_base.add(i.addr.base)
+                    st_x.add(i.addr.x)
+                    st_disp.add(i.addr.disp)
+                    st_w.add(w)
+                }
+            }
+        }
+        // a loop that calls nothing and only stores into lists a struct
+        // holds or into other fields of it: the fields it reads stay
+        if !lf_made and !calls and st_w.len > 0 {
+            lf_made = true
+            loaded_from = [-1].repeat(f.nv)
+            for b in f.blocks {
+                for i in b.insts {
+                    if i.op == I_LOAD and i.addr.base == A_VAL {
+                        loaded_from[i.d] = i.addr.x
+                    }
+                }
+            }
+        }
+        for b in body_order {
+            // (what stays, once something has left this block)
+            Inst[] keep := []
+            split := false
+            each := latches.len > 0 and b < idom.len
+            if each {
+                for l in latches {
+                    if !(l < idom.len and dominates(idom, b, l)) {
+                        each = false
+                    }
+                }
+            }
+            blocked := !(quiet and b == h)
+            blocked_fields := false
+            cnt := f.blocks[b].insts.len
+            for k in 0..cnt {
+                op := f.blocks[b].insts[k].op
+                outside_all := true
+                f.blocks[b].insts[k].uses_into(ub3)
+                for u in ub3 {
+                    if u >= 0 and u < def_block.len and def_block[u] >= 0 and in_body[def_block[u]] == stamp {
+                        outside_all = false
+                    }
+                }
+                invariant := outside_all and (hoistable(f.blocks[b].insts[k]) or (headers_stay and is_header_load(f.blocks[b].insts[k])))
+                checks := op == I_TRAP
+                if !invariant and !blocked and (op == I_TRAP or op == I_LOAD or op == I_LOADN) and outside_all {
+                    invariant = true
+                }
+                if !invariant and !quiet and b == h and outside_all and op == I_LOAD and f.blocks[b].insts[k].addr.base == A_VAL {
+                    p := f.blocks[b].insts[k].addr.x
+                    disp := f.blocks[b].insts[k].addr.disp
+                    // in order, or past checks when a read further into the
+                    // same struct already went (it's there to read)
+                    reached := !blocked_fields
+                    if !reached {
+                        for hi in hoisted {
+                            if hi.op == I_LOAD and hi.addr.base == A_VAL and hi.addr.x == p and hi.addr.disp >= disp {
+                                reached = true
+                            }
+                        }
+                    }
+                    stays := !calls
+                    if stays {
+                        for s in 0..st_w.len {
+                            if st_base[s] == A_VAL and st_x[s] == p {
+                                if !(st_disp[s] + st_w[s] <= disp or disp + 8 <= st_disp[s]) {
+                                    stays = false
+                                }
+                            } else if st_base[s] == A_VAL or st_base[s] == A_IDX {
+                                ax := st_x[s]
+                                if !(p >= 0 and ax >= 0 and ax < loaded_from.len and loaded_from[ax] == p) {
+                                    stays = false
+                                }
+                            }
+                        }
+                    }
+                    if reached and stays {
+                        invariant = true
+                    }
+                }
+                if checks and !invariant {
+                    blocked_fields = true
+                    blocked = true
+                }
+                taken := false
+                if !invariant and each and pure_call(f.blocks[b].insts[k]) {
+                    // constants and fixed addresses it reads are made again
+                    // outside (those of the loop's blocks in the order)
+                    ok := true
+                    f.blocks[b].insts[k].uses_into(ub4)
+                    for u in ub4 {
+                        inside := u >= 0 and u < def_block.len and def_block[u] >= 0 and in_body[def_block[u]] == stamp
+                        if inside and !(def_block[u] in body_order and remat_at(f, def_block[u], u) >= 0) {
+                            ok = false
+                        }
+                    }
+                    if ok {
+                        int[int] fresh := {}
+                        for u in ub4 {
+                            inside := u >= 0 and u < def_block.len and def_block[u] >= 0 and in_body[def_block[u]] == stamp
+                            if inside and !(u in fresh) {
+                                d := f.new_v()
+                                db := def_block[u]
+                                c := f.blocks[db].insts[remat_at(f, db, u)]
+                                c.d = d
+                                hoisted.add(c)
+                                fresh[u] = d
+                            }
+                        }
+                        if !split {
+                            split = true
+                            for j in 0..k {
+                                keep.add(f.blocks[b].insts[j])
+                            }
+                        }
+                        i := f.blocks[b].insts[k]
+                        remap_by(i, fresh)
+                        i.defs_into(db6)
+                        for d in db6 {
+                            if d >= 0 and d < def_block.len {
+                                def_block[d] = -2
+                            }
+                        }
+                        hoisted.add(i)
+                        taken = true
+                    }
+                }
+                if taken {
+                    continue
+                }
+                if invariant {
+                    if !split {
+                        split = true
+                        for j in 0..k {
+                            keep.add(f.blocks[b].insts[j])
+                        }
+                    }
+                    f.blocks[b].insts[k].defs_into(db6)
+                    for d in db6 {
+                        if d >= 0 and d < def_block.len {
+                            def_block[d] = -2
+                        }
+                    }
+                    hoisted.add(f.blocks[b].insts[k])
+                } else if split {
+                    keep.add(f.blocks[b].insts[k])
+                }
+            }
+            if split {
+                f.blocks[b].insts = keep
+            }
+        }
+        if hoisted.len == 0 {
+            continue
+        }
+        changed = true
+        pre := preheader(f, h, outside)
+        // what moved is made in the preheader now
+        while def_block.len < f.nv {
+            def_block.add(-1)
+        }
+        for i in hoisted {
+            i.defs_into(db6)
+            for d in db6 {
+                def_block[d] = pre
+            }
+        }
+        for ph in f.blocks[pre].phis {
+            def_block[ph.d] = pre
+        }
+        f.blocks[pre].insts.extend(hoisted)
+        while in_body.len < f.blocks.len {
+            in_body.add(0)
+        }
+        // the preheader sits inside every loop around this one
+        for lj in li + 1..list.len {
+            if list[lj].h != h and h in list[lj].blocks {
+                list[lj].blocks.add(pre)
+            }
+        }
+    }
+    return changed
+}
+
+// ---------- fields kept in registers ----------
+
+// Could a store of w bytes at a and one of ow bytes at oa share a byte?
+priv fn stores_clash(Addr addr, int w, Addr oa, int ow) -> bool {
+    if base_eq(addr, oa) {
+        return oa.disp < addr.disp + w and addr.disp < oa.disp + ow
+    }
+    if (addr.base == A_RIP and (oa.base == A_VAL or oa.base == A_IDX)) or ((addr.base == A_VAL or addr.base == A_IDX) and oa.base == A_RIP) {
+        return false
+    }
+    if addr.base == A_SLOT or oa.base == A_SLOT {
+        return false
+    }
+    return true
+}
+
+// How instruction i reads the field (w bytes at addr): 0 not at all, 1
+// all of it as a load of that width would, 2 some other way.
+priv fn field_read(Inst i, Addr addr, int w) -> int {
+    rw := 0
+    signed := false
+    if i.op == I_LOAD {
+        rw = 8
+        signed = true
+    } else if i.op == I_LOADN {
+        rw = i.w
+        signed = i.flag
+    } else if i.op == I_VLOADF or i.op == I_VLOAD2 or i.op == I_LEA {
+        if base_eq(i.addr, addr) {
+            return 2
+        }
+        return 0
+    } else {
+        return 0
+    }
+    if !base_eq(i.addr, addr) or !(i.addr.disp < addr.disp + w and addr.disp < i.addr.disp + rw) {
+        return 0
+    }
+    if i.addr.disp != addr.disp or rw != w or (w == 4 and !signed) {
+        return 2
+    }
+    return 1
+}
+
+// A field that a loop reads, changes and writes back every round is kept
+// in a register from one round to the next (opt.rs loop_fields).
+fn loop_fields(mut LFunc f) -> bool {
+    if !may_loop(f) {
+        return false
+    }
+    int[] sb8 := []
+    int[] db7 := []
+    order := rpo(f)
+    idom := dominators(f, order)
+    loops := loop_sets(f, order, idom)
+    if loops.len == 0 {
+        return false
+    }
+    // in_body[b] == li + 1: block b is in the loop at hand; inside[v] the
+    // same for a value the loop defines
+    int[] in_body := [0].repeat(f.blocks.len)
+    int[] inside := [0].repeat(f.nv)
+    int[] outside := []
+    int[] latches := []
+    int[] body_sorted := []
+    // every store in the loop: its block, its place there, its width
+    int[] sb := []
+    int[] sk := []
+    int[] sw := []
+    changed := false
+    for li in 0..loops.len {
+        h := loops[li].h
+        stamp := li + 1
+        for x in loops[li].blocks {
+            in_body[x] = stamp
+        }
+        outside.clear()
+        latches.clear()
+        for p in f.blocks[h].preds {
+            if in_body[p] == stamp {
+                latches.add(p)
+            } else {
+                outside.add(p)
+            }
+        }
+        if outside.len == 0 or latches.len == 0 {
+            continue
+        }
+        // what the loop defines, and every store in it
+        body_sorted.clear()
+        sb.clear()
+        sk.clear()
+        sw.clear()
+        ok := true
+        for b in 0..in_body.len {
+            if in_body[b] != stamp {
+                continue
+            }
+            body_sorted.add(b)
+            for ph in f.blocks[b].phis {
+                inside[ph.d] = stamp
+            }
+            for k, i in f.blocks[b].insts {
+                i.defs_into(db7)
+                for d in db7 {
+                    inside[d] = stamp
+                }
+                if i.op == I_CALL or i.op == I_VSTOREF {
+                    ok = false
+                } else if i.op == I_STORE {
+                    sb.add(b)
+                    sk.add(k)
+                    sw.add(8)
+                } else if i.op == I_STOREN {
+                    sb.add(b)
+                    sk.add(k)
+                    sw.add(i.w)
+                }
+            }
+        }
+        if !ok {
+            continue
+        }
+        // one field at a time: a store in the header, with a read of the
+        // same field before it
+        picked := false
+        pk := 0
+        pw := 0
+        for si in 0..sb.len {
+            b := sb[si]
+            k := sk[si]
+            w := sw[si]
+            if b != h or !(w == 8 or w == 4) {
+                continue
+            }
+            ab := f.blocks[b].insts[k].addr.base
+            ax := f.blocks[b].insts[k].addr.x
+            fixed := (ab == A_VAL and !(ax >= 0 and ax < inside.len and inside[ax] == stamp)) or ab == A_RIP
+            if !fixed {
+                continue
+            }
+            clash := false
+            for oj in 0..sb.len {
+                if sb[oj] == b and sk[oj] == k {
+                    continue
+                }
+                if stores_clash(f.blocks[b].insts[k].addr, w, f.blocks[sb[oj]].insts[sk[oj]].addr, sw[oj]) {
+                    clash = true
+                    break
+                }
+            }
+            if clash {
+                continue
+            }
+            // every read that touches the field reads all of it the same way
+            reads_ok := true
+            before := false
+            for ob in body_sorted {
+                for ok2 in 0..f.blocks[ob].insts.len {
+                    r := field_read(f.blocks[ob].insts[ok2], f.blocks[b].insts[k].addr, w)
+                    if r == 2 {
+                        reads_ok = false
+                    } else if r == 1 and ob == h and ok2 < k {
+                        before = true
+                    }
+                }
+            }
+            sop := f.blocks[h].insts[k].op
+            stored_value := (sop == I_STORE and f.blocks[h].insts[k].b.is_v) or sop == I_STOREN
+            if reads_ok and before and stored_value {
+                picked = true
+                pk = k
+                pw = w
+                break
+            }
+        }
+        if !picked {
+            continue
+        }
+        k := pk
+        addr := f.blocks[h].insts[k].addr
+        w := pw
+        st0 := f.blocks[h].insts[k]
+        stored := 0
+        if st0.op == I_STORE {
+            stored = st0.b.v
+        } else {
+            stored = st0.a
+        }
+        // the value as a read would give it back
+        first := f.new_v()
+        phi := f.new_v()
+        back := stored
+        if w != 8 {
+            back = f.new_v()
+        }
+        if w == 4 {
+            f.blocks[h].insts.insert(k + 1, i_un(back, U_SX32, stored))
+        }
+        if f.no_try {
+            // the store goes; each way out of the loop does it instead
+            st := f.blocks[h].insts[k]
+            f.blocks[h].insts[k] = Inst(op = I_PARCOPY, d = -1)
+            for b in body_sorted {
+                tk := f.blocks[b].term.kind
+                if tk == TM_RET or tk == TM_EXIT {
+                    f.blocks[b].insts.add(st)
+                }
+                int[] outs := []
+                f.blocks[b].term.succs_into(sb8)
+                for s in sb8 {
+                    if !(s < in_body.len and in_body[s] == stamp) {
+                        outs.add(s)
+                    }
+                }
+                int[] done_to := []
+                for s in outs {
+                    if s in done_to {
+                        continue
+                    }
+                    done_to.add(s)
+                    nb := f.new_block()
+                    f.blocks[nb].insts.add(st)
+                    f.blocks[nb].term = t_jmp(s)
+                    f.blocks[nb].preds = [b]
+                    bt := f.blocks[b].term
+                    bt.retarget(s, nb)
+                    f.blocks[b].term = bt
+                    for q in 0..f.blocks[s].preds.len {
+                        if f.blocks[s].preds[q] == b {
+                            f.blocks[s].preds[q] = nb
+                        }
+                    }
+                    for q in 0..f.blocks[s].phis.len {
+                        for j in 0..f.blocks[s].phis[q].from.len {
+                            if f.blocks[s].phis[q].from[j] == b {
+                                f.blocks[s].phis[q].from[j] = nb
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        alias := identity_alias(f.nv)
+        for b in body_sorted {
+            insts := f.blocks[b].insts
+            Inst[] keep := []
+            for pos, i in insts {
+                if i.op == I_PARCOPY and i.args.len == 0 {
+                    continue
+                }
+                d := -1
+                if i.op == I_LOAD and i.addr.same(addr) and w == 8 {
+                    d = i.d
+                } else if i.op == I_LOADN and i.addr.same(addr) and i.w == w and i.flag {
+                    d = i.d
+                }
+                if d >= 0 {
+                    if b == h and pos < k {
+                        alias[d] = phi
+                    } else {
+                        alias[d] = back
+                    }
+                } else {
+                    keep.add(i)
+                }
+            }
+            f.blocks[b].insts = keep
+        }
+        pre := preheader(f, h, outside)
+        if w == 8 {
+            f.blocks[pre].insts.add(i_load(first, addr))
+        } else {
+            f.blocks[pre].insts.add(i_loadn(first, addr, w, true))
+        }
+        int[] from := [pre]
+        int[] vals := [first]
+        for l in latches {
+            from.add(l)
+            vals.add(back)
+        }
+        f.blocks[h].phis.add(Phi(d = phi, from = from, vals = vals))
+        apply_alias(f, alias)
+        // (the blocks changed: the next field is found from scratch)
+        changed = true
+        break
+    }
+    return changed
+}
+
+// ---------- a list's length and room kept in registers ----------
+
+// Could a store of w bytes at a change the word at base + d (base a list
+// block)? An item (base, index) starts at its disp or past it, and past
+// it by c items when the index is some other index + c (plus[index] = c:
+// ListAdd's store goes to the new length, less one item).
+priv fn word_hit(Addr a, int w, int base, int d, int[] plus) -> bool {
+    if a.base == A_VAL and a.x == base {
+        return a.disp < d + 8 and d < a.disp + w
+    }
+    if a.base == A_IDX and a.x == base {
+        if a.y < plus.len {
+            return a.disp + plus[a.y] * a.scale < d + 8
+        }
+        return a.disp < d + 8
+    }
+    return a.base != A_SLOT
+}
+
+// Is x the list a ListAdd in block q gave back, with no call after it that
+// could free it?
+priv fn fresh_add(LFunc f, int q, int x) -> bool {
+    found := false
+    for i in f.blocks[q].insts {
+        if i.op != I_CALL {
+            continue
+        }
+        if found and !pure_call(i) {
+            return false
+        }
+        if i.ck == CK_RT and rt_kind(i.cf) == RT_LISTADD and i.rets.len > 0 and i.rets[0] == x {
+            found = true
+        }
+    }
+    return found
+}
+
+// The plan for one word of a list, while it's worked out: new values are
+// -2, -3, ... until it's certain they're needed.
+struct WordPlan {
+    int fresh
+    // loads that go: block, place, the value they give way to
+    int[] db
+    int[] dk
+    int[] dv
+    // loads added at the end of a block: block, list, new value
+    int[] rb
+    int[] rx
+    int[] rv
+    // new phis: block, new value, (from, value) pairs
+    int[] pb
+    int[] pd
+    int[][] pfrom
+    int[][] pvals
+}
+
+fn WordPlan.new_v(mut self) -> int {
+    self.fresh += 1
+    return -1 - self.fresh
+}
+
+// The word at the end of block q, read again from list x there.
+fn WordPlan.reload(mut self, int q, int x) -> int {
+    for k in 0..self.rb.len {
+        if self.rb[k] == q and self.rx[k] == x {
+            return self.rv[k]
+        }
+    }
+    v := self.new_v()
+    self.rb.add(q)
+    self.rx.add(x)
+    self.rv.add(v)
+    return v
+}
+
+// The word at d of list p (a phi of loop header h that a ListAdd in the
+// loop grows) carried in a register: each block of the loop (lb, in order,
+// no loop inside) knows which value is the list and what the word holds;
+// a load of it gives way to that; a store says what it holds now; a call or
+// a store that may touch it makes it unknown, and where a block needs it
+// then it's read again (from a list nothing may have freed since).
+fn list_word(mut LFunc f, int[] lb, int[] latches, int[] outside, int h, int p, int d, int[] plus) -> bool {
+    n := f.blocks.len
+    base_end := [-1].repeat(n)
+    cur_end := [-1].repeat(n)
+    stale_end := [false].repeat(n)
+    plan := WordPlan()
+    hv := plan.new_v()
+    replaced := 0
+    for b in lb {
+        base := p
+        cur := hv
+        stale := false
+        if b != h {
+            // the list: a phi of the lists the blocks before had, or the
+            // one they all had
+            preds := f.blocks[b].preds
+            qi := -1
+            for k, ph in f.blocks[b].phis {
+                hit := false
+                fits := true
+                for j in 0..ph.from.len {
+                    q := ph.from[j]
+                    if ph.vals[j] == base_end[q] {
+                        hit = true
+                    } else if !fresh_add(f, q, ph.vals[j]) {
+                        fits = false
+                    }
+                }
+                if hit and fits {
+                    qi = k
+                    break
+                }
+            }
+            int[] from := []
+            int[] vals := []
+            if qi >= 0 {
+                from = f.blocks[b].phis[qi].from
+                base = f.blocks[b].phis[qi].d
+                for j in 0..from.len {
+                    q := from[j]
+                    x := f.blocks[b].phis[qi].vals[j]
+                    if x == base_end[q] and cur_end[q] != -1 {
+                        vals.add(cur_end[q])
+                        stale = stale or stale_end[q]
+                    } else if x == base_end[q] and stale_end[q] {
+                        return false
+                    } else {
+                        vals.add(plan.reload(q, x))
+                    }
+                }
+            } else {
+                from = preds
+                base = base_end[preds[0]]
+                for q in preds {
+                    if base_end[q] != base {
+                        return false
+                    }
+                    if cur_end[q] != -1 {
+                        vals.add(cur_end[q])
+                    } else if stale_end[q] {
+                        return false
+                    } else {
+                        vals.add(plan.reload(q, base))
+                    }
+                    stale = stale or stale_end[q]
+                }
+            }
+            cur = vals[0]
+            for v in vals {
+                if v != cur {
+                    cur = plan.new_v()
+                    plan.pb.add(b)
+                    plan.pd.add(cur)
+                    plan.pfrom.add(from)
+                    plan.pvals.add(vals)
+                    break
+                }
+            }
+        }
+        for k, i in f.blocks[b].insts {
+            if i.op == I_LOAD and i.addr.base == A_VAL and i.addr.x == base and i.addr.disp == d {
+                if cur != -1 {
+                    plan.db.add(b)
+                    plan.dk.add(k)
+                    plan.dv.add(cur)
+                    replaced += 1
+                } else {
+                    cur = i.d
+                }
+            } else if i.op == I_STORE {
+                if i.addr.base == A_VAL and i.addr.x == base and i.addr.disp == d {
+                    cur = -1
+                    if i.b.is_v {
+                        cur = i.b.v
+                    }
+                } else if word_hit(i.addr, 8, base, d, plus) {
+                    cur = -1
+                }
+            } else if i.op == I_STOREN {
+                if word_hit(i.addr, i.w, base, d, plus) {
+                    cur = -1
+                }
+            } else if i.op == I_VSTOREF {
+                if word_hit(i.addr, 16, base, d, plus) {
+                    cur = -1
+                }
+            } else if i.op == I_CALL and !pure_call(i) {
+                cur = -1
+                stale = true
+            }
+        }
+        base_end[b] = base
+        cur_end[b] = cur
+        stale_end[b] = stale
+    }
+    if replaced == 0 {
+        return false
+    }
+    // back to the header: what each jump back hands to the next round
+    pi := -1
+    for k, ph in f.blocks[h].phis {
+        if ph.d == p {
+            pi = k
+        }
+    }
+    int[] lvals := []
+    for l in latches {
+        x := -1
+        for j in 0..f.blocks[h].phis[pi].from.len {
+            if f.blocks[h].phis[pi].from[j] == l {
+                x = f.blocks[h].phis[pi].vals[j]
+            }
+        }
+        if x == base_end[l] and cur_end[l] != -1 {
+            lvals.add(cur_end[l])
+        } else if x == base_end[l] and !stale_end[l] {
+            lvals.add(plan.reload(l, x))
+        } else if x != base_end[l] and fresh_add(f, l, x) {
+            lvals.add(plan.reload(l, x))
+        } else {
+            return false
+        }
+    }
+    // it works out: the new values made, the plan carried out
+    pre := preheader(f, h, outside)
+    first := 0
+    for ph in f.blocks[h].phis {
+        if ph.d == p {
+            for j in 0..ph.from.len {
+                if ph.from[j] == pre {
+                    first = ph.vals[j]
+                }
+            }
+        }
+    }
+    int[] real := []
+    for k in 0..plan.fresh {
+        real.add(f.new_v())
+    }
+    first_v := f.new_v()
+    alias := identity_alias(f.nv)
+    for k in 0..plan.db.len {
+        v := plan.dv[k]
+        if v < -1 {
+            v = real[-2 - v]
+        }
+        alias[f.blocks[plan.db[k]].insts[plan.dk[k]].d] = v
+        f.blocks[plan.db[k]].insts[plan.dk[k]] = Inst(op = I_PARCOPY, d = -1)
+    }
+    for b in lb {
+        if b in plan.db {
+            Inst[] keep := []
+            for i in f.blocks[b].insts {
+                if !(i.op == I_PARCOPY and i.args.len == 0) {
+                    keep.add(i)
+                }
+            }
+            f.blocks[b].insts = keep
+        }
+    }
+    for k in 0..plan.rb.len {
+        f.blocks[plan.rb[k]].insts.add(i_load(real[-2 - plan.rv[k]], addr_val(plan.rx[k], d)))
+    }
+    for k in 0..plan.pb.len {
+        int[] vs := []
+        for v in plan.pvals[k] {
+            if v < -1 {
+                vs.add(real[-2 - v])
+            } else {
+                vs.add(v)
+            }
+        }
+        f.blocks[plan.pb[k]].phis.add(Phi(d = real[-2 - plan.pd[k]], from = plan.pfrom[k], vals = vs))
+    }
+    f.blocks[pre].insts.add(i_load(first_v, addr_val(first, d)))
+    int[] hfrom := [pre]
+    int[] hvals := [first_v]
+    for k in 0..latches.len {
+        hfrom.add(latches[k])
+        v := lvals[k]
+        if v < -1 {
+            v = real[-2 - v]
+        }
+        hvals.add(v)
+    }
+    f.blocks[h].phis.add(Phi(d = real[-2 - hv], from = hfrom, vals = hvals))
+    apply_alias(f, alias)
+    return true
+}
+
+// Loops that add to a list keep its length and room (the words at 0 and
+// 8 of its block) in registers: every loop, list and word in one go.
+fn list_words(mut LFunc f) -> bool {
+    if !may_loop(f) {
+        return false
+    }
+    // a list a ListAdd grows whose length or room is read somewhere (once
+    // they're in registers there's none: most calls stop here)
+    int[] grown := []
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_CALL and i.ck == CK_RT and rt_kind(i.cf) == RT_LISTADD and i.args.len > 0 {
+                grown.add(i.args[0])
+            }
+        }
+    }
+    if grown.len == 0 {
+        return false
+    }
+    read := false
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_LOAD and i.addr.base == A_VAL and (i.addr.disp == 0 or i.addr.disp == 8) and i.addr.x in grown {
+                read = true
+            }
+        }
+    }
+    if !read {
+        return false
+    }
+    order := rpo(f)
+    idom := dominators(f, order)
+    loops := loop_sets(f, order, idom)
+    pos := [-1].repeat(f.blocks.len)
+    for k, b in order {
+        pos[b] = k
+    }
+    in_loop := [false].repeat(f.blocks.len)
+    // plus[v] = c > 0 when v is some value + c
+    plus := [0].repeat(f.nv)
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_BIN and i.sub == OP_ADD and !i.b.is_v and i.b.i > 0 and i.b.i < 1000000 {
+                plus[i.d] = int(i.b.i)
+            }
+        }
+    }
+    changed := false
+    for ls in loops {
+        h := ls.h
+        for x in ls.blocks {
+            in_loop[x] = true
+        }
+        // the blocks in order, every way into one (but the header) from
+        // one before it: no loop inside this one
+        int[] lb := []
+        for b in order {
+            if in_loop[b] {
+                lb.add(b)
+            }
+        }
+        simple := lb.len > 0 and lb[0] == h
+        for b in lb {
+            if b != h {
+                for q in f.blocks[b].preds {
+                    if q >= pos.len or !in_loop[q] or pos[q] >= pos[b] {
+                        simple = false
+                    }
+                }
+            }
+        }
+        int[] latches := []
+        for q in f.blocks[h].preds {
+            if in_loop[q] {
+                latches.add(q)
+            }
+        }
+        if simple and latches.len > 0 and latches.len < f.blocks[h].preds.len {
+            // the header's phis that are a list a ListAdd here grows
+            int[] lists := []
+            for b in lb {
+                for i in f.blocks[b].insts {
+                    if i.op == I_CALL and i.ck == CK_RT and rt_kind(i.cf) == RT_LISTADD and i.args.len > 0 {
+                        for ph in f.blocks[h].phis {
+                            if ph.d == i.args[0] and !(ph.d in lists) {
+                                lists.add(ph.d)
+                            }
+                        }
+                    }
+                }
+            }
+            for p in lists {
+                for d in [0, 8] {
+                    int[] outside := []
+                    for q in f.blocks[h].preds {
+                        if !in_loop[q] {
+                            outside.add(q)
+                        }
+                    }
+                    if list_word(f, lb, latches, outside, h, p, d, plus) {
+                        changed = true
+                        // (a preheader and new values may have come)
+                        while in_loop.len < f.blocks.len {
+                            in_loop.add(false)
+                        }
+                        while plus.len < f.nv {
+                            plus.add(0)
+                        }
+                    }
+                }
+            }
+        }
+        for x in ls.blocks {
+            in_loop[x] = false
+        }
+    }
+    return changed
+}
+
+// ---------- a struct's block reused ----------
+
+// Does f free a struct of plain fields anywhere?
+priv fn frees_plain(LFunc f, Types types) -> bool {
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_CALL and i.ck == CK_RT and rt_kind(i.cf) == RT_STRUCTFREE and plain_struct(types, rt_a(i.cf)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// The first free in a block whose struct can take over a block made
+// earlier there: (found, where the new block is made, where the old one
+// is freed, the new block, the old one).
+priv fn reuse_at(Inst[] insts, bool[] alloc_of, int.long[int] consts, Types types) -> (bool, int, int, int, int) {
+    int[] ub9 := []
+    for fi, i in insts {
+        if !(i.op == I_CALL and i.ck == CK_RT and rt_kind(i.cf) == RT_STRUCTFREE) {
+            continue
+        }
+        id := rt_a(i.cf)
+        o := i.args[0]
+        if !alloc_of[o] or !plain_struct(types, id) {
+            continue
+        }
+        size := int.long(types.structs[id].size)
+        // the new block: made earlier in this block, as big
+        ai := -1
+        k := fi - 1
+        while k >= 0 {
+            x := insts[k]
+            if x.op == I_CALL and x.ck == CK_RT and rt_kind(x.cf) == RT_ALLOC and x.args[0] in consts and consts[x.args[0]] == size {
+                ai = k
+                break
+            }
+            k -= 1
+        }
+        if ai < 0 {
+            continue
+        }
+        nb := insts[ai].rets[0]
+        // between them: o only read, nb only written, nothing called;
+        // each field of o read before nb's same field is written
+        int[] written := []
+        bad := false
+        for kk in ai + 1..fi {
+            ins := insts[kk]
+            if ins.op == I_CALL or ins.op == I_TRAP {
+                bad = true
+                break
+            }
+            if (ins.op == I_LOAD or ins.op == I_LOADN) and ins.addr.base == A_VAL and ins.addr.x == o {
+                if ins.addr.disp in written {
+                    bad = true
+                    break
+                }
+            } else if ins.op == I_STORE and ins.addr.base == A_VAL and ins.addr.x == nb and !(ins.b.is_v and (ins.b.v == o or ins.b.v == nb)) {
+                written.add(ins.addr.disp)
+            } else if ins.op == I_STOREN and ins.addr.base == A_VAL and ins.addr.x == nb and ins.a != o and ins.a != nb {
+                written.add(ins.addr.disp)
+            } else {
+                ins.uses_into(ub9)
+                for u in ub9 {
+                    if u == o or u == nb {
+                        bad = true
+                    }
+                }
+                if bad {
+                    break
+                }
+            }
+        }
+        if bad {
+            continue
+        }
+        // (the old block has to be there before the new one is made)
+        before_free := false
+        before_alloc := false
+        for kk in 0..fi {
+            if o in insts[kk].defs() {
+                before_free = true
+                if kk < ai {
+                    before_alloc = true
+                }
+            }
+        }
+        if before_free and !before_alloc {
+            continue
+        }
+        return true, ai, fi, nb, o
+    }
+    return false, 0, 0, 0, 0
+}
+
+// `acc = add(acc, step)` with a struct of plain fields: the new value is
+// written into the old block instead of a new one (opt.rs reuse_blocks).
+fn reuse_blocks(mut LFunc f, Types types) -> bool {
+    // (most functions free no struct of plain fields: nothing to make)
+    if !frees_plain(f, types) {
+        return false
+    }
+    n := f.nv
+    bool[] alloc_of := [false].repeat(n)
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_CALL and i.ck == CK_RT and rt_kind(i.cf) == RT_ALLOC and i.rets.len > 0 {
+                alloc_of[i.rets[0]] = true
+            }
+        }
+    }
+    while true {
+        grew := false
+        for b in f.blocks {
+            for ph in b.phis {
+                if !alloc_of[ph.d] {
+                    all := true
+                    for a in ph.vals {
+                        if !alloc_of[a] {
+                            all = false
+                        }
+                    }
+                    if all {
+                        alloc_of[ph.d] = true
+                        grew = true
+                    }
+                }
+            }
+        }
+        if !grew {
+            break
+        }
+    }
+    int.long[int] consts := {}
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_CONST {
+                consts[i.d] = i.imm
+            }
+        }
+    }
+    alias := identity_alias(f.nv)
+    changed := false
+    for bi in 0..f.blocks.len {
+        found, pa, pf, pnb, po := reuse_at(f.blocks[bi].insts, alloc_of, consts, types)
+        if !found {
+            continue
+        }
+        f.blocks[bi].insts.remove(pf)
+        f.blocks[bi].insts.remove(pa)
+        alias[pnb] = po
+        changed = true
+    }
+    if changed {
+        apply_alias(f, alias)
+    }
+    return changed
+}
+
+// A struct of plain fields: numbers, chars, bools, enums.
+fn plain_struct(Types types, int id) -> bool {
+    for fd in types.structs[id].fields {
+        t := fd.ty
+        if !(t == T_I16 or t == T_I32 or t == T_I64 or t == T_U8 or t == T_U16 or t == T_U32 or t == T_U64 or t == T_BOOL or t == T_CHAR or t == T_F64 or ty_is_enum(t)) {
+            return false
+        }
+    }
+    return true
+}
+
+// ---------- sizes, for inlining ----------
+
+fn lf_size(LFunc f) -> int {
+    n := 0
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op != I_CONST and i.op != I_PARAM {
+                n += 1
+            }
+        }
+        n += 1
+    }
+    return n
+}
+
+fn calls_fns(LFunc f) -> bool {
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op == I_CALL and i.ck == CK_FN {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Can calls to this function be replaced by its body?
+fn inlinable(LFunc f) -> bool {
+    return !f.catch and !calls_fns(f) and lf_size(f) <= 40
+}
+
+// The passes, round after round until nothing changes (opt.rs optimize).
+fn optimize(mut LFunc f, Types types) {
+    remove_unreachable(f)
+    // (the blocks' order, worked out again only when a pass changed how
+    // they jump: simplify, forward_loads, dce and prune_zero_traps don't)
+    order := rpo(f)
+    // divisions of loop counters wait for reduce_divides, once the rounds
+    // have settled (after the first round only those of a value known to
+    // be never negative)
+    held := hold_divides(f)
+    last := -1
+    for round in 0..12 {
+        if held and round == 1 {
+            held = keep_holds(f, order)
+        }
+        changed := simplify_in(f, order)
+        a := fold_branches(f)
+        b := thread_const_phis(f)
+        c := fold_sign_tests(f)
+        d := thread_known(f)
+        if a or b or c or d {
+            remove_unreachable(f)
+            changed = true
+            order = rpo(f)
+        }
+        if merge_blocks(f) {
+            changed = true
+            order = rpo(f)
+        }
+        if forward_loads_in(f, order) {
+            changed = true
+        }
+        if dce(f) {
+            changed = true
+        }
+        if prune_zero_traps(f) {
+            changed = true
+        }
+        if !changed and held {
+            held = false
+            if reduce_divides(f) {
+                order = rpo(f)
+            }
+            // (the divisions left go the usual way in the next round)
+            changed = true
+            last = round
+        }
+        if !changed {
+            break
+        }
+    }
+    // (out of rounds with divisions still held, or let go in the last one)
+    if held or last == 11 {
+        if held {
+            reduce_divides(f)
+        }
+        order = rpo(f)
+        for k in 0..4 {
+            s := simplify_in(f, order)
+            d := dce(f)
+            if !(s or d) {
+                break
+            }
+        }
+    }
+    if licm(f) {
+        for k in 0..4 {
+            s := simplify(f)
+            d := dce(f)
+            if !(s or d) {
+                break
+            }
+        }
+    }
+    while reuse_blocks(f, types) {
+        simplify(f)
+        dce(f)
+    }
+    // (one field a go: a loop that keeps several comes back for the next)
+    for k in 0..12 {
+        if !loop_fields(f) {
+            break
+        }
+        simplify(f)
+        dce(f)
+    }
+    if list_words(f) {
+        simplify(f)
+        dce(f)
+    }
+}

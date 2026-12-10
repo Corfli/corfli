@@ -1,0 +1,6 @@
+3 2
+xs [1, 2, 3] true
+nothing [] false
+big 2 (2, 1) ("big", 14)
+S(n = 5) s4
+184

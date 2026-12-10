@@ -1,0 +1,1169 @@
+// Turns source text into tokens. Newlines end statements (Go-style rules),
+// strings carry their {interpolation} pieces, `include` reads a raw path.
+include diag.cfl
+
+// How a value in a string is laid out: `{x:<8}`, `{x:05}`, `{x:.2}`.
+struct Fmt {
+    // 0 the type's own (numbers right, the rest left), 1 `<` left,
+    // 2 `>` right, 3 `^` in the middle
+    int align
+    // `0`: fill with zeros (after a minus sign) instead of spaces
+    bool zero
+    // at least this many letters (0: no minimum)
+    int width
+    // this many digits after the point (-1: not said)
+    int prec := -1
+}
+
+// A piece of a string: text, or the source of an `{expr}` with the byte
+// offset where it starts in the file and the format after a `:`.
+enum StrPiece {
+    Text(string)
+    Code(string, int, Fmt?)
+}
+
+enum T {
+    Ident, Int, Float, Char, Str, Path,
+    // keywords
+    Fn, Glob, Priv, Include, Const, Struct, Enum, If, Else, While, For, In, To,
+    Break, Continue, Return, Switch, Case, Default, Fallthrough, True, False,
+    And, Or, Not, Mut, Unsigned, Async, Await,
+    // punctuation
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Dot, DotDot,
+    Colon, Question, Semi, Arrow, Plus, Minus, Star, Slash, Percent,
+    PlusPlus, MinusMinus, PlusEq, MinusEq, StarEq, SlashEq, PercentEq, AmpEq,
+    PipeEq, CaretEq, ShlEq, ShrEq, Assign, Declare, EqEq, NotEq, Lt, Le, Gt,
+    Ge, AndAnd, OrOr, Bang, Amp, Pipe, Caret, Tilde, Shl, Shr, Newline, Eof
+}
+
+// The tokens of a text, a list for each thing about them: token i is
+// kinds[i], at spans[i] (see span_new). Most tokens need nothing more, so
+// they cost no memory of their own: a name or a number as written is
+// read from the text (src) when asked for. The few that carry something
+// are listed by kind, with which token each is (in order, so found by
+// halving):
+//   Path        texts, for the tokens text_at
+//   Int, Char   nums (the value, the letter's number), for num_at
+//   Str         its pieces, pieces[.. piece_ends[k]], for str_at
+struct Tokens {
+    int file
+    // the text the tokens are from, and where it starts in the file
+    byte[] src
+    int base
+    T[] kinds
+    int.long[] spans
+    string[] texts
+    int[] text_at
+    unsigned int.long[] nums
+    int[] num_at
+    StrPiece[] pieces
+    int[] piece_ends
+    int[] str_at
+}
+
+// Where token i is in a list of token numbers that goes up.
+fn token_place(int[] at, int i) -> int {
+    lo := 0
+    hi := at.len - 1
+    while lo < hi {
+        mid := (lo + hi) / 2
+        if at[mid] < i {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// A token's text: a name, a number as written, a path.
+fn Tokens.text(self, int i) -> string {
+    if self.kinds[i] == T.Path {
+        return self.texts[token_place(self.text_at, i)]
+    }
+    s := self.spans[i]
+    return from_bytes(self.src, span_lo(s) - self.base, span_hi(s) - self.base)
+}
+
+fn Tokens.num(self, int i) -> unsigned int.long {
+    return self.nums[token_place(self.num_at, i)]
+}
+
+// Where string token i's pieces start in .pieces (they end at piece_end).
+fn Tokens.piece_start(self, int i) -> int {
+    s := token_place(self.str_at, i)
+    if s == 0 {
+        return 0
+    }
+    return self.piece_ends[s - 1]
+}
+
+fn Tokens.piece_end(self, int i) -> int {
+    return self.piece_ends[token_place(self.str_at, i)]
+}
+
+// Can this token end a statement? (a newline after it then counts)
+fn ends_stmt(T k) -> bool {
+    switch k {
+        case T.Ident, T.Int, T.Float, T.Char, T.Str, T.Path, T.RParen, T.RBracket, T.RBrace, T.PlusPlus, T.MinusMinus, T.Return, T.Break, T.Continue, T.Fallthrough, T.True, T.False:
+            return true
+        default:
+            return false
+    }
+}
+
+// A token as it's written (for messages).
+fn punct_text(T k) -> string {
+    switch k {
+        case T.Fn: return "fn"
+        case T.Glob: return "glob"
+        case T.Priv: return "priv"
+        case T.Include: return "include"
+        case T.Const: return "const"
+        case T.Struct: return "struct"
+        case T.Enum: return "enum"
+        case T.If: return "if"
+        case T.Else: return "else"
+        case T.While: return "while"
+        case T.For: return "for"
+        case T.In: return "in"
+        case T.To: return "to"
+        case T.Break: return "break"
+        case T.Continue: return "continue"
+        case T.Return: return "return"
+        case T.Switch: return "switch"
+        case T.Case: return "case"
+        case T.Default: return "default"
+        case T.Fallthrough: return "fallthrough"
+        case T.True: return "true"
+        case T.False: return "false"
+        case T.And: return "and"
+        case T.Or: return "or"
+        case T.Not: return "not"
+        case T.Mut: return "mut"
+        case T.Unsigned: return "unsigned"
+        case T.Async: return "async"
+        case T.Await: return "await"
+        case T.LParen: return "("
+        case T.RParen: return ")"
+        case T.LBrace: return "\{"
+        case T.RBrace: return "\}"
+        case T.LBracket: return "["
+        case T.RBracket: return "]"
+        case T.Comma: return ","
+        case T.Dot: return "."
+        case T.DotDot: return ".."
+        case T.Colon: return ":"
+        case T.Question: return "?"
+        case T.Semi: return ";"
+        case T.Arrow: return "->"
+        case T.Plus: return "+"
+        case T.Minus: return "-"
+        case T.Star: return "*"
+        case T.Slash: return "/"
+        case T.Percent: return "%"
+        case T.PlusPlus: return "++"
+        case T.MinusMinus: return "--"
+        case T.PlusEq: return "+="
+        case T.MinusEq: return "-="
+        case T.StarEq: return "*="
+        case T.SlashEq: return "/="
+        case T.PercentEq: return "%="
+        case T.AmpEq: return "&="
+        case T.PipeEq: return "|="
+        case T.CaretEq: return "^="
+        case T.ShlEq: return "<<="
+        case T.ShrEq: return ">>="
+        case T.Assign: return "="
+        case T.Declare: return ":="
+        case T.EqEq: return "=="
+        case T.NotEq: return "!="
+        case T.Lt: return "<"
+        case T.Le: return "<="
+        case T.Gt: return ">"
+        case T.Ge: return ">="
+        case T.AndAnd: return "&&"
+        case T.OrOr: return "||"
+        case T.Bang: return "!"
+        case T.Amp: return "&"
+        case T.Pipe: return "|"
+        case T.Caret: return "^"
+        case T.Tilde: return "~"
+        case T.Shl: return "<<"
+        case T.Shr: return ">>"
+        default: return "?"
+    }
+}
+
+// What a token is, in words (for messages).
+fn describe(Tokens t, int i) -> string {
+    switch t.kinds[i] {
+        case T.Ident: return "`{t.text(i)}`"
+        case T.Int, T.Float: return "a number"
+        case T.Char: return "a char"
+        case T.Str: return "a string"
+        case T.Path: return "a path"
+        case T.Newline: return "end of line"
+        case T.Eof: return "end of file"
+        default: return "`{punct_text(t.kinds[i])}`"
+    }
+}
+
+// The keyword that the word of n bytes at `lo` is (T.Ident: none). Most
+// words aren't keywords: only those with the word's first letter are
+// compared with it, byte by byte where it is in the text (the numbers
+// are the letters after the first: "for" is 102, then 111 114).
+fn Lexer.keyword_at(self, int lo, int n) -> T {
+    switch int(self.src[lo]) {
+        case 97:
+            // and
+            if n == 3 and self.src[lo + 1] == 110 and self.src[lo + 2] == 100 {
+                return T.And
+            }
+            // async
+            if n == 5 and self.src[lo + 1] == 115 and self.src[lo + 2] == 121 and self.src[lo + 3] == 110 and self.src[lo + 4] == 99 {
+                return T.Async
+            }
+            // await
+            if n == 5 and self.src[lo + 1] == 119 and self.src[lo + 2] == 97 and self.src[lo + 3] == 105 and self.src[lo + 4] == 116 {
+                return T.Await
+            }
+        case 98:
+            // break
+            if n == 5 and self.src[lo + 1] == 114 and self.src[lo + 2] == 101 and self.src[lo + 3] == 97 and self.src[lo + 4] == 107 {
+                return T.Break
+            }
+        case 99:
+            // case
+            if n == 4 and self.src[lo + 1] == 97 and self.src[lo + 2] == 115 and self.src[lo + 3] == 101 {
+                return T.Case
+            }
+            // const
+            if n == 5 and self.src[lo + 1] == 111 and self.src[lo + 2] == 110 and self.src[lo + 3] == 115 and self.src[lo + 4] == 116 {
+                return T.Const
+            }
+            // continue
+            if n == 8 and self.src[lo + 1] == 111 and self.src[lo + 2] == 110 and self.src[lo + 3] == 116 and self.src[lo + 4] == 105 and self.src[lo + 5] == 110 and self.src[lo + 6] == 117 and self.src[lo + 7] == 101 {
+                return T.Continue
+            }
+        case 100:
+            // default
+            if n == 7 and self.src[lo + 1] == 101 and self.src[lo + 2] == 102 and self.src[lo + 3] == 97 and self.src[lo + 4] == 117 and self.src[lo + 5] == 108 and self.src[lo + 6] == 116 {
+                return T.Default
+            }
+        case 101:
+            // else
+            if n == 4 and self.src[lo + 1] == 108 and self.src[lo + 2] == 115 and self.src[lo + 3] == 101 {
+                return T.Else
+            }
+            // enum
+            if n == 4 and self.src[lo + 1] == 110 and self.src[lo + 2] == 117 and self.src[lo + 3] == 109 {
+                return T.Enum
+            }
+        case 102:
+            // fn
+            if n == 2 and self.src[lo + 1] == 110 {
+                return T.Fn
+            }
+            // for
+            if n == 3 and self.src[lo + 1] == 111 and self.src[lo + 2] == 114 {
+                return T.For
+            }
+            // false
+            if n == 5 and self.src[lo + 1] == 97 and self.src[lo + 2] == 108 and self.src[lo + 3] == 115 and self.src[lo + 4] == 101 {
+                return T.False
+            }
+            // fallthrough
+            if n == 11 and self.src[lo + 1] == 97 and self.src[lo + 2] == 108 and self.src[lo + 3] == 108 and self.src[lo + 4] == 116 and self.src[lo + 5] == 104 and self.src[lo + 6] == 114 and self.src[lo + 7] == 111 and self.src[lo + 8] == 117 and self.src[lo + 9] == 103 and self.src[lo + 10] == 104 {
+                return T.Fallthrough
+            }
+        case 103:
+            // glob
+            if n == 4 and self.src[lo + 1] == 108 and self.src[lo + 2] == 111 and self.src[lo + 3] == 98 {
+                return T.Glob
+            }
+        case 105:
+            // if
+            if n == 2 and self.src[lo + 1] == 102 {
+                return T.If
+            }
+            // in
+            if n == 2 and self.src[lo + 1] == 110 {
+                return T.In
+            }
+            // include
+            if n == 7 and self.src[lo + 1] == 110 and self.src[lo + 2] == 99 and self.src[lo + 3] == 108 and self.src[lo + 4] == 117 and self.src[lo + 5] == 100 and self.src[lo + 6] == 101 {
+                return T.Include
+            }
+        case 109:
+            // mut
+            if n == 3 and self.src[lo + 1] == 117 and self.src[lo + 2] == 116 {
+                return T.Mut
+            }
+        case 110:
+            // not
+            if n == 3 and self.src[lo + 1] == 111 and self.src[lo + 2] == 116 {
+                return T.Not
+            }
+        case 111:
+            // or
+            if n == 2 and self.src[lo + 1] == 114 {
+                return T.Or
+            }
+        case 112:
+            // priv
+            if n == 4 and self.src[lo + 1] == 114 and self.src[lo + 2] == 105 and self.src[lo + 3] == 118 {
+                return T.Priv
+            }
+        case 114:
+            // return
+            if n == 6 and self.src[lo + 1] == 101 and self.src[lo + 2] == 116 and self.src[lo + 3] == 117 and self.src[lo + 4] == 114 and self.src[lo + 5] == 110 {
+                return T.Return
+            }
+        case 115:
+            // struct
+            if n == 6 and self.src[lo + 1] == 116 and self.src[lo + 2] == 114 and self.src[lo + 3] == 117 and self.src[lo + 4] == 99 and self.src[lo + 5] == 116 {
+                return T.Struct
+            }
+            // switch
+            if n == 6 and self.src[lo + 1] == 119 and self.src[lo + 2] == 105 and self.src[lo + 3] == 116 and self.src[lo + 4] == 99 and self.src[lo + 5] == 104 {
+                return T.Switch
+            }
+        case 116:
+            // to
+            if n == 2 and self.src[lo + 1] == 111 {
+                return T.To
+            }
+            // true
+            if n == 4 and self.src[lo + 1] == 114 and self.src[lo + 2] == 117 and self.src[lo + 3] == 101 {
+                return T.True
+            }
+        case 117:
+            // unsigned
+            if n == 8 and self.src[lo + 1] == 110 and self.src[lo + 2] == 115 and self.src[lo + 3] == 105 and self.src[lo + 4] == 103 and self.src[lo + 5] == 110 and self.src[lo + 6] == 101 and self.src[lo + 7] == 100 {
+                return T.Unsigned
+            }
+        case 119:
+            // while
+            if n == 5 and self.src[lo + 1] == 104 and self.src[lo + 2] == 105 and self.src[lo + 3] == 108 and self.src[lo + 4] == 101 {
+                return T.While
+            }
+    }
+    return T.Ident
+}
+
+// The keyword a word is (T.Ident: none).
+fn keyword(string s) -> T {
+    b := to_bytes(s)
+    if b.len < 2 or b.len > 11 {
+        return T.Ident
+    }
+    lx := Lexer(src = b)
+    return lx.keyword_at(0, b.len)
+}
+
+fn lex_digits(char[] b, int from) -> int {
+    n := 0
+    while from + n < b.len and is_digit(b[from + n]) {
+        n++
+    }
+    return n
+}
+
+fn lex_number(char[] b, int from, int n) -> int {
+    v := 0
+    for k in 0..n {
+        v = v * 10 + (int(b[from + k]) - 48)
+    }
+    return v
+}
+
+// `[<>^][0][width][.decimals]`
+fn parse_fmt(string s) -> Fmt? {
+    b := s.chars()
+    f := Fmt()
+    at := 0
+    if b.len > 0 {
+        if b[0] == '<' {
+            f.align = 1
+        } else if b[0] == '>' {
+            f.align = 2
+        } else if b[0] == '^' {
+            f.align = 3
+        }
+        if f.align != 0 {
+            at = 1
+        }
+    }
+    if at < b.len and b[at] == '0' {
+        f.zero = true
+        at += 1
+    }
+    n := lex_digits(b, at)
+    if n > 0 {
+        if n > 4 {
+            return none
+        }
+        f.width = lex_number(b, at, n)
+        if f.width > 1000 {
+            return none
+        }
+        at += n
+    }
+    if at < b.len and b[at] == '.' {
+        n = lex_digits(b, at + 1)
+        if n == 0 or n > 2 {
+            return none
+        }
+        f.prec = lex_number(b, at + 1, n)
+        if f.prec > 17 {
+            return none
+        }
+        at += 1 + n
+    }
+    if at < b.len or (f.width == 0 and f.prec < 0) {
+        return none
+    }
+    return f
+}
+
+// A digit's value in a number written in base 2 to 36 (-1: not a digit).
+fn digit_value(char c) -> int {
+    if is_digit(c) {
+        return int(c) - 48
+    }
+    if is_lower(c) {
+        return int(c) - 97 + 10
+    }
+    if is_upper(c) {
+        return int(c) - 65 + 10
+    }
+    return -1
+}
+
+struct Lexer {
+    byte[] src
+    int pos
+    // the offset of the text inside the file (non-zero for {interpolations})
+    int base
+    int file
+    int depth
+    Tokens out
+    Diag[] errors
+}
+
+fn lexer_new(byte[] text, int file, int base) -> Lexer {
+    lx := Lexer(src = text, file = file, base = base)
+    lx.out.file = file
+    return lx
+}
+
+fn Lexer.err(mut self, int lo, int hi, string msg) {
+    d := diag_at(self.file, self.base + lo, self.base + hi, msg)
+    self.errors.add(d)
+}
+
+// The byte at the place being read, as a char (bytes of letters outside
+// ASCII come as 128 and up); '\0' at the end.
+fn Lexer.peek(self) -> char {
+    if self.pos >= self.src.len {
+        return '\0'
+    }
+    return char(int(self.src[self.pos]))
+}
+
+fn Lexer.peek_at(self, int n) -> char {
+    if self.pos + n >= self.src.len {
+        return '\0'
+    }
+    return char(int(self.src[self.pos + n]))
+}
+
+fn Lexer.text(self, int lo, int hi) -> string {
+    return from_bytes(self.src, lo, hi)
+}
+
+// The letter at the place being read (all its bytes), which is passed.
+fn Lexer.take_char(mut self) -> string {
+    first := int(self.src[self.pos])
+    n := 1
+    if first >= 0xF0 {
+        n = 4
+    } else if first >= 0xE0 {
+        n = 3
+    } else if first >= 0xC0 {
+        n = 2
+    }
+    lo := self.pos
+    self.pos = min(self.pos + n, self.src.len)
+    return self.text(lo, self.pos)
+}
+
+fn Lexer.push(mut self, T kind, int lo) {
+    self.out.kinds.add(kind)
+    self.out.spans.add(span_new(self.file, self.base + lo, self.base + self.pos))
+}
+
+fn Lexer.push_path(mut self, int lo, string text) {
+    self.out.text_at.add(self.out.kinds.len)
+    self.out.texts.add(text)
+    self.push(T.Path, lo)
+}
+
+fn Lexer.push_num(mut self, T kind, int lo, unsigned int.long num) {
+    self.out.num_at.add(self.out.kinds.len)
+    self.out.nums.add(num)
+    self.push(kind, lo)
+}
+
+fn Lexer.last_ends(self) -> bool {
+    n := self.out.kinds.len
+    return n > 0 and ends_stmt(self.out.kinds[n - 1])
+}
+
+// A token that isn't made of the text read: from `lo` to `hi` in it.
+fn Lexer.mark(mut self, T kind, int lo, int hi) {
+    self.out.kinds.add(kind)
+    self.out.spans.add(span_new(self.file, self.base + lo, self.base + hi))
+}
+
+fn Lexer.newline(mut self, int at) {
+    if self.depth > 0 {
+        return
+    }
+    if self.last_ends() {
+        self.mark(T.Newline, at, at + 1)
+    }
+}
+
+// Reads everything: the tokens are in .out afterwards, what's wrong in
+// .errors.
+fn Lexer.run(mut self) {
+    n := self.src.len
+    while self.pos < n {
+        lo := self.pos
+        b := int(self.src[lo])
+        // (what the byte after it is, 0 at the end)
+        next := 0
+        if lo + 1 < n {
+            next = int(self.src[lo + 1])
+        }
+        switch b {
+            case 32, 9, 13:
+                at := lo + 1
+                while at < n and (self.src[at] == 32 or self.src[at] == 9 or self.src[at] == 13) {
+                    at += 1
+                }
+                self.pos = at
+            case 10:
+                self.pos += 1
+                self.newline(lo)
+            case 47:
+                if next == 47 {
+                    at := lo + 2
+                    while at < n and self.src[at] != 10 {
+                        at += 1
+                    }
+                    self.pos = at
+                } else if next == 42 {
+                    self.block_comment()
+                } else {
+                    self.punct()
+                }
+            case 34:
+                self.string(false)
+            case 39:
+                self.char_lit()
+            case 48 to 57:
+                self.number()
+            case 114:
+                if next == 34 {
+                    self.pos += 1
+                    self.string(true)
+                } else {
+                    self.ident()
+                }
+            case 95, 65 to 90, 97 to 113, 115 to 122:
+                self.ident()
+            default:
+                if b >= 128 {
+                    self.ident()
+                } else {
+                    self.punct()
+                }
+        }
+    }
+    end := self.src.len
+    if self.last_ends() {
+        self.mark(T.Newline, end, end)
+    }
+    self.mark(T.Eof, end, end)
+    // the tokens read their names from the text
+    self.out.src = self.src
+    self.out.base = self.base
+}
+
+fn Lexer.block_comment(mut self) {
+    lo := self.pos
+    self.pos += 2
+    nest := 1
+    saw_newline := false
+    while self.pos < self.src.len and nest > 0 {
+        if self.peek() == '/' and self.peek_at(1) == '*' {
+            nest += 1
+            self.pos += 2
+        } else if self.peek() == '*' and self.peek_at(1) == '/' {
+            nest -= 1
+            self.pos += 2
+        } else {
+            if self.peek() == '\n' {
+                saw_newline = true
+            }
+            self.pos += 1
+        }
+    }
+    if nest > 0 {
+        self.err(lo, lo + 2, "this /* comment is never closed with */")
+    }
+    if saw_newline {
+        self.newline(lo)
+    }
+}
+
+fn Lexer.ident(mut self) {
+    lo := self.pos
+    // (the place is kept in a variable of its own while the word is
+    // walked: this is where the lexer spends its time)
+    n := self.src.len
+    at := lo
+    while at < n {
+        b := self.src[at]
+        if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95 or (b >= 48 and b <= 57) or b >= 128 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    self.pos = at
+    k := T.Ident
+    n = at - lo
+    if n >= 2 and n <= 11 and self.src[lo] >= 97 and self.src[lo] <= 122 {
+        k = self.keyword_at(lo, n)
+    }
+    self.out.kinds.add(k)
+    self.out.spans.add(span_new(self.file, self.base + lo, self.base + at))
+    if k == T.Include {
+        self.include_path()
+    }
+}
+
+fn Lexer.include_path(mut self) {
+    while self.peek() == ' ' or self.peek() == '\t' {
+        self.pos += 1
+    }
+    lo := self.pos
+    if self.peek() == '"' {
+        self.pos += 1
+        start := self.pos
+        while self.pos < self.src.len and self.peek() != '"' and self.peek() != '\n' {
+            self.pos += 1
+        }
+        quoted := self.text(start, self.pos)
+        if self.peek() == '"' {
+            self.pos += 1
+        } else {
+            self.err(lo, self.pos, "this path's quote is never closed")
+        }
+        self.push_path(lo, quoted)
+        return
+    }
+    while self.pos < self.src.len {
+        c := self.peek()
+        if c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ';' {
+            break
+        }
+        if c == '/' and self.peek_at(1) == '/' {
+            break
+        }
+        self.pos += 1
+    }
+    p := self.text(lo, self.pos)
+    if p == "" {
+        self.err(lo, lo + 1, "include needs a file, like: include game\\player.cfl")
+    }
+    self.push_path(lo, p)
+}
+
+fn Lexer.number(mut self) {
+    lo := self.pos
+    radix := 10
+    start := lo
+    second := self.peek_at(1)
+    if self.peek() == '0' and (second == 'x' or second == 'X') {
+        radix = 16
+        start = lo + 2
+    } else if self.peek() == '0' and (second == 'b' or second == 'B') {
+        radix = 2
+        start = lo + 2
+    } else if self.peek() == '0' and (second == 'o' or second == 'O') {
+        radix = 8
+        start = lo + 2
+    }
+    self.pos = start
+    while self.pos < self.src.len and (is_letter(self.peek()) or is_digit(self.peek()) or self.peek() == '_') {
+        c := self.peek()
+        if radix == 10 and (c == 'e' or c == 'E' or c == 'f') {
+            break
+        }
+        self.pos += 1
+    }
+    is_float := false
+    if radix == 10 {
+        if self.peek() == '.' and is_digit(self.peek_at(1)) {
+            is_float = true
+            self.pos += 1
+            while is_digit(self.peek()) or self.peek() == '_' {
+                self.pos += 1
+            }
+        }
+        after := self.peek_at(1)
+        if (self.peek() == 'e' or self.peek() == 'E') and (is_digit(after) or after == '+' or after == '-') {
+            is_float = true
+            self.pos += 2
+            while is_digit(self.peek()) {
+                self.pos += 1
+            }
+        }
+        if self.peek() == 'f' {
+            is_float = true
+            self.pos += 1
+        }
+    }
+    if is_float {
+        self.push(T.Float, lo)
+        return
+    }
+    unsigned int.long v := 0
+    unsigned int.long top := 18446744073709551615
+    unsigned int.long r := 10
+    if radix == 16 {
+        r = 16
+    } else if radix == 2 {
+        r = 2
+    } else if radix == 8 {
+        r = 8
+    }
+    count := 0
+    bad := false
+    too_big := false
+    for k in start..self.pos {
+        ch := char(int(self.src[k]))
+        if ch == '_' {
+            continue
+        }
+        count += 1
+        d := digit_value(ch)
+        if d < 0 or d >= radix {
+            bad = true
+            continue
+        }
+        unsigned int.long dv := 0
+        for step in 0..d {
+            dv += 1
+        }
+        if too_big or v > (top - dv) / r {
+            too_big = true
+        } else {
+            v = v * r + dv
+        }
+    }
+    if count == 0 {
+        bad = true
+    }
+    if bad {
+        self.err(lo, self.pos, "`{self.text(lo, self.pos)}` is not a valid number")
+        v = 0
+    } else if too_big {
+        self.err(lo, self.pos, "`{self.text(lo, self.pos)}` is too big; the largest number is 18446744073709551615")
+        v = 0
+    }
+    self.push_num(T.Int, lo, v)
+}
+
+// The value of up to `most` hex digits from `at` (-1: there are none, or
+// something else is among them).
+fn Lexer.hex(self, int at, int upto) -> int {
+    if upto <= at or upto > self.src.len {
+        return -1
+    }
+    v := 0
+    for k in at..upto {
+        d := digit_value(char(int(self.src[k])))
+        if d < 0 or d >= 16 or v > 0x10FFFF {
+            return -1
+        }
+        v = v * 16 + d
+    }
+    return v
+}
+
+// Reads one escape after a backslash: the char, or none on error.
+fn Lexer.escape(mut self) -> char? {
+    lo := self.pos - 1
+    c := self.peek()
+    self.pos += 1
+    switch c {
+        case 'n': return '\n'
+        case 't': return '\t'
+        case 'r': return '\r'
+        case '0': return '\0'
+        case '\\': return '\\'
+        case '"': return '"'
+        case '\'': return '\''
+        case '{': return '\{'
+        case '}': return '\}'
+        case 'x':
+            b := self.hex(self.pos, self.pos + 2)
+            if b >= 0 and b < 0x80 {
+                self.pos += 2
+                return char(b)
+            }
+            self.err(lo, self.pos, "\\x needs two hex digits below 80, like \\x41")
+            return none
+        case 'u':
+            if self.peek() != '{' {
+                self.err(lo, self.pos, "write unicode escapes like \\u\{05D0\}")
+                return none
+            }
+            start := self.pos + 1
+            end := start
+            while end < self.src.len and self.src[end] != 125 and end - start < 8 {
+                end += 1
+            }
+            hex := self.text(start, min(end, self.src.len))
+            v := self.hex(start, end)
+            self.pos = min(end + 1, self.src.len)
+            if v < 0 or v > 0x10FFFF or (v >= 0xD800 and v < 0xE000) {
+                self.err(lo, self.pos, "\\u\{{hex}\} is not a valid unicode character")
+                return none
+            }
+            return char(v)
+        default:
+            self.err(lo, self.pos, "unknown escape `\\{c}`")
+            return none
+    }
+}
+
+fn Lexer.string(mut self, bool raw) {
+    lo := self.pos
+    if raw {
+        lo = self.pos - 1
+    }
+    self.pos += 1
+    StrPiece[] pieces := []
+    cur := ""
+    while true {
+        if self.pos >= self.src.len or self.peek() == '\n' {
+            self.err(lo, self.pos, "this string is never closed with \"")
+            break
+        }
+        c := self.peek()
+        if c == '"' {
+            self.pos += 1
+            break
+        }
+        if raw {
+            at := self.pos
+            while at < self.src.len and self.src[at] != 34 and self.src[at] != 10 {
+                at += 1
+            }
+            cur += self.text(self.pos, at)
+            self.pos = at
+            continue
+        }
+        if c == '\\' {
+            self.pos += 1
+            ch := self.escape()
+            if ch != none {
+                cur += "{ch.value}"
+            }
+        } else if c == '{' and self.peek_at(1) == '{' {
+            cur += "\{"
+            self.pos += 2
+        } else if c == '}' and self.peek_at(1) == '}' {
+            cur += "\}"
+            self.pos += 2
+        } else if c == '}' {
+            self.err(self.pos, self.pos + 1, "a lone \} in a string; write \}\} for a literal \}")
+            self.pos += 1
+        } else if c == '{' {
+            open := self.pos
+            self.pos += 1
+            start := self.pos
+            depth := 1
+            colon := -1
+            // the first " inside: if the { is never closed, that's most
+            // likely where the string really ends ("{xs[i]")
+            quote := -1
+            while self.pos < self.src.len and self.peek() != '\n' {
+                q := self.peek()
+                if q == ':' and depth == 1 {
+                    colon = self.pos
+                } else if q == '{' {
+                    depth += 1
+                } else if q == '}' {
+                    depth -= 1
+                    if depth == 0 {
+                        break
+                    }
+                } else if q == '"' or q == '\'' {
+                    // nested string or char inside the expression
+                    if q == '"' and quote < 0 {
+                        quote = self.pos
+                    }
+                    self.pos += 1
+                    while self.pos < self.src.len and self.peek() != q and self.peek() != '\n' {
+                        if self.peek() == '\\' {
+                            self.pos += 1
+                        }
+                        self.pos += 1
+                    }
+                    if self.peek() != q {
+                        // never closed either: stop before the line's end
+                        break
+                    }
+                }
+                self.pos += 1
+            }
+            if self.peek() != '}' {
+                if quote >= 0 {
+                    self.err(open, quote, "this \{ in the string is never closed with \}")
+                    self.pos = quote + 1
+                } else {
+                    self.err(open, self.pos, "this \{ in the string is never closed with \}")
+                }
+                break
+            }
+            code := ""
+            Fmt? fmt := none
+            if colon >= 0 {
+                fmt = parse_fmt(self.text(colon + 1, self.pos))
+                if fmt == none {
+                    self.err(colon, self.pos, "this isn't a format; like: \{x:.2\} (2 decimals), \{x:8\} (8 wide), \{x:<8\}, \{x:^8\}, \{x:08\}")
+                }
+                code = self.text(start, colon)
+            } else {
+                code = self.text(start, self.pos)
+            }
+            self.pos += 1
+            if code.trim() == "" {
+                self.err(open, self.pos, "empty \{\} in a string; put a value inside, or write \{\{ for a literal \{")
+                continue
+            }
+            if cur != "" {
+                pieces.add(Text(cur))
+                cur = ""
+            }
+            pieces.add(Code(code, self.base + start, fmt))
+        } else {
+            // plain letters up to the next quote, brace, backslash or
+            // line end: added in one go
+            at := self.pos
+            while at < self.src.len {
+                b := self.src[at]
+                if b == 34 or b == 92 or b == 123 or b == 125 or b == 10 {
+                    break
+                }
+                at += 1
+            }
+            cur += self.text(self.pos, at)
+            self.pos = at
+        }
+    }
+    if cur != "" or pieces.len == 0 {
+        pieces.add(Text(cur))
+    }
+    self.out.str_at.add(self.out.kinds.len)
+    self.push(T.Str, lo)
+    for p in pieces {
+        self.out.pieces.add(p)
+    }
+    self.out.piece_ends.add(self.out.pieces.len)
+}
+
+fn Lexer.char_lit(mut self) {
+    lo := self.pos
+    self.pos += 1
+    unsigned int.long code := 0
+    if self.peek() == '\\' {
+        self.pos += 1
+        ch := self.escape()
+        if ch != none {
+            code = unsigned int.long(int(ch.value))
+        }
+    } else if self.peek() == '\'' or self.peek() == '\n' or self.pos >= self.src.len {
+        self.err(lo, self.pos + 1, "empty char; put one letter inside, like 'A'")
+    } else {
+        letter := self.take_char()
+        code = unsigned int.long(int(letter[0]))
+    }
+    if self.peek() != '\'' {
+        // find the closing quote on this line for a better message
+        end := self.pos
+        while end < self.src.len and self.src[end] != 39 and self.src[end] != 10 {
+            end += 1
+        }
+        if end < self.src.len and self.src[end] == 39 {
+            self.err(lo, end + 1, "a char holds exactly one letter; use \"double quotes\" for a string")
+            self.pos = end + 1
+        } else {
+            self.err(lo, self.pos, "this char is never closed with '")
+        }
+        self.push_num(T.Char, lo, code)
+        return
+    }
+    self.pos += 1
+    self.push_num(T.Char, lo, code)
+}
+
+fn Lexer.punct(mut self) {
+    lo := self.pos
+    c := self.peek()
+    n := self.peek_at(1)
+    tok := T.Eof
+    len := 1
+    switch c {
+        case '(': tok = T.LParen
+        case ')': tok = T.RParen
+        case '{': tok = T.LBrace
+        case '}': tok = T.RBrace
+        case '[': tok = T.LBracket
+        case ']': tok = T.RBracket
+        case ',': tok = T.Comma
+        case '?': tok = T.Question
+        case ';': tok = T.Semi
+        case '~': tok = T.Tilde
+        case '.':
+            tok = T.Dot
+            if n == '.' {
+                tok = T.DotDot
+                len = 2
+            }
+        case ':':
+            tok = T.Colon
+            if n == '=' {
+                tok = T.Declare
+                len = 2
+            }
+        case '+':
+            tok = T.Plus
+            if n == '+' {
+                tok = T.PlusPlus
+                len = 2
+            } else if n == '=' {
+                tok = T.PlusEq
+                len = 2
+            }
+        case '-':
+            tok = T.Minus
+            if n == '>' {
+                tok = T.Arrow
+                len = 2
+            } else if n == '-' {
+                tok = T.MinusMinus
+                len = 2
+            } else if n == '=' {
+                tok = T.MinusEq
+                len = 2
+            }
+        case '*':
+            tok = T.Star
+            if n == '=' {
+                tok = T.StarEq
+                len = 2
+            }
+        case '/':
+            tok = T.Slash
+            if n == '=' {
+                tok = T.SlashEq
+                len = 2
+            }
+        case '%':
+            tok = T.Percent
+            if n == '=' {
+                tok = T.PercentEq
+                len = 2
+            }
+        case '&':
+            tok = T.Amp
+            if n == '=' {
+                tok = T.AmpEq
+                len = 2
+            } else if n == '&' {
+                tok = T.AndAnd
+                len = 2
+            }
+        case '|':
+            tok = T.Pipe
+            if n == '=' {
+                tok = T.PipeEq
+                len = 2
+            } else if n == '|' {
+                tok = T.OrOr
+                len = 2
+            }
+        case '^':
+            tok = T.Caret
+            if n == '=' {
+                tok = T.CaretEq
+                len = 2
+            }
+        case '=':
+            tok = T.Assign
+            if n == '=' {
+                tok = T.EqEq
+                len = 2
+            }
+        case '!':
+            tok = T.Bang
+            if n == '=' {
+                tok = T.NotEq
+                len = 2
+            }
+        case '<':
+            tok = T.Lt
+            if n == '<' and self.peek_at(2) == '=' {
+                tok = T.ShlEq
+                len = 3
+            } else if n == '<' {
+                tok = T.Shl
+                len = 2
+            } else if n == '=' {
+                tok = T.Le
+                len = 2
+            }
+        case '>':
+            tok = T.Gt
+            if n == '>' and self.peek_at(2) == '=' {
+                tok = T.ShrEq
+                len = 3
+            } else if n == '>' {
+                tok = T.Shr
+                len = 2
+            } else if n == '=' {
+                tok = T.Ge
+                len = 2
+            }
+        default:
+            ch := self.take_char()
+            self.err(lo, self.pos, "unexpected character `{ch}`")
+            return
+    }
+    self.pos += len
+    if tok == T.LParen or tok == T.LBracket {
+        self.depth += 1
+    } else if tok == T.RParen or tok == T.RBracket {
+        self.depth = max(self.depth - 1, 0)
+    }
+    self.push(tok, lo)
+}

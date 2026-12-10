@@ -1,0 +1,141 @@
+// s += one piece (a literal, a string, a char) goes straight into the room
+// left in s's block: nothing else that had s's text may see it change
+struct Box {
+    string text
+    string[] lines
+}
+
+struct Plain {
+    int n
+    string name
+}
+
+fn grow(mut string w, string piece, int n) {
+    for i in 0..n {
+        w += piece
+        w += "{'+'}"
+    }
+}
+
+fn suffix(int k) -> string {
+    return "<{k}>"
+}
+
+fn worker(string start, int n) -> string {
+    mine := start
+    for i in 0..n {
+        mine += "{'a'}"
+        mine += "b"
+        mine += start
+    }
+    return mine
+}
+
+// a copy taken while there's room left in the block
+s := ""
+for i in 0..5 {
+    s += "ab"
+}
+t := s
+s += "cd"
+print(s, t)
+for i in 0..100 {
+    s += "z"
+}
+print(s.len, t, t.len)
+
+// a copy only read later (it may borrow the text)
+u := s.slice(0, 4)
+s += "!"
+print(u, s.slice(0, 4), s.len)
+
+// a literal never changes: its text is copied the first time
+for i in 0..3 {
+    lit := "abc"
+    lit += "d"
+    lit += "{'e'}"
+    print(lit)
+}
+again := "abc"
+print(again, again.len)
+
+// empty pieces
+e := ""
+e += ""
+e += "{""}"
+print("[{e}]", e.len)
+e += "{'x'}"
+print(e)
+
+// chars of every UTF-8 length
+c := ""
+for ch in ['a', 'é', '€', '😀'] {
+    c += "{ch}"
+}
+c += "{'z'}"
+print(c, c.len)
+
+// a temporary string, a list item, the string itself
+w := "w"
+w += suffix(1)
+string[] parts := ["p", "qq", ""]
+for k in 0..parts.len {
+    w += parts[k]
+}
+w += w
+w = w + "-" + parts[1]
+w = w + suffix(2)
+print(w, parts)
+
+// list items: each its own block
+string[] xs := [t, t, ""]
+xs[0] += "0"
+xs[1] += "{'1'}"
+for k in 0..10 {
+    xs[2] += "{k}"
+}
+print(xs, t)
+ys := xs
+ys[0] += "!"
+print(xs[0], ys[0])
+
+// struct fields, and a struct copied before its field grows
+b := Box(text = "b", lines = ["l"])
+for i in 0..4 {
+    b.text += "{i}"
+    b.lines[0] += "."
+}
+b2 := b
+b2.text += "?"
+b2.lines[0] += "?"
+print(b.text, b.lines, b2.text, b2.lines)
+Plain p := Plain(n = 1)
+p.name += "x"
+p.name += "{'y'}"
+print(p.name, p.name.len)
+
+// mut parameters, in a loop
+g := "g"
+gcopy := g
+for r in 0..3 {
+    grow(g, "{r}", 3)
+}
+print(g, gcopy)
+
+// threads each grow their own copy of the same string
+base := "s"
+for i in 0..3 {
+    base += "x"
+}
+t1 := thread worker(base, 4)
+t2 := thread worker(base, 2)
+print(await t1, await t2, base)
+
+// a big one, past a megabyte, then copied and grown again
+big := ""
+for i in 0..300000 {
+    big += "abcd"
+}
+bigcopy := big
+big += "{'Z'}"
+print(big.len, bigcopy.len, big.slice(1199998, 1200001), bigcopy.slice(1199998, 1200000))

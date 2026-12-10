@@ -1,0 +1,12 @@
+int[] q := []
+int.long total := 0
+for i in 0..3000000 {
+    q.add(i)
+    if q.len > 64 {
+        total += q.remove(0)
+    }
+    if i % 3 == 0 {
+        total += q.pop()
+    }
+}
+print(total, q.len)

@@ -1,0 +1,10 @@
+int[] xs := []
+for i in 0..1000000 {
+    xs.add((i * 7919) % 1000003)
+}
+int.long total := 0
+for r in 0..60 {
+    total += xs.sum() + xs.max() + xs.min() + xs.find(999999 + r)
+    if xs.contains(-5) { total += 1 }
+}
+print(total)

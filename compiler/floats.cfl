@@ -1,0 +1,238 @@
+// A number written with a point or an exponent, as the double nearest to
+// it (a tie goes to the even one): exactly what the text says, worked
+// out with whole numbers as long as they need to be, so every compiler
+// gives every program the same bits.
+
+// A whole number of any length: 32-bit pieces, the lowest first, each in
+// an int.long (no step can overflow).
+
+fn big_trim(mut int.long[] a) {
+    while a.len > 0 and a[a.len - 1] == 0 {
+        a.pop()
+    }
+}
+
+// a * m + add, for m and add below 2^31.
+fn big_mul_small(int.long[] a, int.long m, int.long add) -> int.long[] {
+    int.long[] out := []
+    carry := add
+    for piece in a {
+        cur := piece * m + carry
+        out.add(cur & 0xFFFFFFFF)
+        carry = cur >> 32
+    }
+    if carry > 0 {
+        out.add(carry)
+    }
+    return out
+}
+
+fn big_bit_len(int.long[] a) -> int {
+    if a.len == 0 {
+        return 0
+    }
+    n := 0
+    v := a[a.len - 1]
+    while v > 0 {
+        n += 1
+        v = v >> 1
+    }
+    return (a.len - 1) * 32 + n
+}
+
+fn big_shl(int.long[] a, int n) -> int.long[] {
+    int.long[] out := [0].repeat(n / 32)
+    bits := n % 32
+    int.long carry := 0
+    for piece in a {
+        cur := piece << bits | carry
+        out.add(cur & 0xFFFFFFFF)
+        carry = cur >> 32
+    }
+    if carry > 0 {
+        out.add(carry)
+    }
+    return out
+}
+
+// -1, 0 or 1: a below, equal to or above b (both trimmed).
+fn big_cmp(int.long[] a, int.long[] b) -> int {
+    if a.len != b.len {
+        if a.len < b.len {
+            return -1
+        }
+        return 1
+    }
+    i := a.len - 1
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return -1
+            }
+            return 1
+        }
+        i -= 1
+    }
+    return 0
+}
+
+// a - b, for a at least b.
+fn big_sub(int.long[] a, int.long[] b) -> int.long[] {
+    int.long[] out := []
+    int.long borrow := 0
+    for i in 0..a.len {
+        cur := a[i] - borrow
+        if i < b.len {
+            cur -= b[i]
+        }
+        borrow = 0
+        if cur < 0 {
+            cur += 0x100000000
+            borrow = 1
+        }
+        out.add(cur)
+    }
+    big_trim(out)
+    return out
+}
+
+// The bits of the double nearest to a number as it's written in a
+// program: digits (with _ between them), maybe a point and more digits,
+// maybe e and an exponent, maybe an f at the end. Text that isn't a
+// number gives 0.
+fn float_bits_of(string text) -> unsigned int.long {
+    int.long[] digits := []
+    scale := 0
+    seen_point := false
+    any := false
+    exp := 0
+    exp_neg := false
+    exp_digits := 0
+    in_exp := false
+    for c in text {
+        if c == '_' {
+            continue
+        }
+        if in_exp {
+            if c == '-' and exp_digits == 0 and !exp_neg {
+                exp_neg = true
+            } else if c == '+' and exp_digits == 0 {
+                continue
+            } else if is_digit(c) {
+                exp_digits += 1
+                if exp < 100000 {
+                    exp = exp * 10 + (int(c) - 48)
+                }
+            } else if c == 'f' {
+                break
+            } else {
+                return 0
+            }
+        } else if is_digit(c) {
+            any = true
+            digits = big_mul_small(digits, 10, int.long(int(c) - 48))
+            if seen_point {
+                scale -= 1
+            }
+        } else if c == '.' and !seen_point {
+            seen_point = true
+        } else if c == 'e' or c == 'E' {
+            in_exp = true
+        } else if c == 'f' {
+            break
+        } else {
+            return 0
+        }
+    }
+    if !any or (in_exp and exp_digits == 0) {
+        return 0
+    }
+    big_trim(digits)
+    if digits.len == 0 {
+        return 0
+    }
+    if exp_neg {
+        exp = -exp
+    }
+    scale += exp
+    // far outside what a double holds: infinity, or 0
+    decimal_len := big_bit_len(digits) * 30103 / 100000 + scale
+    if decimal_len > 320 {
+        return 0x7FF0000000000000
+    }
+    if decimal_len < -340 {
+        return 0
+    }
+    // the number is u / v
+    u := digits
+    int.long[] v := [1]
+    for k in 0..abs(scale) {
+        if scale > 0 {
+            u = big_mul_small(u, 10, 0)
+        } else {
+            v = big_mul_small(v, 10, 0)
+        }
+    }
+    // shifted so that u / v has 55 or 56 bits before the point
+    k := 55 - (big_bit_len(u) - big_bit_len(v))
+    if k >= 0 {
+        u = big_shl(u, k)
+    } else {
+        v = big_shl(v, -k)
+    }
+    int.long q := 0
+    bit := 56
+    while bit >= 0 {
+        t := big_shl(v, bit)
+        if big_cmp(u, t) >= 0 {
+            u = big_sub(u, t)
+            q = q | (int.long(1) << bit)
+        }
+        bit -= 1
+    }
+    sticky := u.len > 0
+    nb := 0
+    probe := q
+    while probe > 0 {
+        nb += 1
+        probe = probe >> 1
+    }
+    // the value is between 2^e and 2^(e+1)
+    e := nb - 1 - k
+    if e > 1023 {
+        return 0x7FF0000000000000
+    }
+    // how many bits a double keeps here: 53, fewer below the smallest
+    // ordinary one
+    keep := 53
+    if e < -1022 {
+        keep = 53 - (-1022 - e)
+    }
+    if keep < 0 {
+        return 0
+    }
+    cut := nb - keep
+    mant := q >> cut
+    rest := q - (mant << cut)
+    half := int.long(1) << (cut - 1)
+    if rest > half or (rest == half and (sticky or mant & 1 == 1)) {
+        mant += 1
+    }
+    if e < -1022 {
+        // (one that rounds up to the smallest ordinary double is that
+        // already, as bits)
+        return unsigned int.long(mant)
+    }
+    if mant == int.long(1) << 53 {
+        mant = int.long(1) << 52
+        e += 1
+        if e > 1023 {
+            return 0x7FF0000000000000
+        }
+    }
+    unsigned int.long field := 0
+    for step in 0..e + 1023 {
+        field += 1
+    }
+    return field << 52 | unsigned int.long(mant - (int.long(1) << 52))
+}

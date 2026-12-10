@@ -1,0 +1,11 @@
+int[string] m := {}
+for i in 0..50000 {
+    m["k{i}"] = i
+}
+int.long total := 0
+for r in 0..40 {
+    for k, v in m {
+        total += v + k.len
+    }
+}
+print(total)

@@ -1,0 +1,98 @@
+// linux only
+// threads, tasks, term.run, files and clock with 64-bit values crossing them
+struct Res {
+    int.long sum
+    double avg
+    string tag
+    unsigned int.long h
+}
+fn work(int.long lo, int.long hi, string name, int.long stamp) -> Res {
+    int.long s := 0
+    unsigned int.long h := 14695981039346656037
+    for n in lo..hi {
+        s += n * 3 - (n % 7) * 1000000007
+        h = wrap_mul(h ^ unsigned int.long(n - lo), 1099511628211)
+    }
+    path := "x86_conc_{stamp}_{name}.tmp"
+    write_file(path, "{s} {h}\n")
+    back := read_file(path).trim()
+    delete_file(path)
+    return Res(s, double(s) / double(hi - lo), "{name}:{back}", h)
+}
+fn nested(int depth, int.long v) -> int.long {
+    if depth == 0 {
+        return v * 2
+    }
+    th := thread nested(depth - 1, v + 4294967296)
+    return await th + 1
+}
+// each run makes its own files (the test runs go at the same time)
+stamp := clock()
+thread Res[] ws := []
+for i in 0..4 {
+    int.long base := 5000000000 * i
+    ws.add(thread work(base, base + 200000, "w{i}", stamp))
+}
+for r in await ws {
+    print(r.sum, r.avg, r.tag, r.h == unsigned int.long(0))
+}
+tn := thread nested(5, -9000000000)
+print(await tn)
+t1 := thread work(-100000, 100000, "neg", stamp)
+t2 := thread work(30000000000000, 30000000100000, "top", stamp)
+a := await t1
+b := await t2
+print(a.sum, a.tag, b.sum, b.tag, b.avg)
+
+async fn task(int.long x, int ms) -> int.long {
+    wait(ms)
+    int.long y := x * 3
+    wait(1)
+    return y / 7 + x % 1000
+}
+async fn fan(int.long seed) -> string {
+    ta := task(seed, 5)
+    tb := task(seed + 1, 1)
+    tc := task(-seed, 3)
+    return " {await ta} {await tb} {await tc}"
+}
+f1 := fan(3000000000000000000)
+f2 := fan(-1)
+f3 := fan(4294967297)
+print(await f3)
+print(await f1)
+print(await f2)
+
+start := clock()
+wait(30)
+el := clock() - start
+print(el >= 30000000, el < 5000000000)
+
+tm := term
+code := tm.run("echo hi; printf 'x%sy' 5000000000; exit 7")
+print(code, tm.output)
+print(tm.run("true"), tm.run("exit 255"), tm.run("sh -c 'kill -9 $$'") != 0)
+tm.clear()
+tm.run("for i in 1 2 3; do echo line$i; done; echo err >&2")
+print(tm.output.lines().len, tm.output.trim())
+print(term.run("echo from-run") == 0)
+
+// big file
+bigname := "x86_conc_{stamp}_big.tmp"
+string big := ""
+for i in 0..20000 {
+    big += "{int.long(i) * 4294967311}\n"
+}
+write_file(bigname, big)
+got := read_file(bigname)
+print(got.len, got == big, got.lines().len)
+append_file(bigname, "end")
+print(read_file(bigname).len)
+bs := read_bytes(bigname)
+int.long bsum := 0
+for x in bs {
+    bsum += x
+}
+print(bs.len, bsum)
+delete_file(bigname)
+print(file_exists(bigname))

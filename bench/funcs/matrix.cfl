@@ -1,0 +1,24 @@
+n := 300
+double[][] a := []
+double[][] b := []
+for i in 0..n {
+    double[] ra := []
+    double[] rb := []
+    for j in 0..n {
+        ra.add(double(i + j) * 0.5)
+        rb.add(double(i - j) * 0.25)
+    }
+    a.add(ra)
+    b.add(rb)
+}
+s := 0.0
+for i in 0..n {
+    for j in 0..n {
+        t := 0.0
+        for k in 0..n {
+            t += a[i][k] * b[k][j]
+        }
+        s += t
+    }
+}
+print(s)

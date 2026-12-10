@@ -1,0 +1,19 @@
+struct P { string name; int age }
+fn show(int[] xs, int k) {
+    evens := [x * k for x in xs if x % 2 == 0]
+    print(evens, xs[-1], xs[1:3], xs[:2], xs[-2:], xs[1:-1])
+}
+xs := [5, 3, 8, 1, 4]
+print(xs.sum(), xs.min(), xs.max(), xs.count(3), xs.sorted(), xs.reversed(), xs)
+print(sum(xs), len(xs), sorted(xs), len("שלום"))
+show(xs, 10)
+ds := [1.5, 2.25]
+print(ds.sum(), ds.max(), [d * 2 for d in ds])
+names := ["noa", "dan", "tal"]
+print(names.min(), names.max(), names.sorted(), names + ["gil"], "dan" in names, "x" not in names)
+names.extend(["avi", "noa"])
+print(names, names.count("noa"), names.delete("noa"), names.delete("zzz"), names)
+squares := [i * i for i in 1 to 5]
+print(squares, [c for c in "abc"], [n.upper() for n in names if n.len == 3], names[-1], "hello"[-1], "hello"[1:3], "hello"[-3:])
+ps := [P("a", 3), P("b", 9)]
+print([p.age for p in ps], [p.name + "!" for p in ps if p.age > 5], 3 in xs, [[i, i * 2] for i in 0..3])

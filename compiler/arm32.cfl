@@ -1,0 +1,2646 @@
+// The 32-bit ARM target (ARMv7-A, A32, Linux EABI): every Asm method keeps
+// its x86-64 meaning, carried out with ARM instructions.
+//
+// Like the i386 target (x86_32.cfl), the sixteen 64-bit registers live in a
+// per-thread block (same RF_* layout), here pointed at by r11. x86 rsp is the
+// real sp. r0-r10, r12 and lr are scratch for each method. A call takes 8
+// bytes of stack (return address, then a 0 word), as on x86-64.
+//
+// Flags: compares, tests and flag-setting ALU ops copy their operands (or
+// result) into the RF_SA / RF_SB slots; a branch, setcc or cmov then builds
+// the 64-bit condition from those copies. 32-bit compares use the real NZCV.
+include x86.cfl
+
+// ARM registers
+const Q_R0 := 0
+const Q_R1 := 1
+const Q_R2 := 2
+const Q_R3 := 3
+const Q_R4 := 4
+const Q_R5 := 5
+const Q_R6 := 6
+const Q_R7 := 7
+const Q_R8 := 8
+const Q_R9 := 9
+const Q_R10 := 10
+const Q_FP := 11
+const Q_IP := 12
+const Q_SP := 13
+const Q_LR := 14
+const Q_PC := 15
+
+// ARM data-processing opcodes
+const DP_AND := 0
+const DP_EOR := 1
+const DP_SUB := 2
+const DP_RSB := 3
+const DP_ADD := 4
+const DP_ADC := 5
+const DP_SBC := 6
+const DP_RSC := 7
+const DP_TST := 8
+const DP_CMP := 10
+const DP_ORR := 12
+const DP_MOV := 13
+const DP_BIC := 14
+const DP_MVN := 15
+
+// shift types
+const SH_LSL := 0
+const SH_LSR := 1
+const SH_ASR := 2
+const SH_ROR := 3
+
+// ARM conditions
+const QC_EQ := 0
+const QC_NE := 1
+const QC_CS := 2
+const QC_CC := 3
+const QC_MI := 4
+const QC_PL := 5
+const QC_VS := 6
+const QC_VC := 7
+const QC_HI := 8
+const QC_LS := 9
+const QC_GE := 10
+const QC_LT := 11
+const QC_GT := 12
+const QC_LE := 13
+const QC_AL := 14
+
+// what the flags are (self.fk)
+const RK_NONE := 0
+// SA compared with SB (or fimm, when fb < 0)
+const RK_CMP := 1
+// SA tested against SB (or fimm)
+const RK_TEST := 2
+// the result of an operation is in SA
+const RK_RES := 3
+// the CPU's flags, from a subtract / compare / logic op
+const RK_NATIVE := 4
+// the CPU's flags, from an add (C is the carry)
+const RK_NATADD := 5
+// the CPU's flags, saved in RF_FL (from RK_NATIVE)
+const RK_SAVED := 6
+// the CPU's flags after vcmp (doubles)
+const RK_VFP := 7
+
+// x86 mul: rdx (in SA) != 0 is CF/OF
+const RK_MULU := 8
+// a 64-bit add / sub: result in SA, its NZCV (C, V, N right) in RF_FL
+const RK_ADD64 := 9
+const RK_SUB64 := 10
+// after imul: SA * SB (or fimm, when fb < 0) is the product, its low 64
+// bits (the result) in SC; O and C are whether it fits 64 bits
+const RK_IMUL := 11
+
+const FX_A32_MOVW := 20
+const FX_A32_BR := 21
+
+fn Asm.r_bad(mut self, string what) {
+    eprintln("error: the ARM32 backend can't do this yet: " + what)
+    exit(70)
+}
+
+// ---------- the raw encoder ----------
+
+fn Asm.r_w(mut self, int.long word) {
+    self.d32(word & 0xFFFFFFFF)
+}
+
+fn Asm.r_word_at(self, int at) -> int.long {
+    return int.long(int(self.code[at])) | (int.long(int(self.code[at + 1])) << 8) | (int.long(int(self.code[at + 2])) << 16) | (int.long(int(self.code[at + 3])) << 24)
+}
+
+fn cond_w(int c) -> int.long {
+    return int.long(c) << 28
+}
+
+// rd = v (movw, + movt when the top half isn't 0)
+fn Asm.r_movi(mut self, int reg, int.long v0) {
+    v := v0 & 0xFFFFFFFF
+    lo := v & 0xFFFF
+    hi := (v >> 16) & 0xFFFF
+    if hi == 0xFFFF and lo != 0 {
+        // mvn of a rotated immediate is rare; movw/movt is always fine
+    }
+    self.r_w(0xE3000000 | ((lo >> 12) << 16) | (int.long(reg) << 12) | (lo & 0xFFF))
+    if hi != 0 {
+        self.r_w(0xE3400000 | ((hi >> 12) << 16) | (int.long(reg) << 12) | (hi & 0xFFF))
+    }
+}
+
+// movw+movt of an address that's fixed up later
+fn Asm.r_movi_fx(mut self, int reg, int tk, int.long tv, int addend) {
+    at := self.pos()
+    self.r_w(0xE3000000 | (int.long(reg) << 12))
+    self.r_w(0xE3400000 | (int.long(reg) << 12))
+    self.fixup(at, at, tk, tv, addend, FX_A32_MOVW, 0)
+}
+
+// the 12-bit rotated-immediate form of v, or -1
+fn arm_imm(int.long v0) -> int {
+    v := v0 & 0xFFFFFFFF
+    for rot in 0..16 {
+        // rotate v left by 2*rot
+        int.long x := v
+        if rot > 0 {
+            x = ((v << (2 * rot)) | (v >> (32 - 2 * rot))) & 0xFFFFFFFF
+        }
+        if x < 256 {
+            return (rot << 8) | int(x)
+        }
+    }
+    return -1
+}
+
+// rd = rn <op> rm (shifted by an immediate)
+fn Asm.r_dp(mut self, int op, bool s, int rd, int rn, int rm) {
+    self.r_dps(op, s, rd, rn, rm, SH_LSL, 0)
+}
+
+fn Asm.r_dps(mut self, int op, bool s, int rd, int rn, int rm, int ty, int amt) {
+    self.r_dpc(QC_AL, op, s, rd, rn, rm, ty, amt)
+}
+
+fn Asm.r_dpc(mut self, int c, int op, bool s, int rd, int rn, int rm, int ty, int amt) {
+    int.long sb := 0
+    if s {
+        sb = 1
+    }
+    self.r_w(cond_w(c) | (int.long(op) << 21) | (sb << 20) | (int.long(rn) << 16) | (int.long(rd) << 12) | (int.long(amt & 31) << 7) | (int.long(ty) << 5) | int.long(rm))
+}
+
+// rd = rn <op> (rm <shift> rs)
+fn Asm.r_dpr(mut self, int op, bool s, int rd, int rn, int rm, int ty, int rs) {
+    int.long sb := 0
+    if s {
+        sb = 1
+    }
+    self.r_w(0xE0000010 | (int.long(op) << 21) | (sb << 20) | (int.long(rn) << 16) | (int.long(rd) << 12) | (int.long(rs) << 8) | (int.long(ty) << 5) | int.long(rm))
+}
+
+// rd = rn <op> imm (through r12 when it can't be encoded; rn != r12)
+fn Asm.r_dpi(mut self, int op, bool s, int rd, int rn, int.long imm) {
+    self.r_dpic(QC_AL, op, s, rd, rn, imm)
+}
+
+fn Asm.r_dpic(mut self, int c, int op, bool s, int rd, int rn, int.long imm) {
+    e := arm_imm(imm)
+    if e < 0 {
+        self.r_movi(Q_IP, imm)
+        self.r_dpc(c, op, s, rd, rn, Q_IP, SH_LSL, 0)
+        return
+    }
+    int.long sb := 0
+    if s {
+        sb = 1
+    }
+    self.r_w(cond_w(c) | 0x02000000 | (int.long(op) << 21) | (sb << 20) | (int.long(rn) << 16) | (int.long(rd) << 12) | int.long(e))
+}
+
+fn Asm.r_mov(mut self, int rd, int rm) {
+    if rd != rm {
+        self.r_dp(DP_MOV, false, rd, 0, rm)
+    }
+}
+
+// rd = base + off (r12 may be used; rd may be r12)
+fn Asm.r_addi(mut self, int rd, int base, int.long off) {
+    if off == 0 {
+        self.r_mov(rd, base)
+    } else if off > 0 and arm_imm(off) >= 0 {
+        self.r_dpi(DP_ADD, false, rd, base, off)
+    } else if off < 0 and arm_imm(-off) >= 0 {
+        self.r_dpi(DP_SUB, false, rd, base, -off)
+    } else {
+        self.r_movi(Q_IP, off)
+        self.r_dp(DP_ADD, false, rd, base, Q_IP)
+    }
+}
+
+// ldr/str/ldrb/strb word or byte, [base, #off], any offset
+fn Asm.r_mem12(mut self, int.long opbase, int reg, int base, int off) {
+    if off > -4096 and off < 4096 {
+        int.long u := 1
+        a := off
+        if off < 0 {
+            u = 0
+            a = -off
+        }
+        self.r_w(opbase | (u << 23) | (int.long(base) << 16) | (int.long(reg) << 12) | int.long(a))
+        return
+    }
+    // register offset form: [base, r12]
+    self.r_movi(Q_IP, int.long(off))
+    self.r_w(opbase | 0x02000000 | (1 << 23) | (int.long(base) << 16) | (int.long(reg) << 12) | int.long(Q_IP))
+}
+
+fn Asm.r_ldr(mut self, int reg, int base, int off) {
+    self.r_mem12(0xE5100000, reg, base, off)
+}
+
+fn Asm.r_str(mut self, int reg, int base, int off) {
+    self.r_mem12(0xE5000000, reg, base, off)
+}
+
+fn Asm.r_ldrb(mut self, int reg, int base, int off) {
+    self.r_mem12(0xE5500000, reg, base, off)
+}
+
+fn Asm.r_strb(mut self, int reg, int base, int off) {
+    self.r_mem12(0xE5400000, reg, base, off)
+}
+
+// ldrh/strh/ldrsh, [base, #off]
+fn Asm.r_mem8(mut self, int.long opbase, int reg, int base, int off) {
+    b := base
+    o := off
+    if off <= -256 or off >= 256 {
+        self.r_addi(Q_IP, base, int.long(off))
+        b = Q_IP
+        o = 0
+    }
+    int.long u := 1
+    if o < 0 {
+        u = 0
+        o = -o
+    }
+    self.r_w(opbase | (u << 23) | (int.long(b) << 16) | (int.long(reg) << 12) | (int.long(o >> 4) << 8) | int.long(o & 15))
+}
+
+fn Asm.r_ldrh(mut self, int reg, int base, int off) {
+    self.r_mem8(0xE15000B0, reg, base, off)
+}
+
+fn Asm.r_strh(mut self, int reg, int base, int off) {
+    self.r_mem8(0xE14000B0, reg, base, off)
+}
+
+// b<cond> / bl to a label
+fn Asm.r_b(mut self, int c, int l) {
+    at := self.pos()
+    self.r_w(cond_w(c) | 0x0A000000)
+    self.fixup(at, at, TG_LABEL, int.long(l), 0, FX_A32_BR, 0)
+}
+
+fn Asm.r_bx(mut self, int rm) {
+    self.r_w(0xE12FFF10 | int.long(rm))
+}
+
+// ---------- the emulated registers ----------
+
+fn rf_off(int r) -> int {
+    return RF_GPR + 8 * r
+}
+
+// lo = the low half of register r, hi = its high half
+fn Asm.r_get(mut self, int lo, int hi, int r) {
+    if r == R_RSP {
+        self.r_mov(lo, Q_SP)
+        if hi >= 0 {
+            self.r_movi(hi, 0)
+        }
+        return
+    }
+    self.r_ldr(lo, Q_FP, rf_off(r))
+    if hi >= 0 {
+        self.r_ldr(hi, Q_FP, rf_off(r) + 4)
+    }
+}
+
+fn Asm.r_set(mut self, int r, int lo, int hi) {
+    if r == R_RSP {
+        self.r_mov(Q_SP, lo)
+        return
+    }
+    self.r_str(lo, Q_FP, rf_off(r))
+    self.r_str(hi, Q_FP, rf_off(r) + 4)
+}
+
+// register r = lo, high half 0
+fn Asm.r_set32(mut self, int r, int lo) {
+    if r == R_RSP {
+        self.r_mov(Q_SP, lo)
+        return
+    }
+    self.r_str(lo, Q_FP, rf_off(r))
+    self.r_movi(Q_IP, 0)
+    self.r_str(Q_IP, Q_FP, rf_off(r) + 4)
+}
+
+// The address of an x86-64 memory operand: a base register (r10, or sp)
+// and an offset. Uses r9, r10, r12.
+struct AM {
+    int base
+    int off
+}
+
+fn scale_sh(int s) -> int {
+    if s == 2 {
+        return 1
+    } else if s == 4 {
+        return 2
+    } else if s == 8 {
+        return 3
+    }
+    return 0
+}
+
+fn Asm.r_addr(mut self, Mem m) -> AM {
+    if m.base == MB_RIP {
+        self.r_movi_fx(Q_R10, m.tk, m.tv, m.disp)
+        return AM(base = Q_R10, off = 0)
+    }
+    b := Q_SP
+    if m.r != R_RSP {
+        self.r_ldr(Q_R10, Q_FP, rf_off(m.r))
+        b = Q_R10
+    }
+    if m.idx >= 0 {
+        if m.idx == R_RSP {
+            self.r_mov(Q_R9, Q_SP)
+        } else {
+            self.r_ldr(Q_R9, Q_FP, rf_off(m.idx))
+        }
+        self.r_dps(DP_ADD, false, Q_R10, b, Q_R9, SH_LSL, scale_sh(m.scale))
+        b = Q_R10
+    }
+    return AM(base = b, off = m.disp)
+}
+
+// ---------- flags ----------
+
+fn Asm.r_save_ab(mut self, int a, int b) {
+    self.r_str(Q_R0, Q_FP, RF_SA)
+    self.r_str(Q_R1, Q_FP, RF_SA + 4)
+    if b >= 0 {
+        self.r_str(Q_R2, Q_FP, RF_SB)
+        self.r_str(Q_R3, Q_FP, RF_SB + 4)
+    }
+}
+
+// flags of a compare of r0:r1 with r2:r3
+fn Asm.r_flags_cmp(mut self, int k) {
+    self.r_save_ab(0, 0)
+    self.fk = k
+    self.fb = 0
+}
+
+// flags of a compare / test of r0:r1 with imm
+fn Asm.r_flags_cmpi(mut self, int k, int.long imm) {
+    self.r_save_ab(0, -1)
+    self.fk = k
+    self.fb = -1
+    self.fimm = imm
+}
+
+// flags of the result in r0:r1
+fn Asm.r_flags_res(mut self) {
+    self.r_save_ab(0, -1)
+    self.fk = RK_RES
+}
+
+// The CPU's flags are about to change: keep them if they're what's known.
+fn Asm.r_clob(mut self) {
+    if self.fk == RK_NATIVE {
+        // mrs r12, apsr
+        self.r_w(0xE10FC000)
+        self.r_str(Q_IP, Q_FP, RF_FL)
+        self.fk = RK_SAVED
+    } else if self.fk == RK_NATADD or self.fk == RK_VFP {
+        self.fk = RK_NONE
+    }
+}
+
+fn native_cc(int cc) -> int {
+    if cc == CC_O {
+        return QC_VS
+    } else if cc == CC_NO {
+        return QC_VC
+    } else if cc == CC_B {
+        return QC_CC
+    } else if cc == CC_AE {
+        return QC_CS
+    } else if cc == CC_E {
+        return QC_EQ
+    } else if cc == CC_NE {
+        return QC_NE
+    } else if cc == CC_BE {
+        return QC_LS
+    } else if cc == CC_A {
+        return QC_HI
+    } else if cc == CC_S {
+        return QC_MI
+    } else if cc == CC_NS {
+        return QC_PL
+    } else if cc == CC_L {
+        return QC_LT
+    } else if cc == CC_GE {
+        return QC_GE
+    } else if cc == CC_LE {
+        return QC_LE
+    } else if cc == CC_G {
+        return QC_GT
+    }
+    return -1
+}
+
+// r2:r3 = the second operand of the known flags
+fn Asm.r_load_b(mut self) {
+    if self.fb < 0 {
+        self.r_movi(Q_R2, self.fimm)
+        self.r_movi(Q_R3, self.fimm >> 32)
+    } else {
+        self.r_ldr(Q_R2, Q_FP, RF_SB)
+        self.r_ldr(Q_R3, Q_FP, RF_SB + 4)
+    }
+}
+
+// Makes the CPU's flags tell x86 condition cc; gives the ARM condition.
+fn Asm.r_cond(mut self, int cc) -> int {
+    k := self.fk
+    if k == RK_SAVED {
+        self.r_ldr(Q_IP, Q_FP, RF_FL)
+        // msr apsr_nzcvq, r12
+        self.r_w(0xE128F00C)
+        self.fk = RK_NATIVE
+        k = RK_NATIVE
+    }
+    if k == RK_NATIVE {
+        c := native_cc(cc)
+        if c >= 0 {
+            return c
+        }
+        self.r_bad("parity on integer flags")
+    }
+    if k == RK_NATADD {
+        if cc == CC_B {
+            return QC_CS
+        } else if cc == CC_AE {
+            return QC_CC
+        } else if cc == CC_E or cc == CC_NE or cc == CC_S or cc == CC_NS or cc == CC_O or cc == CC_NO {
+            return native_cc(cc)
+        }
+        self.r_bad("condition {cc} after a 32-bit add")
+    }
+    if k == RK_VFP {
+        if cc == CC_A {
+            return QC_GT
+        } else if cc == CC_AE {
+            return QC_GE
+        } else if cc == CC_B {
+            return QC_LT
+        } else if cc == CC_BE {
+            return QC_LE
+        } else if cc == CC_E or cc == CC_NE {
+            // x86 sets ZF for unordered too: Z |= V in the live flags
+            // (which keeps every other condition as it was)
+            self.r_w(0xE10FC000)
+            self.r_dpic(QC_VS, DP_ORR, false, Q_IP, Q_IP, 0x40000000)
+            self.r_w(0xE128F00C)
+            return native_cc(cc)
+        } else if cc == CC_P {
+            return QC_VS
+        } else if cc == CC_NP {
+            return QC_VC
+        }
+        self.r_bad("condition {cc} after a double compare")
+    }
+    if k == RK_ADD64 or k == RK_SUB64 {
+        if cc == CC_E or cc == CC_NE or cc == CC_S or cc == CC_NS {
+            self.fk = RK_RES
+            c := self.r_cond(cc)
+            self.fk = k
+            return c
+        }
+        if cc == CC_LE or cc == CC_G or ((cc == CC_A or cc == CC_BE) and k == RK_SUB64) {
+            // r0 = the result's halves or'ed; then, when the flags alone
+            // don't decide, Z from r0
+            self.r_ldr(Q_R0, Q_FP, RF_SA)
+            self.r_ldr(Q_R1, Q_FP, RF_SA + 4)
+            self.r_dp(DP_ORR, false, Q_R0, Q_R0, Q_R1)
+            self.r_ldr(Q_IP, Q_FP, RF_FL)
+            self.r_w(0xE128F00C)
+            if cc == CC_LE or cc == CC_G {
+                self.r_dpic(QC_GE, DP_CMP, true, 0, Q_R0, 0)
+                if cc == CC_LE {
+                    return QC_LE
+                }
+                return QC_GT
+            }
+            self.r_dpic(QC_CS, DP_CMP, true, 0, Q_R0, 0)
+            if cc == CC_A {
+                return QC_HI
+            }
+            return QC_LS
+        }
+        self.r_ldr(Q_IP, Q_FP, RF_FL)
+        self.r_w(0xE128F00C)
+        if cc == CC_B {
+            if k == RK_ADD64 {
+                return QC_CS
+            }
+            return QC_CC
+        } else if cc == CC_AE {
+            if k == RK_ADD64 {
+                return QC_CC
+            }
+            return QC_CS
+        } else if cc == CC_O or cc == CC_NO or cc == CC_L or cc == CC_GE {
+            return native_cc(cc)
+        }
+        self.r_bad("condition {cc} after a 64-bit add/sub")
+    }
+    if k == RK_MULU {
+        self.r_ldr(Q_R0, Q_FP, RF_SA)
+        self.r_ldr(Q_R1, Q_FP, RF_SA + 4)
+        self.r_dp(DP_ORR, true, Q_R0, Q_R0, Q_R1)
+        if cc == CC_O or cc == CC_B {
+            return QC_NE
+        } else if cc == CC_NO or cc == CC_AE {
+            return QC_EQ
+        }
+        self.r_bad("condition {cc} after mul")
+    }
+    if k == RK_CMP {
+        self.r_ldr(Q_R0, Q_FP, RF_SA)
+        self.r_ldr(Q_R1, Q_FP, RF_SA + 4)
+        self.r_load_b()
+        if cc == CC_E or cc == CC_NE {
+            self.r_dp(DP_EOR, false, Q_R0, Q_R0, Q_R2)
+            self.r_dp(DP_EOR, false, Q_R1, Q_R1, Q_R3)
+            self.r_dp(DP_ORR, true, Q_R0, Q_R0, Q_R1)
+            return native_cc(cc)
+        }
+        if cc == CC_A or cc == CC_BE or cc == CC_G or cc == CC_LE {
+            self.r_dp(DP_SUB, true, Q_R2, Q_R2, Q_R0)
+            self.r_dp(DP_SBC, true, Q_R3, Q_R3, Q_R1)
+            if cc == CC_A {
+                return QC_CC
+            } else if cc == CC_BE {
+                return QC_CS
+            } else if cc == CC_G {
+                return QC_LT
+            }
+            return QC_GE
+        }
+        if cc == CC_P or cc == CC_NP {
+            self.r_bad("the parity of a 64-bit compare")
+        }
+        self.r_dp(DP_SUB, true, Q_R0, Q_R0, Q_R2)
+        self.r_dp(DP_SBC, true, Q_R1, Q_R1, Q_R3)
+        return native_cc(cc)
+    }
+    if k == RK_TEST {
+        self.r_ldr(Q_R0, Q_FP, RF_SA)
+        self.r_ldr(Q_R1, Q_FP, RF_SA + 4)
+        self.r_load_b()
+        // (x86's test leaves CF and OF 0: BE is E, A is NE)
+        if cc == CC_E or cc == CC_NE or cc == CC_BE or cc == CC_A {
+            self.r_dp(DP_AND, false, Q_R0, Q_R0, Q_R2)
+            self.r_dp(DP_AND, false, Q_R1, Q_R1, Q_R3)
+            self.r_dp(DP_ORR, true, Q_R0, Q_R0, Q_R1)
+            if cc == CC_BE {
+                return QC_EQ
+            } else if cc == CC_A {
+                return QC_NE
+            }
+            return native_cc(cc)
+        }
+        if cc == CC_B or cc == CC_O {
+            // never: Z set, then ne
+            self.r_dp(DP_CMP, true, 0, Q_R0, Q_R0)
+            return QC_NE
+        }
+        if cc == CC_AE or cc == CC_NO {
+            return QC_AL
+        }
+        if cc == CC_S or cc == CC_L {
+            self.r_dp(DP_AND, true, Q_R1, Q_R1, Q_R3)
+            return QC_MI
+        }
+        if cc == CC_NS or cc == CC_GE {
+            self.r_dp(DP_AND, true, Q_R1, Q_R1, Q_R3)
+            return QC_PL
+        }
+        if cc == CC_LE or cc == CC_G {
+            // ZF or SF: (a&b) == 0 or negative, as a signed compare with 1
+            self.r_dp(DP_AND, false, Q_R0, Q_R0, Q_R2)
+            self.r_dp(DP_AND, false, Q_R1, Q_R1, Q_R3)
+            self.r_movi(Q_R2, 1)
+            self.r_dpi(DP_SUB, true, Q_R0, Q_R0, 1)
+            self.r_dpi(DP_SBC, true, Q_R1, Q_R1, 0)
+            if cc == CC_LE {
+                return QC_LT
+            }
+            return QC_GE
+        }
+        self.r_bad("condition {cc} after a test")
+    }
+    if k == RK_IMUL {
+        if cc == CC_O or cc == CC_NO or cc == CC_B or cc == CC_AE {
+            // the signed 128-bit product's high half against the sign of
+            // its low half
+            self.r_ldr(Q_R0, Q_FP, RF_SA)
+            self.r_ldr(Q_R1, Q_FP, RF_SA + 4)
+            self.r_load_b()
+            self.r_mul128()
+            self.r_dps(DP_MOV, false, Q_R8, 0, Q_R1, SH_ASR, 31)
+            self.r_dp(DP_AND, false, Q_R9, Q_R2, Q_R8)
+            self.r_dp(DP_AND, false, Q_R10, Q_R3, Q_R8)
+            self.r_dp(DP_SUB, true, Q_R6, Q_R6, Q_R9)
+            self.r_dp(DP_SBC, false, Q_R7, Q_R7, Q_R10)
+            self.r_dps(DP_MOV, false, Q_R8, 0, Q_R3, SH_ASR, 31)
+            self.r_dp(DP_AND, false, Q_R9, Q_R0, Q_R8)
+            self.r_dp(DP_AND, false, Q_R10, Q_R1, Q_R8)
+            self.r_dp(DP_SUB, true, Q_R6, Q_R6, Q_R9)
+            self.r_dp(DP_SBC, false, Q_R7, Q_R7, Q_R10)
+            self.r_dps(DP_EOR, false, Q_R6, Q_R6, Q_R5, SH_ASR, 31)
+            self.r_dps(DP_EOR, false, Q_R7, Q_R7, Q_R5, SH_ASR, 31)
+            self.r_dp(DP_ORR, true, Q_R6, Q_R6, Q_R7)
+            if cc == CC_O or cc == CC_B {
+                return QC_NE
+            }
+            return QC_EQ
+        }
+        return self.r_cond_res(cc, RF_SC)
+    }
+    if k == RK_RES {
+        return self.r_cond_res(cc, RF_SA)
+    }
+    self.r_bad("a condition ({cc}) on flags that aren't known here (at {self.pos()})")
+    return QC_AL
+}
+
+// The condition on the result at [r11 + slot], as a logic op leaves the
+// flags (CF and OF 0).
+fn Asm.r_cond_res(mut self, int cc, int slot) -> int {
+    self.r_ldr(Q_R0, Q_FP, slot)
+    self.r_ldr(Q_R1, Q_FP, slot + 4)
+    if cc == CC_E or cc == CC_NE {
+        self.r_dp(DP_ORR, true, Q_R0, Q_R0, Q_R1)
+        return native_cc(cc)
+    }
+    if cc == CC_S or cc == CC_L {
+        self.r_dpi(DP_CMP, true, 0, Q_R1, 0)
+        return QC_LT
+    }
+    if cc == CC_NS or cc == CC_GE {
+        self.r_dpi(DP_CMP, true, 0, Q_R1, 0)
+        return QC_GE
+    }
+    if cc == CC_LE or cc == CC_G {
+        self.r_dpi(DP_SUB, true, Q_R0, Q_R0, 1)
+        self.r_dpi(DP_SBC, true, Q_R1, Q_R1, 0)
+        if cc == CC_LE {
+            return QC_LT
+        }
+        return QC_GE
+    }
+    if cc == CC_BE or cc == CC_A {
+        // CF is 0: ZF alone
+        self.r_dp(DP_ORR, true, Q_R0, Q_R0, Q_R1)
+        if cc == CC_BE {
+            return QC_EQ
+        }
+        return QC_NE
+    }
+    if cc == CC_O or cc == CC_B or cc == CC_NO or cc == CC_AE {
+        // never / always
+        self.r_dp(DP_CMP, true, 0, Q_R0, Q_R0)
+        if cc == CC_O or cc == CC_B {
+            return QC_NE
+        }
+        return QC_EQ
+    }
+    if cc == CC_P or cc == CC_NP {
+        // PF: the low byte has an even number of 1s
+        self.r_dpi(DP_AND, false, Q_R0, Q_R0, 255)
+        self.r_dps(DP_EOR, false, Q_R0, Q_R0, Q_R0, SH_LSR, 4)
+        self.r_dps(DP_EOR, false, Q_R0, Q_R0, Q_R0, SH_LSR, 2)
+        self.r_dps(DP_EOR, false, Q_R0, Q_R0, Q_R0, SH_LSR, 1)
+        self.r_dpi(DP_TST, true, 0, Q_R0, 1)
+        if cc == CC_P {
+            return QC_EQ
+        }
+        return QC_NE
+    }
+    self.r_bad("condition {cc} after an arithmetic op")
+    return QC_AL
+}
+
+// ---------- moves ----------
+
+fn Asm.r_mov_(mut self, int dst, int src) {
+    if dst == src {
+        return
+    }
+    if dst == R_RSP {
+        self.r_get(Q_R0, -1, src)
+        self.r_mov(Q_SP, Q_R0)
+        return
+    }
+    self.r_get(Q_R0, Q_R1, src)
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+fn Asm.r_mov32(mut self, int dst, int src) {
+    self.r_get(Q_R0, -1, src)
+    self.r_set32(dst, Q_R0)
+}
+
+fn Asm.r_load(mut self, int dst, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_ldr(Q_R1, a.base, a.off + 4)
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+fn Asm.r_load32(mut self, int dst, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_set32(dst, Q_R0)
+}
+
+fn Asm.r_load_u8(mut self, int dst, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldrb(Q_R0, a.base, a.off)
+    self.r_set32(dst, Q_R0)
+}
+
+fn Asm.r_load_u16(mut self, int dst, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldrh(Q_R0, a.base, a.off)
+    self.r_set32(dst, Q_R0)
+}
+
+fn Asm.r_store(mut self, Mem m, int src) {
+    self.r_get(Q_R0, Q_R1, src)
+    a := self.r_addr(m)
+    self.r_str(Q_R0, a.base, a.off)
+    self.r_str(Q_R1, a.base, a.off + 4)
+}
+
+fn Asm.r_store32(mut self, Mem m, int src) {
+    self.r_get(Q_R0, -1, src)
+    a := self.r_addr(m)
+    self.r_str(Q_R0, a.base, a.off)
+}
+
+fn Asm.r_store16(mut self, Mem m, int src) {
+    self.r_get(Q_R0, -1, src)
+    a := self.r_addr(m)
+    self.r_strh(Q_R0, a.base, a.off)
+}
+
+fn Asm.r_store8(mut self, Mem m, int src) {
+    self.r_get(Q_R0, -1, src)
+    a := self.r_addr(m)
+    self.r_strb(Q_R0, a.base, a.off)
+}
+
+fn Asm.r_store_imm(mut self, Mem m, int imm) {
+    v := int.long(imm)
+    self.r_movi(Q_R0, v)
+    self.r_movi(Q_R1, v >> 32)
+    a := self.r_addr(m)
+    self.r_str(Q_R0, a.base, a.off)
+    self.r_str(Q_R1, a.base, a.off + 4)
+}
+
+fn Asm.r_store32_imm(mut self, Mem m, int imm) {
+    self.r_movi(Q_R0, int.long(imm))
+    a := self.r_addr(m)
+    self.r_str(Q_R0, a.base, a.off)
+}
+
+fn Asm.r_store8_imm(mut self, Mem m, int imm) {
+    self.r_movi(Q_R0, int.long(imm & 255))
+    a := self.r_addr(m)
+    self.r_strb(Q_R0, a.base, a.off)
+}
+
+fn Asm.r_movi_(mut self, int dst, int.long imm) {
+    self.r_movi(Q_R0, imm)
+    if dst == R_RSP {
+        self.r_mov(Q_SP, Q_R0)
+        return
+    }
+    self.r_movi(Q_R1, imm >> 32)
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+// 64-bit lea (it's used for arithmetic): base + idx*scale + disp
+fn Asm.r_lea(mut self, int dst, Mem m) {
+    if m.base == MB_RIP {
+        a := self.r_addr(m)
+        self.r_set32(dst, a.base)
+        return
+    }
+    self.r_clob()
+    self.r_get(Q_R0, Q_R1, m.r)
+    if m.idx >= 0 {
+        self.r_get(Q_R2, Q_R3, m.idx)
+        s := scale_sh(m.scale)
+        if s > 0 {
+            self.r_dps(DP_MOV, false, Q_R3, 0, Q_R3, SH_LSL, s)
+            self.r_dps(DP_ORR, false, Q_R3, Q_R3, Q_R2, SH_LSR, 32 - s)
+            self.r_dps(DP_MOV, false, Q_R2, 0, Q_R2, SH_LSL, s)
+        }
+        self.r_dp(DP_ADD, true, Q_R0, Q_R0, Q_R2)
+        self.r_dp(DP_ADC, false, Q_R1, Q_R1, Q_R3)
+    }
+    if m.disp != 0 {
+        d := int.long(m.disp)
+        self.r_movi(Q_R2, d)
+        self.r_dp(DP_ADD, true, Q_R0, Q_R0, Q_R2)
+        if d < 0 {
+            self.r_dpi(DP_SBC, false, Q_R1, Q_R1, 0)
+        } else {
+            self.r_dpi(DP_ADC, false, Q_R1, Q_R1, 0)
+        }
+    }
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+fn Asm.r_movsx16(mut self, int dst, int src) {
+    self.r_get(Q_R0, -1, src)
+    // sxth r0, r0
+    self.r_w(0xE6BF0070)
+    self.r_dps(DP_MOV, false, Q_R1, 0, Q_R0, SH_ASR, 31)
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+fn Asm.r_movsxd(mut self, int dst, int src) {
+    self.r_get(Q_R0, -1, src)
+    self.r_dps(DP_MOV, false, Q_R1, 0, Q_R0, SH_ASR, 31)
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+fn Asm.r_movsxd_m(mut self, int dst, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_dps(DP_MOV, false, Q_R1, 0, Q_R0, SH_ASR, 31)
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+fn Asm.r_movzx8(mut self, int dst, int src) {
+    self.r_get(Q_R0, -1, src)
+    self.r_dpi(DP_AND, false, Q_R0, Q_R0, 255)
+    self.r_set32(dst, Q_R0)
+}
+
+fn Asm.r_movzx16(mut self, int dst, int src) {
+    self.r_get(Q_R0, -1, src)
+    // uxth r0, r0
+    self.r_w(0xE6FF0070)
+    self.r_set32(dst, Q_R0)
+}
+
+// ---------- ALU ----------
+
+// r0:r1 op= r2:r3, with x86 flags; false when nothing is to be written
+fn Asm.r_alu64(mut self, int op) -> bool {
+    if op == ALU_CMP {
+        self.r_flags_cmp(RK_CMP)
+        return false
+    }
+    if op == ALU_ADD or op == ALU_SUB {
+        if op == ALU_ADD {
+            self.r_dp(DP_ADD, true, Q_R0, Q_R0, Q_R2)
+            self.r_dp(DP_ADC, true, Q_R1, Q_R1, Q_R3)
+            self.fk = RK_ADD64
+        } else {
+            self.r_dp(DP_SUB, true, Q_R0, Q_R0, Q_R2)
+            self.r_dp(DP_SBC, true, Q_R1, Q_R1, Q_R3)
+            self.fk = RK_SUB64
+        }
+        // mrs r12, apsr
+        self.r_w(0xE10FC000)
+        self.r_str(Q_IP, Q_FP, RF_FL)
+        self.r_save_ab(0, -1)
+        return true
+    } else if op == ALU_AND {
+        self.r_dp(DP_AND, false, Q_R0, Q_R0, Q_R2)
+        self.r_dp(DP_AND, false, Q_R1, Q_R1, Q_R3)
+    } else if op == ALU_OR {
+        self.r_dp(DP_ORR, false, Q_R0, Q_R0, Q_R2)
+        self.r_dp(DP_ORR, false, Q_R1, Q_R1, Q_R3)
+    } else if op == ALU_XOR {
+        self.r_dp(DP_EOR, false, Q_R0, Q_R0, Q_R2)
+        self.r_dp(DP_EOR, false, Q_R1, Q_R1, Q_R3)
+    } else if op == ALU_ADC or op == ALU_SBB {
+        // x86's CF into the CPU's C (inverted for a subtract)
+        self.r_str(Q_R0, Q_FP, RF_T0)
+        self.r_str(Q_R1, Q_FP, RF_T0 + 4)
+        self.r_str(Q_R2, Q_FP, RF_T1)
+        self.r_str(Q_R3, Q_FP, RF_T1 + 4)
+        c := self.r_cond(CC_B)
+        self.r_movi(Q_R4, 0)
+        self.r_dpic(c, DP_MOV, false, Q_R4, 0, 1)
+        self.r_ldr(Q_R0, Q_FP, RF_T0)
+        self.r_ldr(Q_R1, Q_FP, RF_T0 + 4)
+        self.r_ldr(Q_R2, Q_FP, RF_T1)
+        self.r_ldr(Q_R3, Q_FP, RF_T1 + 4)
+        if op == ALU_ADC {
+            self.r_dpi(DP_CMP, true, 0, Q_R4, 1)
+            self.r_dp(DP_ADC, true, Q_R0, Q_R0, Q_R2)
+            self.r_dp(DP_ADC, true, Q_R1, Q_R1, Q_R3)
+            self.r_flags_as(RK_ADD64)
+        } else {
+            self.r_dpi(DP_RSB, true, Q_IP, Q_R4, 0)
+            self.r_dp(DP_SBC, true, Q_R0, Q_R0, Q_R2)
+            self.r_dp(DP_SBC, true, Q_R1, Q_R1, Q_R3)
+            self.r_flags_as(RK_SUB64)
+        }
+        return true
+    } else {
+        self.r_bad("ALU op {op}")
+    }
+    self.r_flags_res()
+    return true
+}
+
+// r0 op= r2, 32 bits, real flags; r1 = 0
+fn Asm.r_alu32w(mut self, int op) -> bool {
+    if op == ALU_CMP {
+        self.r_dp(DP_CMP, true, 0, Q_R0, Q_R2)
+        self.fk = RK_NATIVE
+        return false
+    }
+    if op == ALU_ADD {
+        self.r_dp(DP_ADD, true, Q_R0, Q_R0, Q_R2)
+        self.fk = RK_NATADD
+    } else if op == ALU_SUB {
+        self.r_dp(DP_SUB, true, Q_R0, Q_R0, Q_R2)
+        self.fk = RK_NATIVE
+    } else if op == ALU_AND or op == ALU_OR or op == ALU_XOR {
+        // (CF and OF 0 like x86's: compare the result with 0)
+        k := DP_AND
+        if op == ALU_OR {
+            k = DP_ORR
+        } else if op == ALU_XOR {
+            k = DP_EOR
+        }
+        self.r_dp(k, false, Q_R0, Q_R0, Q_R2)
+        self.r_dpi(DP_CMP, true, 0, Q_R0, 0)
+        self.fk = RK_NATIVE
+    } else {
+        self.r_bad("32-bit ALU op {op}")
+    }
+    self.r_movi(Q_R1, 0)
+    return true
+}
+
+fn Asm.r_alu(mut self, int op, int dst, int src) {
+    if op == ALU_XOR and dst == src {
+        self.r_movi(Q_R0, 0)
+        self.r_movi(Q_R1, 0)
+        self.r_flags_res()
+        self.r_set(dst, Q_R0, Q_R1)
+        return
+    }
+    self.r_get(Q_R0, Q_R1, dst)
+    self.r_get(Q_R2, Q_R3, src)
+    if self.r_alu64(op) {
+        self.r_set(dst, Q_R0, Q_R1)
+    }
+}
+
+fn Asm.r_alu32(mut self, int op, int dst, int src) {
+    self.r_get(Q_R0, -1, dst)
+    self.r_get(Q_R2, -1, src)
+    if self.r_alu32w(op) {
+        self.r_set(dst, Q_R0, Q_R1)
+    }
+}
+
+fn Asm.r_alu_m(mut self, int op, int dst, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R2, a.base, a.off)
+    self.r_ldr(Q_R3, a.base, a.off + 4)
+    self.r_get(Q_R0, Q_R1, dst)
+    if self.r_alu64(op) {
+        self.r_set(dst, Q_R0, Q_R1)
+    }
+}
+
+fn Asm.r_alu_m32(mut self, int op, int dst, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R2, a.base, a.off)
+    self.r_get(Q_R0, -1, dst)
+    if self.r_alu32w(op) {
+        self.r_set(dst, Q_R0, Q_R1)
+    }
+}
+
+fn Asm.r_alu_mr(mut self, int op, Mem m, int src) {
+    self.r_get(Q_R2, Q_R3, src)
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_ldr(Q_R1, a.base, a.off + 4)
+    if self.r_alu64(op) {
+        // r_flags_res doesn't touch r9/r10
+        self.r_str(Q_R0, a.base, a.off)
+        self.r_str(Q_R1, a.base, a.off + 4)
+    }
+}
+
+fn Asm.r_alui(mut self, int op, int dst, int imm) {
+    v := int.long(imm)
+    if dst == R_RSP and (op == ALU_ADD or op == ALU_SUB) {
+        // stack pointer adjust: flags of the result as x86 sets them
+        if op == ALU_ADD {
+            self.r_addi(Q_SP, Q_SP, v)
+        } else {
+            self.r_addi(Q_SP, Q_SP, -v)
+        }
+        self.r_mov(Q_R0, Q_SP)
+        self.r_movi(Q_R1, 0)
+        self.r_flags_res()
+        return
+    }
+    self.r_get(Q_R0, Q_R1, dst)
+    if op == ALU_CMP {
+        self.r_flags_cmpi(RK_CMP, v)
+        return
+    }
+    self.r_movi(Q_R2, v)
+    self.r_movi(Q_R3, v >> 32)
+    if self.r_alu64(op) {
+        self.r_set(dst, Q_R0, Q_R1)
+    }
+}
+
+fn Asm.r_alui32(mut self, int op, int dst, int imm) {
+    self.r_get(Q_R0, -1, dst)
+    self.r_movi(Q_R2, int.long(imm))
+    if self.r_alu32w(op) {
+        self.r_set(dst, Q_R0, Q_R1)
+    }
+}
+
+fn Asm.r_alui_m(mut self, int op, Mem m, int imm) {
+    v := int.long(imm)
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_ldr(Q_R1, a.base, a.off + 4)
+    if op == ALU_CMP {
+        self.r_flags_cmpi(RK_CMP, v)
+        return
+    }
+    self.r_movi(Q_R2, v)
+    self.r_movi(Q_R3, v >> 32)
+    if self.r_alu64(op) {
+        self.r_str(Q_R0, a.base, a.off)
+        self.r_str(Q_R1, a.base, a.off + 4)
+    }
+}
+
+fn Asm.r_cmp8_mi(mut self, Mem m, int imm) {
+    a := self.r_addr(m)
+    self.r_ldrb(Q_R0, a.base, a.off)
+    self.r_dps(DP_MOV, false, Q_R0, 0, Q_R0, SH_LSL, 24)
+    self.r_movi(Q_R2, int.long(imm & 255) << 24)
+    self.r_dp(DP_CMP, true, 0, Q_R0, Q_R2)
+    self.fk = RK_NATIVE
+}
+
+fn Asm.r_test(mut self, int a, int b) {
+    self.r_get(Q_R0, Q_R1, a)
+    self.r_get(Q_R2, Q_R3, b)
+    self.r_flags_cmp(RK_TEST)
+}
+
+fn Asm.r_test32(mut self, int a, int b) {
+    self.r_get(Q_R0, -1, a)
+    self.r_get(Q_R2, -1, b)
+    // (x86's test clears CF and OF: an and, then a compare with 0 gives
+    // ARM flags that read the same through native_cc)
+    self.r_dp(DP_AND, true, Q_R3, Q_R0, Q_R2)
+    self.r_dpi(DP_CMP, true, 0, Q_R3, 0)
+    self.fk = RK_NATIVE
+}
+
+fn Asm.r_test_i(mut self, int r, int imm) {
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_flags_cmpi(RK_TEST, int.long(imm))
+}
+
+// r4:r5 = r0:r1 * r2:r3 (low 64 bits)
+fn Asm.r_mul64(mut self) {
+    // umull r4, r5, r0, r2
+    self.r_w(0xE0854290)
+    // mla r5, r0, r3, r5
+    self.r_w(0xE0255390)
+    // mla r5, r1, r2, r5
+    self.r_w(0xE0255291)
+    self.r_mov(Q_R0, Q_R4)
+    self.r_mov(Q_R1, Q_R5)
+}
+
+// the flags of imul: its operands are r0:r1 and r2:r3 (or imm)
+fn Asm.r_imul_flags(mut self, bool by_imm, int.long imm) {
+    self.r_str(Q_R0, Q_FP, RF_SA)
+    self.r_str(Q_R1, Q_FP, RF_SA + 4)
+    if by_imm {
+        self.fb = -1
+        self.fimm = imm
+    } else {
+        self.r_str(Q_R2, Q_FP, RF_SB)
+        self.r_str(Q_R3, Q_FP, RF_SB + 4)
+        self.fb = 0
+    }
+    self.r_mul64()
+    self.r_str(Q_R0, Q_FP, RF_SC)
+    self.r_str(Q_R1, Q_FP, RF_SC + 4)
+    self.fk = RK_IMUL
+}
+
+fn Asm.r_imul(mut self, int dst, int src) {
+    self.r_get(Q_R0, Q_R1, dst)
+    self.r_get(Q_R2, Q_R3, src)
+    self.r_imul_flags(false, 0)
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+fn Asm.r_imul_i(mut self, int dst, int src, int imm) {
+    v := int.long(imm)
+    self.r_get(Q_R0, Q_R1, src)
+    self.r_movi(Q_R2, v)
+    self.r_movi(Q_R3, v >> 32)
+    self.r_imul_flags(true, v)
+    self.r_set(dst, Q_R0, Q_R1)
+}
+
+fn Asm.r_not_r(mut self, int r) {
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_dp(DP_MVN, false, Q_R0, 0, Q_R0)
+    self.r_dp(DP_MVN, false, Q_R1, 0, Q_R1)
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+// the flags of a 64-bit add (k = RK_ADD64) or subtract (RK_SUB64) whose
+// result is in r0:r1 and NZCV in the CPU
+fn Asm.r_flags_as(mut self, int k) {
+    // mrs r12, apsr
+    self.r_w(0xE10FC000)
+    self.r_str(Q_IP, Q_FP, RF_FL)
+    self.r_save_ab(0, -1)
+    self.fk = k
+}
+
+// 0 - r: its flags those of a subtract (CF: r != 0)
+fn Asm.r_neg(mut self, int r) {
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_dpi(DP_RSB, true, Q_R0, Q_R0, 0)
+    self.r_dpi(DP_RSC, true, Q_R1, Q_R1, 0)
+    self.r_flags_as(RK_SUB64)
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+// r0:r1 += 1 or -= 1, with the flags of a 64-bit add / subtract (x86
+// inc and dec keep CF; nothing reads it after them)
+fn Asm.r_incdec_w(mut self, bool up) {
+    if up {
+        self.r_dpi(DP_ADD, true, Q_R0, Q_R0, 1)
+        self.r_dpi(DP_ADC, true, Q_R1, Q_R1, 0)
+        self.r_flags_as(RK_ADD64)
+    } else {
+        self.r_dpi(DP_SUB, true, Q_R0, Q_R0, 1)
+        self.r_dpi(DP_SBC, true, Q_R1, Q_R1, 0)
+        self.r_flags_as(RK_SUB64)
+    }
+}
+
+fn Asm.r_incdec(mut self, int r, bool up) {
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_incdec_w(up)
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+fn Asm.r_inc(mut self, int r) {
+    self.r_incdec(r, true)
+}
+
+fn Asm.r_dec(mut self, int r) {
+    self.r_incdec(r, false)
+}
+
+fn Asm.r_incdec_m(mut self, Mem m, bool up) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_ldr(Q_R1, a.base, a.off + 4)
+    self.r_incdec_w(up)
+    self.r_str(Q_R0, a.base, a.off)
+    self.r_str(Q_R1, a.base, a.off + 4)
+}
+
+fn Asm.r_inc_m(mut self, Mem m) {
+    self.r_incdec_m(m, true)
+}
+
+fn Asm.r_dec_m(mut self, Mem m) {
+    self.r_incdec_m(m, false)
+}
+
+fn Asm.r_cqo(mut self) {
+    self.r_get(Q_R0, -1, R_RAX)
+    self.r_ldr(Q_R0, Q_FP, rf_off(R_RAX) + 4)
+    self.r_dps(DP_MOV, false, Q_R0, 0, Q_R0, SH_ASR, 31)
+    self.r_set(R_RDX, Q_R0, Q_R0)
+}
+
+fn Asm.r_cdq(mut self) {
+    self.r_get(Q_R0, -1, R_RAX)
+    self.r_dps(DP_MOV, false, Q_R0, 0, Q_R0, SH_ASR, 31)
+    self.r_set32(R_RDX, Q_R0)
+}
+
+// ---------- shifts ----------
+
+// k: 0 shl, 1 shr, 2 sar on r0:r1 by n (0..63)
+fn Asm.r_shift_i(mut self, int k, int n0) {
+    n := n0 & 63
+    if n == 0 {
+        return
+    }
+    if k == 0 {
+        if n < 32 {
+            self.r_dps(DP_MOV, false, Q_R1, 0, Q_R1, SH_LSL, n)
+            self.r_dps(DP_ORR, false, Q_R1, Q_R1, Q_R0, SH_LSR, 32 - n)
+            self.r_dps(DP_MOV, false, Q_R0, 0, Q_R0, SH_LSL, n)
+        } else {
+            self.r_dps(DP_MOV, false, Q_R1, 0, Q_R0, SH_LSL, n - 32)
+            self.r_movi(Q_R0, 0)
+        }
+    } else {
+        if n < 32 {
+            self.r_dps(DP_MOV, false, Q_R0, 0, Q_R0, SH_LSR, n)
+            self.r_dps(DP_ORR, false, Q_R0, Q_R0, Q_R1, SH_LSL, 32 - n)
+            if k == 1 {
+                self.r_dps(DP_MOV, false, Q_R1, 0, Q_R1, SH_LSR, n)
+            } else {
+                self.r_dps(DP_MOV, false, Q_R1, 0, Q_R1, SH_ASR, n)
+            }
+        } else {
+            if n == 32 {
+                self.r_mov(Q_R0, Q_R1)
+            } else if k == 1 {
+                self.r_dps(DP_MOV, false, Q_R0, 0, Q_R1, SH_LSR, n - 32)
+            } else {
+                self.r_dps(DP_MOV, false, Q_R0, 0, Q_R1, SH_ASR, n - 32)
+            }
+            if k == 1 {
+                self.r_movi(Q_R1, 0)
+            } else {
+                self.r_dps(DP_MOV, false, Q_R1, 0, Q_R1, SH_ASR, 31)
+            }
+        }
+    }
+}
+
+fn Asm.r_sh_i(mut self, int k, int r, int n) {
+    if (n & 63) == 0 {
+        return
+    }
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_shift_i(k, n)
+    self.r_flags_res()
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+fn Asm.r_shl_i(mut self, int r, int n) {
+    self.r_sh_i(0, r, n)
+}
+
+fn Asm.r_shr_i(mut self, int r, int n) {
+    self.r_sh_i(1, r, n)
+}
+
+fn Asm.r_sar_i(mut self, int r, int n) {
+    self.r_sh_i(2, r, n)
+}
+
+// by cl
+fn Asm.r_sh_cl(mut self, int k, int r) {
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_ldr(Q_R2, Q_FP, rf_off(R_RCX))
+    self.r_dpi(DP_AND, false, Q_R2, Q_R2, 63)
+    self.r_dpi(DP_SUB, false, Q_R3, Q_R2, 32)
+    self.r_dpi(DP_RSB, false, Q_R4, Q_R2, 32)
+    if k == 0 {
+        self.r_dpr(DP_MOV, false, Q_R1, 0, Q_R1, SH_LSL, Q_R2)
+        self.r_dpr(DP_ORR, false, Q_R1, Q_R1, Q_R0, SH_LSL, Q_R3)
+        self.r_dpr(DP_ORR, false, Q_R1, Q_R1, Q_R0, SH_LSR, Q_R4)
+        self.r_dpr(DP_MOV, false, Q_R0, 0, Q_R0, SH_LSL, Q_R2)
+    } else if k == 1 {
+        self.r_dpr(DP_MOV, false, Q_R0, 0, Q_R0, SH_LSR, Q_R2)
+        self.r_dpr(DP_ORR, false, Q_R0, Q_R0, Q_R1, SH_LSL, Q_R4)
+        self.r_dpr(DP_ORR, false, Q_R0, Q_R0, Q_R1, SH_LSR, Q_R3)
+        self.r_dpr(DP_MOV, false, Q_R1, 0, Q_R1, SH_LSR, Q_R2)
+    } else {
+        self.r_dpr(DP_MOV, false, Q_R0, 0, Q_R0, SH_LSR, Q_R2)
+        self.r_dpr(DP_ORR, false, Q_R0, Q_R0, Q_R1, SH_LSL, Q_R4)
+        self.r_dpi(DP_CMP, true, 0, Q_R3, 0)
+        // movge r0, r1, asr r3
+        self.r_w(0xA1A00351)
+        self.r_dpr(DP_MOV, false, Q_R1, 0, Q_R1, SH_ASR, Q_R2)
+    }
+    self.r_flags_res()
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+fn Asm.r_shl_cl(mut self, int r) {
+    self.r_sh_cl(0, r)
+}
+
+fn Asm.r_shr_cl(mut self, int r) {
+    self.r_sh_cl(1, r)
+}
+
+fn Asm.r_sar_cl(mut self, int r) {
+    self.r_sh_cl(2, r)
+}
+
+fn Asm.r_ror_i(mut self, int r, int n0) {
+    n := n0 & 63
+    self.r_get(Q_R0, Q_R1, r)
+    if n >= 32 {
+        self.r_mov(Q_R2, Q_R0)
+        self.r_mov(Q_R0, Q_R1)
+        self.r_mov(Q_R1, Q_R2)
+        n -= 32
+    }
+    if n > 0 {
+        self.r_dps(DP_MOV, false, Q_R2, 0, Q_R0, SH_LSR, n)
+        self.r_dps(DP_ORR, false, Q_R2, Q_R2, Q_R1, SH_LSL, 32 - n)
+        self.r_dps(DP_MOV, false, Q_R3, 0, Q_R1, SH_LSR, n)
+        self.r_dps(DP_ORR, false, Q_R1, Q_R3, Q_R0, SH_LSL, 32 - n)
+        self.r_mov(Q_R0, Q_R2)
+    }
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+fn Asm.r_ror32_i(mut self, int r, int n) {
+    self.r_get(Q_R0, -1, r)
+    if (n & 31) != 0 {
+        self.r_dps(DP_MOV, false, Q_R0, 0, Q_R0, SH_ROR, n & 31)
+    }
+    self.r_set32(r, Q_R0)
+}
+
+fn Asm.r_shr32_i(mut self, int r, int n) {
+    self.r_get(Q_R0, -1, r)
+    if (n & 31) != 0 {
+        self.r_dps(DP_MOV, true, Q_R0, 0, Q_R0, SH_LSR, n & 31)
+        self.fk = RK_NATIVE
+    }
+    self.r_set32(r, Q_R0)
+}
+
+fn Asm.r_shl32_i(mut self, int r, int n) {
+    self.r_get(Q_R0, -1, r)
+    if (n & 31) != 0 {
+        self.r_dps(DP_MOV, true, Q_R0, 0, Q_R0, SH_LSL, n & 31)
+        self.fk = RK_NATIVE
+    }
+    self.r_set32(r, Q_R0)
+}
+
+// ---------- conditions ----------
+
+fn Asm.r_setcc(mut self, int cc, int r) {
+    c := self.r_cond(cc)
+    self.r_get(Q_R0, -1, r)
+    self.r_dpi(DP_BIC, false, Q_R0, Q_R0, 255)
+    self.r_dpic(c, DP_ORR, false, Q_R0, Q_R0, 1)
+    self.r_str(Q_R0, Q_FP, rf_off(r))
+}
+
+fn Asm.r_cmov(mut self, int cc, int dst, int src) {
+    c := self.r_cond(cc)
+    self.r_get(Q_R0, Q_R1, src)
+    if dst == R_RSP {
+        self.r_dpc(c, DP_MOV, false, Q_SP, 0, Q_R0, SH_LSL, 0)
+        return
+    }
+    // str<c>
+    self.r_w((self.r_str_word(Q_R0, rf_off(dst)) & 0x0FFFFFFF) | cond_w(c))
+    self.r_w((self.r_str_word(Q_R1, rf_off(dst) + 4) & 0x0FFFFFFF) | cond_w(c))
+}
+
+// the word of str reg, [r11, #off] (|off| < 4096)
+fn Asm.r_str_word(self, int reg, int off) -> int.long {
+    int.long u := 1
+    a := off
+    if off < 0 {
+        u = 0
+        a = -off
+    }
+    return 0xE5000000 | (u << 23) | (int.long(Q_FP) << 16) | (int.long(reg) << 12) | int.long(a)
+}
+
+// ---------- control flow ----------
+
+fn Asm.r_jmp(mut self, int l) {
+    self.r_b(QC_AL, l)
+}
+
+fn Asm.r_jcc(mut self, int cc, int l) {
+    c := self.r_cond(cc)
+    self.r_b(c, l)
+}
+
+// pushes the 8-byte return frame and jumps: to label l, or to r10
+fn Asm.r_call_seq(mut self, int l) {
+    self.r_dpi(DP_SUB, false, Q_SP, Q_SP, 8)
+    // add r12, pc, #12 (pc = here + 8; the return is 5 words on)
+    self.r_w(0xE28FC00C)
+    self.r_str(Q_IP, Q_SP, 0)
+    self.r_movi(Q_IP, 0)
+    self.r_str(Q_IP, Q_SP, 4)
+    if l >= 0 {
+        self.r_b(QC_AL, l)
+    } else {
+        self.r_bx(Q_R10)
+    }
+}
+
+fn Asm.r_call(mut self, int l) {
+    self.fk = RK_NONE
+    self.r_call_seq(l)
+}
+
+fn Asm.r_call_r(mut self, int r) {
+    self.fk = RK_NONE
+    self.r_get(Q_R10, -1, r)
+    self.r_call_seq(-1)
+}
+
+fn Asm.r_jmp_r(mut self, int r) {
+    self.r_get(Q_R10, -1, r)
+    self.r_bx(Q_R10)
+}
+
+fn Asm.r_ret(mut self) {
+    // ldr r12, [sp], #8
+    self.r_w(0xE49DC008)
+    self.r_bx(Q_IP)
+}
+
+fn Asm.r_push(mut self, int r) {
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_dpi(DP_SUB, false, Q_SP, Q_SP, 8)
+    self.r_str(Q_R0, Q_SP, 0)
+    self.r_str(Q_R1, Q_SP, 4)
+}
+
+fn Asm.r_pop(mut self, int r) {
+    self.r_ldr(Q_R0, Q_SP, 0)
+    self.r_ldr(Q_R1, Q_SP, 4)
+    self.r_dpi(DP_ADD, false, Q_SP, Q_SP, 8)
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+fn Asm.r_push_i(mut self, int imm) {
+    v := int.long(imm)
+    self.r_movi(Q_R0, v)
+    self.r_movi(Q_R1, v >> 32)
+    self.r_dpi(DP_SUB, false, Q_SP, Q_SP, 8)
+    self.r_str(Q_R0, Q_SP, 0)
+    self.r_str(Q_R1, Q_SP, 4)
+}
+
+// sub sp, sp, <a word patched later>
+fn Asm.r_sub_rsp_patchable(mut self) -> int {
+    // ldr r12, [pc]; b over; .word 0; sub sp, sp, r12
+    self.r_w(0xE59FC000)
+    self.r_w(0xEA000000)
+    at := self.pos()
+    self.r_w(0)
+    self.r_dp(DP_SUB, false, Q_SP, Q_SP, Q_IP)
+    return at
+}
+
+fn Asm.r_nops(mut self, int count) {
+    n := count
+    while n >= 4 {
+        self.r_w(0xE320F000)
+        n -= 4
+    }
+    while n > 0 {
+        self.b(0)
+        n -= 1
+    }
+}
+
+// ---------- bits ----------
+
+fn Asm.r_bswap(mut self, int r) {
+    self.r_get(Q_R0, Q_R1, r)
+    // rev r2, r1 ; rev r3, r0
+    self.r_w(0xE6BF2F31)
+    self.r_w(0xE6BF3F30)
+    self.r_set(r, Q_R2, Q_R3)
+}
+
+fn Asm.r_bsf(mut self, int dst, int src) {
+    self.r_get(Q_R0, Q_R1, src)
+    self.r_flags_res()
+    // rbit r2, r0; clz r2, r2; rbit r3, r1; clz r3, r3
+    self.r_w(0xE6FF2F30)
+    self.r_w(0xE16F2F12)
+    self.r_w(0xE6FF3F31)
+    self.r_w(0xE16F3F13)
+    self.r_dpi(DP_CMP, true, 0, Q_R0, 0)
+    self.r_dpic(QC_EQ, DP_ADD, false, Q_R2, Q_R3, 32)
+    self.r_set32(dst, Q_R2)
+}
+
+fn Asm.r_bsr(mut self, int dst, int src) {
+    self.r_get(Q_R0, Q_R1, src)
+    self.r_flags_res()
+    // clz r2, r1; clz r3, r0
+    self.r_w(0xE16F2F11)
+    self.r_w(0xE16F3F10)
+    self.r_dpi(DP_RSB, false, Q_R2, Q_R2, 63)
+    self.r_dpi(DP_RSB, false, Q_R3, Q_R3, 31)
+    self.r_dpi(DP_CMP, true, 0, Q_R1, 0)
+    self.r_dpc(QC_EQ, DP_MOV, false, Q_R2, 0, Q_R3, SH_LSL, 0)
+    self.r_set32(dst, Q_R2)
+}
+
+// xchg r, [m] (atomic)
+fn Asm.r_xchg_m(mut self, int r, Mem m) {
+    self.r_clob()
+    self.r_get(Q_R0, Q_R1, r)
+    a := self.r_addr(m)
+    self.r_addi(Q_R10, a.base, int.long(a.off))
+    // dmb ish
+    self.r_w(0xF57FF05B)
+    top := self.here()
+    // ldrexd r4, r5, [r10]
+    self.r_w(0xE1BA4F9F)
+    // strexd r6, r0, r1, [r10]
+    self.r_w(0xE1AA6F90)
+    self.r_dpi(DP_CMP, true, 0, Q_R6, 0)
+    self.r_b(QC_NE, top)
+    self.r_w(0xF57FF05B)
+    self.r_set(r, Q_R4, Q_R5)
+}
+
+// rep movsb / rep stosb
+fn Asm.r_rep(mut self, bool sto) {
+    self.r_clob()
+    self.r_get(Q_R0, -1, R_RSI)
+    self.r_get(Q_R1, -1, R_RDI)
+    self.r_get(Q_R2, -1, R_RCX)
+    if sto {
+        self.r_get(Q_R3, -1, R_RAX)
+    }
+    done := self.label()
+    self.r_dpi(DP_CMP, true, 0, Q_R2, 0)
+    self.r_b(QC_EQ, done)
+    top := self.here()
+    if !sto {
+        // ldrb r3, [r0], #1
+        self.r_w(0xE4D03001)
+    }
+    // strb r3, [r1], #1
+    self.r_w(0xE4C13001)
+    self.r_dpi(DP_SUB, true, Q_R2, Q_R2, 1)
+    self.r_b(QC_NE, top)
+    self.bind(done)
+    if !sto {
+        self.r_set32(R_RSI, Q_R0)
+    }
+    self.r_set32(R_RDI, Q_R1)
+    self.r_set32(R_RCX, Q_R2)
+    if self.fk == RK_SAVED {
+        // still saved
+    }
+}
+
+fn Asm.r_rep_movsb(mut self) {
+    self.r_rep(false)
+}
+
+fn Asm.r_rep_stosb(mut self) {
+    self.r_rep(true)
+}
+
+// ---------- fixups ----------
+
+fn Asm.r_patch_word(mut self, int at, int.long w) {
+    self.patch32(at, w & 0xFFFFFFFF)
+}
+
+// resolves an ARM fixup (kind >= 20); target is an offset from the code start
+fn Asm.r_fix(mut self, int k, int.long target) {
+    at := self.fx_at[k]
+    if self.fx_kind[k] == FX_A32_MOVW {
+        v := (self.base + target) & 0xFFFFFFFF
+        lo := v & 0xFFFF
+        hi := (v >> 16) & 0xFFFF
+        w0 := self.r_word_at(at) & 0xFFF0F000
+        w1 := self.r_word_at(at + 4) & 0xFFF0F000
+        self.r_patch_word(at, w0 | ((lo >> 12) << 16) | (lo & 0xFFF))
+        self.r_patch_word(at + 4, w1 | ((hi >> 12) << 16) | (hi & 0xFFF))
+    } else {
+        off := (wrap_sub(target, int.long(at + 8)) >> 2) & 0xFFFFFF
+        w := self.r_word_at(at) & 0xFF000000
+        self.r_patch_word(at, w | off)
+    }
+}
+
+// ---------- Windows only ----------
+
+fn Asm.r_call_import(mut self, string name) {
+    self.r_bad("call_import (a Windows import)")
+}
+
+fn Asm.r_load_gs(mut self, int r, int disp) {
+    self.r_bad("load_gs (Windows)")
+}
+
+fn Asm.r_load_gs_slot(mut self, int r, int idx) {
+    self.r_bad("load_gs_slot (Windows)")
+}
+
+fn Asm.r_syscall(mut self) {
+    self.r_bad("a system call outside Gen.sys")
+}
+
+// no x86 features: eax, ebx, ecx, edx = 0
+fn Asm.r_cpuid(mut self) {
+    self.r_movi(Q_R0, 0)
+    for r in [R_RAX, R_RBX, R_RCX, R_RDX] {
+        self.r_set(r, Q_R0, Q_R0)
+    }
+}
+
+// ---------- VFP helpers ----------
+
+// a VFP double instruction: base with Dd, Dn, Dm (0..31) put in
+fn vfp3(int.long base, int d, int n, int m) -> int.long {
+    return base | (int.long((d >> 4) & 1) << 22) | (int.long(n & 15) << 16) | (int.long(d & 15) << 12) | (int.long((n >> 4) & 1) << 7) | (int.long((m >> 4) & 1) << 5) | int.long(m & 15)
+}
+
+// d = n <op> m: 0 add, 1 mul, 4 sub, 6 div (the x87 /reg numbering)
+fn Asm.r_vop(mut self, int op, int d, int n, int m) {
+    int.long o := 0xEE300B00
+    if op == 1 {
+        o = 0xEE200B00
+    } else if op == 4 {
+        o = 0xEE300B40
+    } else if op == 6 {
+        o = 0xEE800B00
+    }
+    self.r_w(vfp3(o, d, n, m))
+}
+
+fn Asm.r_vmovd(mut self, int d, int m) {
+    if d != m {
+        self.r_w(vfp3(0xEEB00B40, d, 0, m))
+    }
+}
+
+// Dd = lo, hi
+fn Asm.r_vmov_dr(mut self, int d, int lo, int hi) {
+    self.r_w(0xEC400B10 | (int.long(hi) << 16) | (int.long(lo) << 12) | (int.long((d >> 4) & 1) << 5) | int.long(d & 15))
+}
+
+// lo, hi = Dm
+fn Asm.r_vmov_rd(mut self, int lo, int hi, int d) {
+    self.r_w(0xEC500B10 | (int.long(hi) << 16) | (int.long(lo) << 12) | (int.long((d >> 4) & 1) << 5) | int.long(d & 15))
+}
+
+// Dd = the double at m (any alignment; uses r0, r1, r9, r10, r12)
+fn Asm.r_dload(mut self, int d, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_ldr(Q_R1, a.base, a.off + 4)
+    self.r_vmov_dr(d, Q_R0, Q_R1)
+}
+
+fn Asm.r_dstore(mut self, Mem m, int d) {
+    self.r_vmov_rd(Q_R0, Q_R1, d)
+    a := self.r_addr(m)
+    self.r_str(Q_R0, a.base, a.off)
+    self.r_str(Q_R1, a.base, a.off + 4)
+}
+
+// Dd = Ds rounded to a whole number, ties to even (x87 frndint, SSE
+// cvtsd2si); the sign kept (-0.3 gives -0). Uses r0-r4, d21, d22; r1's
+// sign bit is then Ds's.
+fn Asm.r_rint(mut self, int d, int s) {
+    self.r_vmov_rd(Q_R0, Q_R1, s)
+    self.r_vmovd(d, s)
+    skip := self.label()
+    self.r_dpi(DP_BIC, false, Q_R4, Q_R1, 0x80000000)
+    self.r_movi(Q_R3, 0x43300000)
+    self.r_dp(DP_CMP, true, 0, Q_R4, Q_R3)
+    // 2^52 and up (and inf, NaN) are whole already
+    self.r_b(QC_CS, skip)
+    self.r_dpi(DP_AND, false, Q_R2, Q_R1, 0x80000000)
+    self.r_dp(DP_ORR, false, Q_R3, Q_R3, Q_R2)
+    self.r_movi(Q_R4, 0)
+    self.r_vmov_dr(21, Q_R4, Q_R3)
+    self.r_vop(0, 22, d, 21)
+    self.r_vop(4, 22, 22, 21)
+    self.r_vmov_rd(Q_R0, Q_R3, 22)
+    self.r_dp(DP_ORR, false, Q_R1, Q_R3, Q_R2)
+    self.r_vmov_dr(d, Q_R0, Q_R1)
+    self.bind(skip)
+}
+
+// Dd = Ds cut toward zero. Uses r0-r4, d18-d22.
+fn Asm.r_dtrunc(mut self, int d, int s) {
+    self.r_rint(d, s)
+    // |rint| > |s|: one less (toward zero)
+    self.r_w(vfp3(0xEEB00BC0, 18, 0, d))
+    self.r_w(vfp3(0xEEB00BC0, 19, 0, s))
+    self.r_movi(Q_R2, 0)
+    self.r_movi(Q_R3, 0x3FF00000)
+    self.r_dpi(DP_AND, false, Q_R1, Q_R1, 0x80000000)
+    self.r_dp(DP_ORR, false, Q_R3, Q_R3, Q_R1)
+    self.r_vmov_dr(20, Q_R2, Q_R3)
+    self.r_w(vfp3(0xEEB40B40, 18, 0, 19))
+    self.r_w(0xEEF1FA10)
+    // vsubgt d, d, d20
+    self.r_w((vfp3(0xEE300B40, d, d, 20) & 0x0FFFFFFF) | cond_w(QC_GT))
+}
+
+// r0:r1 = d16 as an int64, cut toward zero; 2^63 and up, and NaN, give
+// 0x8000000000000000 (x86's "integer indefinite"). Uses r2-r5, d16-d19.
+fn Asm.r_d2i64(mut self) {
+    self.r_movi(Q_R2, 0)
+    self.r_movi(Q_R3, 0x3DF00000)
+    // vmov d18, r2, r3 ; vabs d17, d16 ; vmul d18, d17, d18
+    self.r_w(0xEC432B32)
+    self.r_w(0xEEF01BE0)
+    self.r_w(0xEE612BA2)
+    // vcvt.u32.f64 s0, d18 ; vcvt.f64.u32 d19, s0
+    self.r_w(0xEEBC0BE2)
+    self.r_w(0xEEF83B40)
+    self.r_movi(Q_R3, 0x41F00000)
+    // vmov d18, r2, r3 ; vmul d19, d19, d18 ; vsub d17, d17, d19
+    self.r_w(0xEC432B32)
+    self.r_w(0xEE633BA2)
+    self.r_w(0xEE711BE3)
+    // vcvt.u32.f64 s2, d17 ; vmov r1, s0 ; vmov r0, s2
+    self.r_w(0xEEBC1BE1)
+    self.r_w(0xEE101A10)
+    self.r_w(0xEE110A10)
+    // vmov r2, r3, d16 ; the sign
+    self.r_w(0xEC532B30)
+    self.r_dpi(DP_BIC, false, Q_R4, Q_R3, 0x80000000)
+    self.r_dps(DP_MOV, false, Q_R3, 0, Q_R3, SH_ASR, 31)
+    self.r_negm(Q_R0, Q_R1, Q_R3)
+    self.r_movi(Q_R5, 0x43E00000)
+    self.r_dp(DP_CMP, true, 0, Q_R4, Q_R5)
+    self.r_dpic(QC_CS, DP_MOV, false, Q_R0, 0, 0)
+    self.r_dpic(QC_CS, DP_MOV, false, Q_R1, 0, 0x80000000)
+}
+
+// d16 = r0:r1 (an int64) as a double: hi * 2^32 + lo, one rounding
+fn Asm.r_i642d(mut self) {
+    // vmov s0, r1 ; vmov s2, r0
+    self.r_w(0xEE001A10)
+    self.r_w(0xEE010A10)
+    // vcvt.f64.s32 d16, s0 ; vcvt.f64.u32 d17, s2
+    self.r_w(0xEEF80BC0)
+    self.r_w(0xEEF81B41)
+    self.r_movi(Q_R2, 0)
+    self.r_movi(Q_R3, 0x41F00000)
+    // vmov d18, r2, r3 ; vmul d16, d16, d18 ; vadd d16, d16, d17
+    self.r_w(0xEC432B32)
+    self.r_w(0xEE600BA2)
+    self.r_w(0xEE700BA1)
+}
+
+// ---------- x87, emulated in doubles ----------
+// st(i) is always d(24 + i): a push moves d24..d30 up one, a pop down one.
+// The precision is a double's (53 bits), not the x87's 64.
+
+fn Asm.r_xpush(mut self) {
+    k := 30
+    while k >= 24 {
+        self.r_vmovd(k + 1, k)
+        k -= 1
+    }
+}
+
+fn Asm.r_xpop(mut self) {
+    for k in 24..31 {
+        self.r_vmovd(k, k + 1)
+    }
+}
+
+fn Asm.r_fld_m64(mut self, Mem m) {
+    self.r_dload(16, m)
+    self.r_xpush()
+    self.r_vmovd(24, 16)
+}
+
+fn Asm.r_fstp_m64(mut self, Mem m) {
+    self.r_dstore(m, 24)
+    self.r_xpop()
+}
+
+fn Asm.r_fild_m64(mut self, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_ldr(Q_R1, a.base, a.off + 4)
+    self.r_i642d()
+    self.r_xpush()
+    self.r_vmovd(24, 16)
+}
+
+// rounded to nearest (the x87's default mode)
+fn Asm.r_fistp_m64(mut self, Mem m) {
+    self.r_clob()
+    self.r_rint(16, 24)
+    self.r_d2i64()
+    a := self.r_addr(m)
+    self.r_str(Q_R0, a.base, a.off)
+    self.r_str(Q_R1, a.base, a.off + 4)
+    self.r_xpop()
+}
+
+fn Asm.r_fmul_m64(mut self, Mem m) {
+    self.r_dload(16, m)
+    self.r_vop(1, 24, 24, 16)
+}
+
+// the default control word; fldcw changes nothing (doubles round to
+// nearest, 53 bits, always)
+fn Asm.r_fnstcw(mut self, Mem m) {
+    self.r_movi(Q_R0, 0x37F)
+    a := self.r_addr(m)
+    self.r_strh(Q_R0, a.base, a.off)
+}
+
+fn Asm.r_fldcw(mut self, Mem m) {
+}
+
+// ax = the status word: 0 (fprem below is done in one step)
+fn Asm.r_fnstsw_ax(mut self) {
+    self.r_ldr(Q_R0, Q_FP, rf_off(R_RAX))
+    self.r_movi(Q_R1, 0xFFFF)
+    self.r_dp(DP_BIC, false, Q_R0, Q_R0, Q_R1)
+    self.r_str(Q_R0, Q_FP, rf_off(R_RAX))
+}
+
+// st0 = st0 - n * st1, n = st0 / st1 cut toward zero (fprem) or rounded
+// (fprem1); fused, so exact while n is
+fn Asm.r_fprem_(mut self, bool nearest) {
+    self.r_clob()
+    self.r_vop(6, 16, 24, 25)
+    if nearest {
+        self.r_rint(17, 16)
+    } else {
+        self.r_dtrunc(17, 16)
+    }
+    // vfms.f64 d24, d17, d25
+    self.r_w(vfp3(0xEEA00B40, 24, 17, 25))
+}
+
+fn Asm.r_fprem(mut self) {
+    self.r_fprem_(false)
+}
+
+fn Asm.r_fstp_st1(mut self) {
+    self.r_vmovd(25, 24)
+    self.r_xpop()
+}
+
+fn Asm.r_fconst(mut self, int.long bits) {
+    self.r_xpush()
+    self.r_movi(Q_R0, bits)
+    self.r_movi(Q_R1, bits >> 32)
+    self.r_vmov_dr(24, Q_R0, Q_R1)
+}
+
+fn Asm.r_x87(mut self, int a, int b) {
+    i := b & 7
+    s := 24 + i
+    if a == 0xD9 and b >= 0xC0 and b < 0xC8 {
+        self.r_vmovd(16, s)
+        self.r_xpush()
+        self.r_vmovd(24, 16)
+    } else if a == 0xD9 and b >= 0xC8 and b < 0xD0 {
+        self.r_vmovd(16, s)
+        self.r_vmovd(s, 24)
+        self.r_vmovd(24, 16)
+    } else if a == 0xD9 and b == 0xE8 {
+        self.r_fconst(0x3FF0000000000000)
+    } else if a == 0xD9 and b == 0xEE {
+        self.r_fconst(0)
+    } else if a == 0xD9 and b == 0xEB {
+        self.r_fconst(0x400921FB54442D18)
+    } else if a == 0xD9 and b == 0xEA {
+        self.r_fconst(0x3FF71547652B82FE)
+    } else if a == 0xD9 and b == 0xE9 {
+        self.r_fconst(0x400A934F0979A371)
+    } else if a == 0xD9 and b == 0xEC {
+        self.r_fconst(0x3FD34413509F79FF)
+    } else if a == 0xD9 and b == 0xED {
+        self.r_fconst(0x3FE62E42FEFA39EF)
+    } else if a == 0xD9 and b == 0xE0 {
+        self.r_w(vfp3(0xEEB10B40, 24, 0, 24))
+    } else if a == 0xD9 and b == 0xE1 {
+        self.r_w(vfp3(0xEEB00BC0, 24, 0, 24))
+    } else if a == 0xD9 and b == 0xFA {
+        self.r_w(vfp3(0xEEB10BC0, 24, 0, 24))
+    } else if a == 0xD9 and b == 0xFC {
+        self.r_clob()
+        self.r_rint(24, 24)
+    } else if a == 0xD9 and b == 0xF8 {
+        self.r_fprem_(false)
+    } else if a == 0xD9 and b == 0xF5 {
+        self.r_fprem_(true)
+    } else if a == 0xD8 and b >= 0xC0 {
+        // st0 = st0 op st(i)
+        k := (b >> 3) & 7
+        if k == 0 or k == 1 or k == 4 or k == 6 {
+            self.r_vop(k, 24, 24, s)
+        } else if k == 5 or k == 7 {
+            self.r_vop(k - 1, 24, s, 24)
+        } else {
+            self.r_bad("x87 D8 {b}")
+        }
+    } else if (a == 0xDC or a == 0xDE) and b >= 0xC0 {
+        // st(i) = st(i) op st0 (DC E0 is fsubr, DC E8 fsub; F0 fdivr, F8 fdiv)
+        k := (b >> 3) & 7
+        if k == 0 or k == 1 {
+            self.r_vop(k, s, s, 24)
+        } else if k == 5 or k == 7 {
+            self.r_vop(k - 1, s, s, 24)
+        } else if k == 4 or k == 6 {
+            self.r_vop(k, s, 24, s)
+        } else {
+            self.r_bad("x87 DC {b}")
+        }
+        if a == 0xDE {
+            self.r_xpop()
+        }
+    } else if a == 0xDD and b >= 0xD8 and b < 0xE0 {
+        self.r_vmovd(s, 24)
+        self.r_xpop()
+    } else if a == 0xDD and b >= 0xD0 and b < 0xD8 {
+        self.r_vmovd(s, 24)
+    } else {
+        self.r_bad("x87 {a} {b} (math functions)")
+    }
+}
+
+
+
+// ---------- multiply / divide ----------
+
+// r4:r5:r6:r7 = r0:r1 * r2:r3 (unsigned, 128 bits)
+fn Asm.r_mul128(mut self) {
+    // umull r4, r5, r0, r2
+    self.r_w(0xE0854290)
+    self.r_movi(Q_R6, 0)
+    // umaal r5, r6, r1, r2
+    self.r_w(0xE0465291)
+    self.r_movi(Q_R7, 0)
+    // umaal r5, r7, r0, r3
+    self.r_w(0xE0475390)
+    // umaal r6, r7, r1, r3
+    self.r_w(0xE0476391)
+}
+
+fn Asm.r_mul(mut self, int r) {
+    self.r_get(Q_R0, Q_R1, R_RAX)
+    self.r_get(Q_R2, Q_R3, r)
+    self.r_mul128()
+    self.r_set(R_RAX, Q_R4, Q_R5)
+    self.r_set(R_RDX, Q_R6, Q_R7)
+    self.r_str(Q_R6, Q_FP, RF_SA)
+    self.r_str(Q_R7, Q_FP, RF_SA + 4)
+    self.fk = RK_MULU
+}
+
+// hi -= (a < 0 ? b : 0) + (b < 0 ? a : 0)
+fn Asm.r_imul1(mut self, int r) {
+    self.r_get(Q_R0, Q_R1, R_RAX)
+    self.r_get(Q_R2, Q_R3, r)
+    self.r_mul128()
+    self.r_dps(DP_MOV, false, 8, 0, Q_R1, SH_ASR, 31)
+    self.r_dp(DP_AND, false, Q_R9, Q_R2, 8)
+    self.r_dp(DP_AND, false, Q_R10, Q_R3, 8)
+    self.r_dp(DP_SUB, true, Q_R6, Q_R6, Q_R9)
+    self.r_dp(DP_SBC, false, Q_R7, Q_R7, Q_R10)
+    self.r_dps(DP_MOV, false, 8, 0, Q_R3, SH_ASR, 31)
+    self.r_dp(DP_AND, false, Q_R9, Q_R0, 8)
+    self.r_dp(DP_AND, false, Q_R10, Q_R1, 8)
+    self.r_dp(DP_SUB, true, Q_R6, Q_R6, Q_R9)
+    self.r_dp(DP_SBC, false, Q_R7, Q_R7, Q_R10)
+    self.r_set(R_RAX, Q_R4, Q_R5)
+    self.r_set(R_RDX, Q_R6, Q_R7)
+    self.fk = RK_NONE
+}
+
+// r0:r1 = r0:r1 / r2:r3, r4:r5 = the remainder (unsigned; uses r6-r9)
+fn Asm.r_udiv64(mut self) {
+    self.r_movi(Q_R4, 0)
+    self.r_movi(Q_R5, 0)
+    self.r_movi(Q_R6, 64)
+    top := self.here()
+    self.r_dp(DP_ADD, true, Q_R0, Q_R0, Q_R0)
+    self.r_dp(DP_ADC, true, Q_R1, Q_R1, Q_R1)
+    self.r_dp(DP_ADC, true, Q_R4, Q_R4, Q_R4)
+    self.r_dp(DP_ADC, true, Q_R5, Q_R5, Q_R5)
+    self.r_movi(Q_R9, 0)
+    self.r_dpi(DP_ADC, false, Q_R9, Q_R9, 0)
+    self.r_dp(DP_SUB, true, 7, Q_R4, Q_R2)
+    self.r_dp(DP_SBC, true, 8, Q_R5, Q_R3)
+    self.r_dpi(DP_SBC, true, Q_R9, Q_R9, 0)
+    self.r_dpc(QC_CS, DP_MOV, false, Q_R4, 0, 7, SH_LSL, 0)
+    self.r_dpc(QC_CS, DP_MOV, false, Q_R5, 0, 8, SH_LSL, 0)
+    self.r_dpic(QC_CS, DP_ORR, false, Q_R0, Q_R0, 1)
+    self.r_dpi(DP_SUB, true, Q_R6, Q_R6, 1)
+    self.r_b(QC_NE, top)
+}
+
+// rdx:rax / r (rdx taken as 0 / the sign of rax)
+fn Asm.r_div(mut self, int r) {
+    self.r_clob()
+    self.r_get(Q_R0, Q_R1, R_RAX)
+    self.r_get(Q_R2, Q_R3, r)
+    self.r_udiv64()
+    self.r_set(R_RAX, Q_R0, Q_R1)
+    self.r_set(R_RDX, Q_R4, Q_R5)
+    self.fk = RK_NONE
+}
+
+// v = (v ^ m) - m on lo:hi
+fn Asm.r_negm(mut self, int lo, int hi, int m) {
+    self.r_dp(DP_EOR, false, lo, lo, m)
+    self.r_dp(DP_EOR, false, hi, hi, m)
+    self.r_dp(DP_SUB, true, lo, lo, m)
+    self.r_dp(DP_SBC, false, hi, hi, m)
+}
+
+fn Asm.r_idiv(mut self, int r) {
+    self.r_clob()
+    self.r_get(Q_R0, Q_R1, R_RAX)
+    self.r_get(Q_R2, Q_R3, r)
+    self.r_dps(DP_MOV, false, Q_R10, 0, Q_R1, SH_ASR, 31)
+    self.r_dps(DP_MOV, false, Q_LR, 0, Q_R3, SH_ASR, 31)
+    self.r_negm(Q_R0, Q_R1, Q_R10)
+    self.r_negm(Q_R2, Q_R3, Q_LR)
+    self.r_udiv64()
+    self.r_dp(DP_EOR, false, Q_LR, Q_LR, Q_R10)
+    self.r_negm(Q_R0, Q_R1, Q_LR)
+    self.r_negm(Q_R4, Q_R5, Q_R10)
+    self.r_set(R_RAX, Q_R0, Q_R1)
+    self.r_set(R_RDX, Q_R4, Q_R5)
+    self.fk = RK_NONE
+}
+
+// 32-bit: eax = edx:eax / r (edx taken as 0 / sign), edx = remainder
+fn Asm.r_div32x(mut self, int r, bool signed) {
+    self.r_get(Q_R0, -1, R_RAX)
+    self.r_get(Q_R2, -1, r)
+    if signed {
+        // sdiv r1, r0, r2
+        self.r_w(0xE711F210)
+    } else {
+        // udiv r1, r0, r2
+        self.r_w(0xE731F210)
+    }
+    // mls r3, r1, r2, r0
+    self.r_w(0xE0630291)
+    self.r_set32(R_RAX, Q_R1)
+    self.r_set32(R_RDX, Q_R3)
+    self.fk = RK_NONE
+}
+
+fn Asm.r_div32(mut self, int r) {
+    self.r_div32x(r, false)
+}
+
+fn Asm.r_idiv32(mut self, int r) {
+    self.r_div32x(r, true)
+}
+
+// ---------- doubles and 16-byte moves (xmm x lives at [r11, #16x]) ----------
+
+fn xo(int x) -> int {
+    return RF_XMM + 16 * x
+}
+
+// vldr / vstr d16+n, [base, #off]
+fn Asm.r_vmem(mut self, bool st, int n, int base, int off) {
+    if base != Q_FP {
+        // memory that may not be word-aligned (data, list items): vldr and
+        // vstr fault there, ldr and str don't
+        if st {
+            self.r_vmov_rd(Q_R0, Q_R1, 16 + n)
+            self.r_str(Q_R0, base, off)
+            self.r_str(Q_R1, base, off + 4)
+        } else {
+            self.r_ldr(Q_R0, base, off)
+            self.r_ldr(Q_R1, base, off + 4)
+            self.r_vmov_dr(16 + n, Q_R0, Q_R1)
+        }
+        return
+    }
+    b := base
+    o := off
+    if off < -1020 or off > 1020 or (off & 3) != 0 {
+        self.r_addi(Q_IP, base, int.long(off))
+        b = Q_IP
+        o = 0
+    }
+    int.long u := 1
+    if o < 0 {
+        u = 0
+        o = -o
+    }
+    int.long w := 0xED500B00
+    if st {
+        w = 0xED400B00
+    }
+    self.r_w(w | (u << 23) | (int.long(b) << 16) | (int.long(n) << 12) | int.long(o >> 2))
+}
+
+// copies n words
+fn Asm.r_copyw(mut self, int db, int doff, int sb, int soff, int n) {
+    for k in 0..n {
+        self.r_ldr(Q_R0, sb, soff + 4 * k)
+        self.r_str(Q_R0, db, doff + 4 * k)
+    }
+}
+
+fn Asm.r_zero_hi(mut self, int x) {
+    self.r_movi(Q_R0, 0)
+    self.r_str(Q_R0, Q_FP, xo(x) + 8)
+    self.r_str(Q_R0, Q_FP, xo(x) + 12)
+}
+
+fn Asm.r_movq_xr(mut self, int x, int r) {
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_str(Q_R0, Q_FP, xo(x))
+    self.r_str(Q_R1, Q_FP, xo(x) + 4)
+    self.r_zero_hi(x)
+}
+
+fn Asm.r_movq_rx(mut self, int r, int x) {
+    self.r_ldr(Q_R0, Q_FP, xo(x))
+    self.r_ldr(Q_R1, Q_FP, xo(x) + 4)
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+// d16 = d16 <op> d17, op = the instruction word
+fn Asm.r_sd(mut self, int.long op, int d, int s) {
+    self.r_vmem(false, 0, Q_FP, xo(d))
+    self.r_vmem(false, 1, Q_FP, xo(s))
+    self.r_w(op)
+    self.r_nan_fix(d, true)
+    self.r_vmem(true, 0, Q_FP, xo(d))
+}
+
+// x86 makes a new NaN (0 / 0, inf - inf, sqrt(-1)...) negative, ARM
+// positive: d16 = a NaN that came from no NaN (d17 the operand, and the
+// first one still at xmm d when `two`) gets the sign. The flags are kept
+// when they're the CPU's.
+fn Asm.r_nan_fix(mut self, int d, bool two) {
+    live := self.fk == RK_NATIVE or self.fk == RK_NATADD or self.fk == RK_VFP
+    if live {
+        self.r_w(0xE10F2000)
+    }
+    skip := self.label()
+    self.r_w(0xEEF40B60)
+    self.r_w(0xEEF1FA10)
+    self.r_b(QC_VC, skip)
+    self.r_w(0xEEF41B61)
+    self.r_w(0xEEF1FA10)
+    self.r_b(QC_VS, skip)
+    if two {
+        self.r_vmem(false, 2, Q_FP, xo(d))
+        self.r_w(0xEEF42B62)
+        self.r_w(0xEEF1FA10)
+        self.r_b(QC_VS, skip)
+    }
+    self.r_w(0xEEF10B60)
+    self.labels[skip] = self.pos()
+    if live {
+        self.r_w(0xE128F002)
+    }
+}
+
+fn Asm.r_sd_m(mut self, int.long op, int d, Mem m) {
+    a := self.r_addr(m)
+    self.r_vmem(false, 1, a.base, a.off)
+    self.r_vmem(false, 0, Q_FP, xo(d))
+    self.r_w(op)
+    self.r_nan_fix(d, true)
+    self.r_vmem(true, 0, Q_FP, xo(d))
+}
+
+fn Asm.r_addsd(mut self, int d, int s) {
+    self.r_sd(0xEE700BA1, d, s)
+}
+
+fn Asm.r_subsd(mut self, int d, int s) {
+    self.r_sd(0xEE700BE1, d, s)
+}
+
+fn Asm.r_mulsd(mut self, int d, int s) {
+    self.r_sd(0xEE600BA1, d, s)
+}
+
+fn Asm.r_divsd(mut self, int d, int s) {
+    self.r_sd(0xEEC00BA1, d, s)
+}
+
+fn Asm.r_addsd_m(mut self, int d, Mem m) {
+    self.r_sd_m(0xEE700BA1, d, m)
+}
+
+fn Asm.r_subsd_m(mut self, int d, Mem m) {
+    self.r_sd_m(0xEE700BE1, d, m)
+}
+
+fn Asm.r_mulsd_m(mut self, int d, Mem m) {
+    self.r_sd_m(0xEE600BA1, d, m)
+}
+
+fn Asm.r_divsd_m(mut self, int d, Mem m) {
+    self.r_sd_m(0xEEC00BA1, d, m)
+}
+
+fn Asm.r_sqrtsd(mut self, int d, int s) {
+    self.r_vmem(false, 1, Q_FP, xo(s))
+    // vsqrt.f64 d16, d17
+    self.r_w(0xEEF10BE1)
+    self.r_nan_fix(d, false)
+    self.r_vmem(true, 0, Q_FP, xo(d))
+}
+
+fn Asm.r_vcmp(mut self) {
+    // vcmp.f64 d16, d17 ; vmrs APSR_nzcv, fpscr
+    self.r_w(0xEEF40B61)
+    self.r_w(0xEEF1FA10)
+    self.fk = RK_VFP
+}
+
+fn Asm.r_ucomisd(mut self, int a, int b) {
+    self.r_vmem(false, 0, Q_FP, xo(a))
+    self.r_vmem(false, 1, Q_FP, xo(b))
+    self.r_vcmp()
+}
+
+fn Asm.r_ucomisd_m(mut self, int a, Mem m) {
+    am := self.r_addr(m)
+    self.r_vmem(false, 1, am.base, am.off)
+    self.r_vmem(false, 0, Q_FP, xo(a))
+    self.r_vcmp()
+}
+
+fn Asm.r_movsd_load(mut self, int x, Mem m) {
+    a := self.r_addr(m)
+    self.r_copyw(Q_FP, xo(x), a.base, a.off, 2)
+    self.r_zero_hi(x)
+}
+
+fn Asm.r_movsd_store(mut self, Mem m, int x) {
+    a := self.r_addr(m)
+    self.r_copyw(a.base, a.off, Q_FP, xo(x), 2)
+}
+
+fn Asm.r_movupd_load(mut self, int x, Mem m) {
+    a := self.r_addr(m)
+    self.r_copyw(Q_FP, xo(x), a.base, a.off, 4)
+}
+
+fn Asm.r_movupd_store(mut self, Mem m, int x) {
+    a := self.r_addr(m)
+    self.r_copyw(a.base, a.off, Q_FP, xo(x), 4)
+}
+
+fn Asm.r_movdqu_load(mut self, int x, Mem m) {
+    self.r_movupd_load(x, m)
+}
+
+fn Asm.r_movdqu_store(mut self, Mem m, int x) {
+    self.r_movupd_store(m, x)
+}
+
+fn Asm.r_movaps(mut self, int d, int s) {
+    if d != s {
+        self.r_copyw(Q_FP, xo(d), Q_FP, xo(s), 4)
+    }
+}
+
+fn Asm.r_xor128(mut self, int d, int s) {
+    for k in 0..4 {
+        if d == s {
+            self.r_movi(Q_R0, 0)
+        } else {
+            self.r_ldr(Q_R0, Q_FP, xo(d) + 4 * k)
+            self.r_ldr(Q_R1, Q_FP, xo(s) + 4 * k)
+            self.r_dp(DP_EOR, false, Q_R0, Q_R0, Q_R1)
+        }
+        self.r_str(Q_R0, Q_FP, xo(d) + 4 * k)
+    }
+}
+
+fn Asm.r_xorps(mut self, int d, int s) {
+    self.r_xor128(d, s)
+}
+
+fn Asm.r_pxor(mut self, int d, int s) {
+    self.r_xor128(d, s)
+}
+
+// int64 -> double: hi * 2^32 + lo (one rounding)
+fn Asm.r_cvtsi2sd(mut self, int x, int r) {
+    self.r_get(Q_R0, Q_R1, r)
+    self.r_i642d()
+    self.r_vmem(true, 0, Q_FP, xo(x))
+}
+
+// double -> int64, truncating
+fn Asm.r_cvttsd2si(mut self, int r, int x) {
+    self.r_clob()
+    self.r_vmem(false, 0, Q_FP, xo(x))
+    self.r_d2i64()
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+// double -> int64, rounded to nearest (ties to even)
+fn Asm.r_cvtsd2si(mut self, int r, int x) {
+    self.r_clob()
+    self.r_vmem(false, 0, Q_FP, xo(x))
+    self.r_rint(16, 16)
+    self.r_d2i64()
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+// packed doubles: op 0x58 add, 0x59 mul, 0x5C sub, 0x5E div, 0x14
+// unpcklpd, 0x15 unpckhpd, 0x54 and, 0x56 or, 0x57 xor
+fn Asm.r_pd(mut self, int op, int d, int s) {
+    if op == 0x58 or op == 0x59 or op == 0x5C or op == 0x5E {
+        k := 0
+        if op == 0x59 {
+            k = 1
+        } else if op == 0x5C {
+            k = 4
+        } else if op == 0x5E {
+            k = 6
+        }
+        for h in 0..2 {
+            self.r_vmem(false, 0, Q_FP, xo(d) + 8 * h)
+            self.r_vmem(false, 1, Q_FP, xo(s) + 8 * h)
+            self.r_vop(k, 16, 16, 17)
+            self.r_vmem(true, 0, Q_FP, xo(d) + 8 * h)
+        }
+    } else if op == 0x14 {
+        self.r_copyw(Q_FP, xo(d) + 8, Q_FP, xo(s), 2)
+    } else if op == 0x15 {
+        self.r_ldr(Q_R0, Q_FP, xo(d) + 8)
+        self.r_ldr(Q_R1, Q_FP, xo(d) + 12)
+        self.r_ldr(Q_R2, Q_FP, xo(s) + 8)
+        self.r_ldr(Q_R3, Q_FP, xo(s) + 12)
+        self.r_str(Q_R0, Q_FP, xo(d))
+        self.r_str(Q_R1, Q_FP, xo(d) + 4)
+        self.r_str(Q_R2, Q_FP, xo(d) + 8)
+        self.r_str(Q_R3, Q_FP, xo(d) + 12)
+    } else if op == 0x54 or op == 0x56 or op == 0x57 {
+        dp := DP_AND
+        if op == 0x56 {
+            dp = DP_ORR
+        } else if op == 0x57 {
+            dp = DP_EOR
+        }
+        for k in 0..4 {
+            self.r_ldr(Q_R0, Q_FP, xo(d) + 4 * k)
+            self.r_ldr(Q_R1, Q_FP, xo(s) + 4 * k)
+            self.r_dp(dp, false, Q_R0, Q_R0, Q_R1)
+            self.r_str(Q_R0, Q_FP, xo(d) + 4 * k)
+        }
+    } else {
+        self.r_bad("packed double op {op}")
+    }
+}
+
+fn Asm.r_load_fs0(mut self, int r) {
+    self.r_ldr(Q_R2, Q_FP, RF_FS)
+    self.r_ldr(Q_R0, Q_R2, 0)
+    self.r_ldr(Q_R1, Q_R2, 4)
+    self.r_set(r, Q_R0, Q_R1)
+}
+
+// no user-mode cycle counter: a per-thread counter that keeps growing
+fn Asm.r_rdtsc(mut self) {
+    self.r_ldr(Q_R0, Q_FP, RF_T2)
+    self.r_ldr(Q_R1, Q_FP, RF_T2 + 4)
+    self.r_movi(Q_R2, 0x9E3779B9)
+    self.r_dp(DP_ADD, false, Q_R0, Q_R0, Q_R2)
+    self.r_dp(DP_EOR, false, Q_R0, Q_R0, Q_SP)
+    self.r_dpi(DP_ADD, false, Q_R1, Q_R1, 1)
+    self.r_str(Q_R0, Q_FP, RF_T2)
+    self.r_str(Q_R1, Q_FP, RF_T2 + 4)
+    self.r_set32(R_RAX, Q_R0)
+    self.r_set32(R_RDX, Q_R1)
+}
+
+// ---------- SIMD (NEON on q8/q9, the xmm copies in the block) ----------
+
+// q8 = q8 <op> q9, d = d op s
+fn Asm.r_q(mut self, int.long op, int d, int s) {
+    self.r_addi(Q_IP, Q_FP, int.long(xo(d)))
+    // vld1.8 {q8}, [r12]
+    self.r_w(0xF46C0A0F)
+    self.r_addi(Q_IP, Q_FP, int.long(xo(s)))
+    // vld1.8 {q9}, [r12]
+    self.r_w(0xF46C2A0F)
+    self.r_w(op)
+    self.r_addi(Q_IP, Q_FP, int.long(xo(d)))
+    // vst1.8 {q8}, [r12]
+    self.r_w(0xF44C0A0F)
+}
+
+fn Asm.r_pcmpeqb(mut self, int d, int s) {
+    self.r_q(0xF34008F2, d, s)
+}
+
+fn Asm.r_pcmpeqd(mut self, int d, int s) {
+    self.r_q(0xF36008F2, d, s)
+}
+
+fn Asm.r_pand(mut self, int d, int s) {
+    self.r_q(0xF24001F2, d, s)
+}
+
+fn Asm.r_pcmpgtb(mut self, int d, int s) {
+    self.r_q(0xF24003E2, d, s)
+}
+
+fn Asm.r_psubb(mut self, int d, int s) {
+    self.r_q(0xF34008E2, d, s)
+}
+
+fn Asm.r_paddq(mut self, int d, int s) {
+    self.r_q(0xF27008E2, d, s)
+}
+
+fn Asm.r_psadbw(mut self, int d, int s) {
+    // vabd.u8 q8, q8, q9, then the pairwise widening adds
+    self.r_addi(Q_IP, Q_FP, int.long(xo(d)))
+    self.r_w(0xF46C0A0F)
+    self.r_addi(Q_IP, Q_FP, int.long(xo(s)))
+    self.r_w(0xF46C2A0F)
+    self.r_w(0xF34007E2)
+    self.r_w(0xF3F002E0)
+    self.r_w(0xF3F402E0)
+    self.r_w(0xF3F802E0)
+    self.r_addi(Q_IP, Q_FP, int.long(xo(d)))
+    self.r_w(0xF44C0A0F)
+}
+
+fn Asm.r_pmovmskb(mut self, int r, int x) {
+    self.r_movi(Q_R4, 0)
+    self.r_movi(Q_R2, 0x01010101)
+    self.r_movi(Q_R3, 0x01020408)
+    for k in 0..4 {
+        self.r_ldr(Q_R0, Q_FP, xo(x) + 4 * k)
+        self.r_dps(DP_AND, false, Q_R0, Q_R2, Q_R0, SH_LSR, 7)
+        // mul r0, r0, r3
+        self.r_w(0xE0000390)
+        self.r_dps(DP_MOV, false, Q_R0, 0, Q_R0, SH_LSR, 24)
+        self.r_dpi(DP_AND, false, Q_R0, Q_R0, 15)
+        self.r_dps(DP_ORR, false, Q_R4, Q_R4, Q_R0, SH_LSL, 4 * k)
+    }
+    self.r_set32(r, Q_R4)
+}
+
+fn Asm.r_splat_byte(mut self, int x) {
+    self.r_ldrb(Q_R0, Q_FP, xo(x))
+    self.r_dps(DP_ORR, false, Q_R0, Q_R0, Q_R0, SH_LSL, 8)
+    self.r_dps(DP_ORR, false, Q_R0, Q_R0, Q_R0, SH_LSL, 16)
+    for k in 0..4 {
+        self.r_str(Q_R0, Q_FP, xo(x) + 4 * k)
+    }
+}
+
+fn Asm.r_pshufd(mut self, int d, int s, int imm) {
+    for k in 0..4 {
+        self.r_ldr(k, Q_FP, xo(s) + 4 * ((imm >> (2 * k)) & 3))
+    }
+    for k in 0..4 {
+        self.r_str(k, Q_FP, xo(d) + 4 * k)
+    }
+}
+
+fn Asm.r_movddup(mut self, int d, int s) {
+    self.r_ldr(Q_R0, Q_FP, xo(s))
+    self.r_ldr(Q_R1, Q_FP, xo(s) + 4)
+    for k in 0..2 {
+        self.r_str(Q_R0, Q_FP, xo(d) + 8 * k)
+        self.r_str(Q_R1, Q_FP, xo(d) + 8 * k + 4)
+    }
+}
+
+fn Asm.r_movddup_m(mut self, int d, Mem m) {
+    a := self.r_addr(m)
+    self.r_ldr(Q_R0, a.base, a.off)
+    self.r_ldr(Q_R1, a.base, a.off + 4)
+    for k in 0..2 {
+        self.r_str(Q_R0, Q_FP, xo(d) + 8 * k)
+        self.r_str(Q_R1, Q_FP, xo(d) + 8 * k + 4)
+    }
+}
+
+// two elements of w bytes from m, each widened to 64 bits
+fn Asm.r_pmov_x(mut self, int x, Mem m, int w, bool signed) {
+    a := self.r_addr(m)
+    for k in 0..2 {
+        o := a.off + w * k
+        if w == 1 {
+            if signed {
+                self.r_mem8(0xE15000D0, Q_R0, a.base, o)
+            } else {
+                self.r_ldrb(Q_R0, a.base, o)
+            }
+        } else if w == 2 {
+            if signed {
+                self.r_mem8(0xE15000F0, Q_R0, a.base, o)
+            } else {
+                self.r_ldrh(Q_R0, a.base, o)
+            }
+        } else {
+            self.r_ldr(Q_R0, a.base, o)
+        }
+        if signed {
+            self.r_dps(DP_MOV, false, Q_R1, 0, Q_R0, SH_ASR, 31)
+        } else {
+            self.r_movi(Q_R1, 0)
+        }
+        self.r_str(Q_R0, Q_FP, xo(x) + 8 * k)
+        self.r_str(Q_R1, Q_FP, xo(x) + 8 * k + 4)
+    }
+}
+
+// repne scasb (cmp: false) / repe cmpsb (cmp: true); ZF as x86 leaves it
+fn Asm.r_rep_scan(mut self, bool cmp) {
+    self.r_clob()
+    self.r_get(Q_R0, -1, R_RDI)
+    self.r_get(Q_R1, Q_R4, R_RCX)
+    if cmp {
+        self.r_get(Q_R6, -1, R_RSI)
+    } else {
+        self.r_get(Q_R3, -1, R_RAX)
+        self.r_dpi(DP_AND, false, Q_R3, Q_R3, 255)
+    }
+    done := self.label()
+    self.r_dp(DP_ORR, true, Q_R5, Q_R1, Q_R4)
+    self.r_b(QC_EQ, done)
+    top := self.here()
+    // ldrb r2, [r0], #1
+    self.r_w(0xE4D02001)
+    if cmp {
+        // ldrb r3, [r6], #1 ; cmp r3, r2 ([rsi] - [rdi])
+        self.r_w(0xE4D63001)
+    }
+    self.r_dpi(DP_SUB, true, Q_R1, Q_R1, 1)
+    self.r_dpi(DP_SBC, false, Q_R4, Q_R4, 0)
+    if cmp {
+        self.r_dp(DP_CMP, true, 0, Q_R3, Q_R2)
+        self.r_b(QC_NE, done)
+    } else {
+        self.r_dp(DP_CMP, true, 0, Q_R2, Q_R3)
+        self.r_b(QC_EQ, done)
+    }
+    self.r_dp(DP_ORR, true, Q_R5, Q_R1, Q_R4)
+    self.r_b(QC_NE, top)
+    if cmp {
+        self.r_dp(DP_CMP, true, 0, Q_R3, Q_R2)
+    } else {
+        self.r_dp(DP_CMP, true, 0, Q_R2, Q_R3)
+    }
+    self.bind(done)
+    self.r_set32(R_RDI, Q_R0)
+    self.r_set(R_RCX, Q_R1, Q_R4)
+    if cmp {
+        self.r_set32(R_RSI, Q_R6)
+    }
+    self.fk = RK_NATIVE
+}
+
+fn Asm.r_repne_scasb(mut self) {
+    self.r_rep_scan(false)
+}
+
+fn Asm.r_repe_cmpsb(mut self) {
+    self.r_rep_scan(true)
+}
+

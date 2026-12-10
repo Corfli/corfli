@@ -1,0 +1,841 @@
+include gen.cfl
+// Threads: `t := thread work(a, b)` runs work on another core at once;
+// `await t` waits for it to end and gives back what it returned.
+//
+// A thread gets copies of its arguments and its function can't touch the
+// program's globals (the checker sees to that), so threads share nothing
+// that changes: no locks needed, no data races. Each thread has a block of
+// its own for the allocator's free lists and arena and for random()'s
+// state, so threads don't wait on each other to allocate:
+//
+//   0 a pointer to the block itself   8 arena: next free byte
+//   16 arena: its end                 24 random(): state, 32 seeded
+//   40 spare memory: threads it awaited, with what they had left
+//   48 the free lists, 64 of them (one per size class)
+//   560 each free list's last block (valid while the list isn't empty), so
+//   a whole list moves to another thread in a few instructions
+//   1072 per free list: 1 if this thread took a block from it since it last
+//   started a thread
+//   1584 Windows: its timer for wait (0 until it first waits)
+//
+// A thread's memory outlives it: whoever awaits it keeps what it freed and
+// its arena as spare memory, hands that to the next thread it starts, and
+// uses it itself before asking the OS for more. A thread that starts
+// another also hands over the free lists it hasn't taken from since it last
+// started one: blocks it only frees (results of earlier threads it threw
+// away) go back into circulation, and the ones it reuses (say, for copies
+// of the next threads' arguments) stay. So a loop that starts and awaits
+// threads runs in the same memory over and over.
+//
+// Linux points fs at the block (arch_prctl for the main thread, clone's
+// CLONE_SETTLS for the others), so fs:[0] finds it; Windows keeps it in a
+// TLS slot, read straight from the thread's own system block.
+//
+// Programs without threads keep all this in plain memory, as before.
+
+
+const TH_SELF := 0
+const TH_CUR := 8
+const TH_END := 16
+const TH_RAND := 24
+const TH_SPARE := 40
+const TH_HEADS := 48
+const TH_TAILS := TH_HEADS + 64 * 8
+const TH_USED := TH_TAILS + 64 * 8
+// Windows: the thread's waitable timer for wait (made when first needed,
+// kept with the block)
+const TH_TIMER := TH_USED + 64 * 8
+// Windows: where the arena's reserved pages end (END is where the ones
+// committed so far do)
+const TH_LIMIT := TH_TIMER + 8
+// The innermost `try`'s record (0: none), then the last caught error:
+// its length and 256 bytes of text (see Gen::try_state)
+const TH_TRY := TH_LIMIT + 8
+const TH_SIZE := TH_TRY + 272
+
+// A thread (its handle) is a heap block:
+//   0 the function (once it has ended: the next spare)
+//   8 stack argument words
+//   16 what frees its arguments and an unread result (Rt::ThreadFree of
+//      its function, or 0)
+//   24 (unused)        32 Linux: the thread id (0 once it has ended);
+//                         Windows: the thread's handle
+//   40 its stack (Linux; kept for the next thread)   48, 56 what it gave back
+//   64 its own block (above), then the six register arguments, then the
+//   stack arguments
+const TH_T_FN := 0
+const TH_T_N := 8
+const TH_T_FREE := 16
+const TH_T_ID := 32
+const TH_T_STACK := 40
+const TH_T_R0 := 48
+const TH_T_R1 := 56
+const TH_T_BLOCK := 64
+const TH_T_ARGS := TH_T_BLOCK + TH_SIZE
+const TH_T_STK := TH_T_ARGS + 48
+
+// Each thread's stack: address space, used only as far as it's touched
+// (like the program's own 8 MB), with a no-access gap below it.
+const TH_STACK := 8 << 20
+// 32-bit x86 (see TK_STACK32)
+const TH_STACK32 := 2 << 20
+
+fn Gen.th_stack(self) -> int {
+    if self.a.m32 or self.a.arm32 {
+        return TH_STACK32
+    }
+    return TH_STACK
+}
+const TH_GUARD := 64 << 10
+
+// Whether the program starts any thread.
+// r = the running thread's block (only for programs with threads).
+fn Gen.thread_block(mut self, int r) {
+    if self.os == OS_LINUX {
+        self.a.load_fs0(r)
+    } else if self.os == OS_WINDOWS {
+            idx := self.bss("tls_index", 8)
+            self.a.load32(r, idx)
+            self.a.load_gs_slot(r, r)
+    }
+}
+
+// Program start: the program's own thread gets its block.
+fn Gen.thread_main(mut self) {
+    main := self.bss("main_block", TH_SIZE)
+    self.a.lea(R_RAX, main)
+    self.a.store(main, R_RAX)
+    if self.os == OS_LINUX {
+            // arch_prctl(ARCH_SET_FS, block)
+            self.a.mov(R_RSI, R_RAX)
+            self.a.movi(R_RDI, 0x1002)
+            self.sys(158)
+    } else if self.os == OS_WINDOWS {
+            // a TLS slot; one of the first 64, which the thread's own
+            // system block holds (a fresh program gets one of those)
+            idx := self.bss("tls_index", 8)
+            self.win_call("TlsAlloc", [])
+            self.a.store(idx, R_RAX)
+            self.a.alui32(ALU_CMP, R_RAX, 64)
+            ok := self.a.label()
+            self.a.jcc(CC_B, ok)
+            self.panic_here("can't set up threads (no TLS slot)")
+            self.a.bind(ok)
+            self.a.mov(R_RCX, R_RAX)
+            main := self.bss("main_block", TH_SIZE)
+            self.a.lea(R_RDX, main)
+            self.win_call("TlsSetValue", [])
+    }
+}
+
+fn Gen.emit_thread_rt(mut self, int.long r) {
+    if rt_kind(r) == RT_THREADSTART {
+        self.rt_thread_start()
+    } else if rt_kind(r) == RT_THREADENTRY {
+            // Windows: where a new system thread starts, rcx = its first
+            // thread. It stays: after each one it parks (see pool_park)
+            // and runs the next one it's given, on the same stack.
+            // r15 = its place on the pool: [0] the next parked one, [8]
+            // its wake-up event, [16] the thread it's given
+            job := self.a.label()
+            exit_l := self.a.label()
+            self.a.mov(R_RBX, R_RCX)
+            if self.overflow.len != 0 {
+                self.stack_guarantee()
+            }
+            self.a.alui(ALU_SUB, R_RSP, 40)
+            self.a.mov(R_R15, R_RSP)
+            self.a.movi(R_RCX, 0)
+            self.a.movi(R_RDX, 0)
+            self.a.movi(R_R8, 0)
+            self.a.movi(R_R9, 0)
+            self.win_call("CreateEventW", [])
+            self.a.store(mm(R_R15, 8), R_RAX)
+            self.a.bind(job)
+            self.a.mov(R_RSP, R_R15)
+            idx := self.bss("tls_index", 8)
+            self.a.load32(R_RCX, idx)
+            self.a.lea(R_RDX, mm(R_RBX, TH_T_BLOCK))
+            self.win_call("TlsSetValue", [])
+            // a program that waits: the timer for wait now (its first
+            // use can take milliseconds), unless the block has one
+            if self.uses_kind(RT_WAITMS) or self.uses_kind(RT_WAITMSF) or self.uses_kind(RT_WAITNS) {
+                have := self.a.label()
+                self.a.alui_m(ALU_CMP, mm(R_RBX, TH_T_BLOCK + TH_TIMER), 0)
+                self.a.jcc(CC_NE, have)
+                self.new_timer()
+                self.a.store(mm(R_RBX, TH_T_BLOCK + TH_TIMER), R_RAX)
+                self.a.bind(have)
+            }
+            self.thread_run()
+            // finished: whoever awaits it goes on (it's not this one's
+            // to touch after this)
+            self.a.load(R_RCX, mm(R_RBX, TH_T_ID))
+            self.win_call("SetEvent", [])
+            // parked on the pool until it's given the next one
+            self.a.load(R_RAX, mm(R_R15, 8))
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, exit_l)
+            top := self.bss("pool_top", 8)
+            self.pool_lock()
+            self.a.load(R_RAX, top)
+            self.a.store(mm(R_R15, 0), R_RAX)
+            self.a.store(top, R_R15)
+            self.pool_unlock()
+            self.a.load(R_RCX, mm(R_R15, 8))
+            self.a.movi(R_RDX, -1)
+            self.win_call("WaitForSingleObject", [])
+            self.a.load(R_RBX, mm(R_R15, 16))
+            self.a.jmp(job)
+            self.a.bind(exit_l)
+            self.a.movi(R_RCX, 0)
+            self.win_call("ExitThread", [])
+    } else if rt_kind(r) == RT_THREADJOIN {
+        self.rt_thread_join()
+    } else if rt_kind(r) == RT_THREADADOPT {
+        self.rt_thread_adopt()
+    } else if rt_kind(r) == RT_THREADDONE {
+            // rdi = thread or 0 (already awaited) -> rax = finished?
+            done := self.a.label()
+            self.a.movi(R_RAX, 1)
+            self.a.test(R_RDI, R_RDI)
+            self.a.jcc(CC_E, done)
+            if self.os == OS_LINUX {
+                self.a.load32(R_RCX, mm(R_RDI, TH_T_ID))
+                // (what it gave back is read after this)
+                self.a.fence()
+            } else if self.os == OS_WINDOWS {
+                    self.a.load(R_RCX, mm(R_RDI, TH_T_ID))
+                    self.a.movi(R_RDX, 0)
+                    self.win_call("WaitForSingleObject", [])
+                    self.a.mov(R_RCX, R_RAX)
+            }
+            self.a.movi(R_RAX, 0)
+            self.a.test32(R_RCX, R_RCX)
+            self.a.setcc(CC_E, R_RAX)
+            self.a.bind(done)
+            self.a.ret()
+    } else if rt_kind(r) == RT_THREADDROP {
+            // rdi = thread or 0: waits for it to end, and frees what it
+            // gave back
+            none := self.a.label()
+            kept := self.a.label()
+            self.a.test(R_RDI, R_RDI)
+            self.a.jcc(CC_E, none)
+            self.a.push(R_RBX)
+            self.a.load(R_RBX, mm(R_RDI, TH_T_FREE))
+            self.call_rt(rt(RT_THREADJOIN))
+            self.a.test(R_RBX, R_RBX)
+            self.a.jcc(CC_E, kept)
+            self.a.mov(R_RDI, R_RAX)
+            self.a.movi(R_RSI, 1)
+            self.a.call_r(R_RBX)
+            self.a.bind(kept)
+            self.a.pop(R_RBX)
+            self.a.bind(none)
+            self.a.ret()
+    } else if rt_kind(r) == RT_THREADLISTDROP {
+            // rdi = a list of threads: waits for each, drops what it
+            // gave back, frees the list
+            self.a.push(R_RBX)
+            self.a.push(R_R12)
+            self.a.push(R_R13)
+            self.a.mov(R_RBX, R_RDI)
+            self.a.load(R_R12, mm(R_RBX, LS_LEN))
+            self.a.movi(R_R13, 0)
+            top := self.a.here()
+            done := self.a.label()
+            self.a.alu(ALU_CMP, R_R13, R_R12)
+            self.a.jcc(CC_AE, done)
+            self.a.load(R_RDI, mmi(R_RBX, R_R13, 8, LS_ITEMS))
+            self.call_rt(rt(RT_THREADDROP))
+            self.a.inc(R_R13)
+            self.a.jmp(top)
+            self.a.bind(done)
+            self.a.mov(R_RDI, R_RBX)
+            self.call_rt(rt(RT_FREE))
+            for r in [R_R13, R_R12, R_RBX] {
+                self.a.pop(r)
+            }
+            self.a.ret()
+    } else if rt_kind(r) == RT_THREADAWAITALL {
+        size := rt_a(r)
+            // rdi = a list of threads -> rax = a list of what each gave
+            // back, in order (items `size` bytes); frees the threads' list
+            for r in [R_RBX, R_R12, R_R13, R_R14] {
+                self.a.push(r)
+            }
+            self.a.mov(R_RBX, R_RDI)
+            self.a.load(R_R12, mm(R_RBX, LS_LEN))
+            self.a.mov(R_RDI, R_R12)
+            self.a.movi(R_RSI, size)
+            self.call_rt(rt(RT_LISTNEW))
+            self.a.mov(R_R14, R_RAX)
+            self.a.movi(R_R13, 0)
+            top := self.a.here()
+            done := self.a.label()
+            self.a.alu(ALU_CMP, R_R13, R_R12)
+            self.a.jcc(CC_AE, done)
+            self.a.load(R_RDI, mmi(R_RBX, R_R13, 8, LS_ITEMS))
+            self.call_rt(rt(RT_THREADJOIN))
+            if size == 16 {
+                    self.a.mov(R_RCX, R_R13)
+                    self.a.shl_i(R_RCX, 4)
+                    self.a.store(mmi(R_R14, R_RCX, 1, LS_ITEMS), R_RAX)
+                    self.a.store(mmi(R_R14, R_RCX, 1, LS_ITEMS + 8), R_RDX)
+            } else if size == 8 {
+                self.a.store(mmi(R_R14, R_R13, 8, LS_ITEMS), R_RAX)
+            } else if size == 4 {
+                self.a.store32(mmi(R_R14, R_R13, 4, LS_ITEMS), R_RAX)
+            } else if size == 2 {
+                self.a.store16(mmi(R_R14, R_R13, 2, LS_ITEMS), R_RAX)
+            } else {
+                self.a.store8(mmi(R_R14, R_R13, 1, LS_ITEMS), R_RAX)
+            }
+            self.a.inc(R_R13)
+            self.a.jmp(top)
+            self.a.bind(done)
+            self.a.mov(R_RDI, R_RBX)
+            self.call_rt(rt(RT_FREE))
+            self.a.mov(R_RAX, R_R14)
+            for r in [R_R14, R_R13, R_R12, R_RBX] {
+                self.a.pop(r)
+            }
+            self.a.ret()
+    } else if rt_kind(r) == RT_THREADFREE {
+        fid := rt_a(r)
+        stacked := rt_b(r) != 0
+            // rsi = 1: rdi = what a thread that ran this function gave
+            // back, which nobody will read: frees it.
+            // rsi = 0: rdi = the thread's argument words: frees its
+            // strings, lists and structs. Its words are in order (a
+            // string: pointer, length), or if `stacked`, were pushed in
+            // order (length, pointer) and so lie after the 6 register
+            // words backwards.
+            ret := self.prog.funcs[fid].ret
+            args := self.a.label()
+            self.a.test(R_RSI, R_RSI)
+            self.a.jcc(CC_E, args)
+            if ret == T_STR or ty_is_list(ret) or ty_is_struct(ret) {
+                self.drop_rdi(ret)
+            }
+            self.a.ret()
+            self.a.bind(args)
+            self.a.push(R_RBX)
+            self.a.mov(R_RBX, R_RDI)
+            int[] params := [p.ty for p in self.prog.funcs[fid].params]
+            total := 0
+            for t in params {
+                total += ty_slots(t)
+            }
+            w := 0
+            // (a function that owns its parameters has freed them already)
+            gives := !self.prog.funcs[fid].owns_params
+            for t in params {
+                if (t == T_STR or ty_is_list(t) or ty_is_struct(t)) and gives {
+                    at := w
+                    if stacked {
+                        at = 6 + total - 1 - (w + ty_slots(t) - 1)
+                    }
+                    self.a.load(R_RDI, mm(R_RBX, 8 * at))
+                    self.drop_rdi(t)
+                }
+                w += ty_slots(t)
+            }
+            self.a.pop(R_RBX)
+            self.a.ret()
+    } else if rt_kind(r) == RT_CORES {
+            // -> rax = how many cores this program may run on (1 or more)
+            if self.os == OS_LINUX {
+                    // sched_getaffinity(0, 128, mask on the stack): count
+                    // its bits
+                    self.a.alui(ALU_SUB, R_RSP, 128)
+                    self.a.movi(R_RDI, 0)
+                    self.a.movi(R_RSI, 128)
+                    self.a.mov(R_RDX, R_RSP)
+                    self.sys(204)
+                    self.a.mov(R_R8, R_RAX)
+                    self.a.shr_i(R_R8, 3)
+                    self.a.movi(R_RAX, 0)
+                    none := self.a.label()
+                    self.a.test(R_R8, R_R8)
+                    self.a.jcc(CC_LE, none)
+                    word := self.a.here()
+                    self.a.dec(R_R8)
+                    self.a.load(R_RCX, mmi(R_RSP, R_R8, 8, 0))
+                    bits := self.a.here()
+                    next := self.a.label()
+                    self.a.test(R_RCX, R_RCX)
+                    self.a.jcc(CC_E, next)
+                    self.a.lea(R_RDX, mm(R_RCX, -1))
+                    self.a.alu(ALU_AND, R_RCX, R_RDX)
+                    self.a.inc(R_RAX)
+                    self.a.jmp(bits)
+                    self.a.bind(next)
+                    self.a.test(R_R8, R_R8)
+                    self.a.jcc(CC_NE, word)
+                    self.a.bind(none)
+                    self.a.alui(ALU_ADD, R_RSP, 128)
+            } else if self.os == OS_WINDOWS {
+                    // GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)
+                    self.a.movi(R_RCX, 0xFFFF)
+                    self.win_call("GetActiveProcessorCount", [])
+                    self.a.mov32(R_RAX, R_RAX)
+            }
+            some := self.a.label()
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_NE, some)
+            self.a.inc(R_RAX)
+            self.a.bind(some)
+            self.a.ret()
+    } else {
+        
+    }
+}
+
+fn Gen.rt_thread_start(mut self) {
+    // rax = function, r11 = stack argument words (| flags << 32, for
+    // tasks; unused here), r10 =
+    // the routine that frees its arguments (or 0), arguments where a
+    // call to the function has them -> rax = the new thread, running
+    for r in [R_RBX, R_R12, R_R13] {
+        self.a.push(r)
+    }
+    regs := [R_RDI, R_RSI, R_RDX, R_RCX, R_R8, R_R9]
+    for r in regs {
+        self.a.push(r)
+    }
+    self.a.mov(R_RBX, R_RAX)
+    self.a.mov(R_R12, R_R11)
+    self.a.mov(R_R13, R_R10)
+    // the thread: this thread's first spare memory if it's big enough
+    // (block and all), else a new heap block
+    alloc := self.a.label()
+    have := self.a.label()
+    ready := self.a.label()
+    self.a.mov32(R_RDI, R_R12)
+    self.a.shl_i(R_RDI, 3)
+    self.a.alui(ALU_ADD, R_RDI, TH_T_STK)
+    self.thread_block(R_R11)
+    self.a.load(R_RSI, mm(R_R11, TH_SPARE))
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_E, alloc)
+    self.a.load(R_RCX, mm(R_RSI, -8))
+    self.a.shr_i(R_RCX, 8)
+    self.a.alui(ALU_SUB, R_RCX, 8)
+    self.a.alu(ALU_CMP, R_RCX, R_RDI)
+    self.a.jcc(CC_B, alloc)
+    self.a.load(R_RAX, mm(R_RSI, TH_T_FN))
+    self.a.store(mm(R_R11, TH_SPARE), R_RAX)
+    self.a.mov(R_RAX, R_RSI)
+    self.a.movi(R_R10, 1)
+    self.a.jmp(have)
+    self.a.bind(alloc)
+    self.call_rt(rt(RT_ALLOC))
+    if self.os == OS_WINDOWS {
+        self.a.store_imm(mm(R_RAX, TH_T_ID), 0)
+    }
+    self.a.movi(R_R10, 0)
+    self.a.bind(have)
+    self.a.store(mm(R_RAX, TH_T_FN), R_RBX)
+    self.a.mov32(R_RCX, R_R12)
+    self.a.store(mm(R_RAX, TH_T_N), R_RCX)
+    self.a.store(mm(R_RAX, TH_T_FREE), R_R13)
+    k := regs.len - 1
+    while k >= 0 {
+        r := regs[k]
+        self.a.pop(r)
+        self.a.store(mm(R_RAX, TH_T_ARGS + 8 * k), r)
+        k -= 1
+    }
+    // stack arguments: past the 3 saved registers and the return address
+    self.a.mov32(R_RCX, R_R12)
+    self.a.shl_i(R_RCX, 3)
+    self.a.lea(R_RSI, mm(R_RSP, 32))
+    self.a.lea(R_RDI, mm(R_RAX, TH_T_STK))
+    self.a.rep_movsb()
+    self.a.mov(R_RBX, R_RAX)
+    self.a.test(R_R10, R_R10)
+    self.a.jcc(CC_NE, ready)
+    // a new block: a copy of the first spare (too small to be the
+    // thread itself), or nothing
+    empty := self.a.label()
+    self.thread_block(R_R11)
+    self.a.load(R_RSI, mm(R_R11, TH_SPARE))
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_E, empty)
+    self.a.load(R_RAX, mm(R_RSI, TH_T_FN))
+    self.a.store(mm(R_R11, TH_SPARE), R_RAX)
+    // (and on Linux its stack, on Windows its "finished" event)
+    self.a.load(R_RAX, mm(R_RSI, TH_T_STACK))
+    self.a.store(mm(R_RBX, TH_T_STACK), R_RAX)
+    if self.os == OS_WINDOWS {
+        self.a.load(R_RAX, mm(R_RSI, TH_T_ID))
+        self.a.store(mm(R_RBX, TH_T_ID), R_RAX)
+    }
+    self.a.push(R_RSI)
+    self.a.alui(ALU_ADD, R_RSI, TH_T_BLOCK)
+    self.a.lea(R_RDI, mm(R_RBX, TH_T_BLOCK))
+    self.a.movi(R_RCX, TH_SIZE)
+    self.a.rep_movsb()
+    self.a.pop(R_RDI)
+    self.call_rt(rt(RT_FREE))
+    self.a.jmp(ready)
+    self.a.bind(empty)
+    self.a.lea(R_RDI, mm(R_RBX, TH_T_BLOCK))
+    self.a.movi(R_RAX, 0)
+    self.a.movi(R_RCX, TH_SIZE)
+    self.a.rep_stosb()
+    self.a.store_imm(mm(R_RBX, TH_T_STACK), 0)
+    self.a.bind(ready)
+    self.a.lea(R_RAX, mm(R_RBX, TH_T_BLOCK))
+    self.a.store(mm(R_RBX, TH_T_BLOCK + TH_SELF), R_RAX)
+    self.a.store_imm(mm(R_RBX, TH_T_BLOCK + TH_RAND + 8), 0)
+    self.a.store_imm(mm(R_RBX, TH_T_BLOCK + TH_TRY), 0)
+    self.a.store_imm(mm(R_RBX, TH_T_BLOCK + TH_TRY + 8), 0)
+    self.a.store_imm(mm(R_RBX, TH_T_BLOCK + TH_SPARE), 0)
+    // it also gets the free lists this thread didn't take from since it
+    // last started one (and those marks start over)
+    self.thread_block(R_R11)
+    self.a.lea(R_RDI, mm(R_RBX, TH_T_BLOCK))
+    self.splice_lists(R_RDI, R_R11, true)
+    // random numbers of its own, that follow from this thread's (so a
+    // seed() before starting threads gives the same numbers each run)
+    if self.uses_kind(RT_RANDNEXT) or self.uses_kind(RT_RANDRANGE) or self.uses_kind(RT_RANDDOUBLE) or self.uses_kind(RT_RANDSEED) or self.uses_kind(RT_LISTSHUFFLE) {
+        self.call_rt(rt(RT_RANDNEXT))
+        self.a.store(mm(R_RBX, TH_T_BLOCK + TH_RAND), R_RAX)
+        self.a.store_imm(mm(R_RBX, TH_T_BLOCK + TH_RAND + 8), 1)
+    }
+    fail := self.a.label()
+    if self.os == OS_LINUX {
+            // a stack: the spare's, or mmap(0, size, read+write, private
+            // anonymous noreserve stack) with no access at the bottom
+            stack := self.a.label()
+            self.a.alui_m(ALU_CMP, mm(R_RBX, TH_T_STACK), 0)
+            self.a.jcc(CC_NE, stack)
+            self.a.movi(R_RDI, 0)
+            self.a.movi(R_RSI, (self.th_stack() + TH_GUARD))
+            self.a.movi(R_RDX, 3)
+            self.a.movi(R_R10, 0x24022)
+            self.a.movi(R_R8, -1)
+            self.a.movi(R_R9, 0)
+            self.sys(9)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_S, fail)
+            self.a.store(mm(R_RBX, TH_T_STACK), R_RAX)
+            self.a.mov(R_RDI, R_RAX)
+            self.a.movi(R_RSI, TH_GUARD)
+            self.a.movi(R_RDX, 0)
+            self.sys(10)
+            self.a.bind(stack)
+            // clone(VM FS FILES SIGHAND THREAD SYSVSEM SETTLS
+            // PARENT_SETTID CHILD_CLEARTID): the kernel writes the
+            // thread's id at T_ID now, and zeroes it (and wakes a
+            // futex there) when the thread has ended
+            self.a.load(R_RSI, mm(R_RBX, TH_T_STACK))
+            self.a.alui(ALU_ADD, R_RSI, self.th_stack() + TH_GUARD)
+            self.a.movi(R_RDI, 0x3D0F00)
+            self.a.lea(R_RDX, mm(R_RBX, TH_T_ID))
+            self.a.mov(R_R10, R_RDX)
+            self.a.lea(R_R8, mm(R_RBX, TH_T_BLOCK))
+            self.sys(56)
+            child := self.a.label()
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, child)
+            self.a.jcc(CC_S, fail)
+            self.a.mov(R_RAX, R_RBX)
+            for r in [R_R13, R_R12, R_RBX] {
+                self.a.pop(r)
+            }
+            self.a.ret()
+            // the new thread: rsp is the top of its stack, rbx the same
+            self.a.bind(child)
+            if self.overflow.len != 0 {
+                // this thread's own signal stack: the bottom of its
+                // stack, just over the guard (if it runs out, those
+                // last frames aren't needed any more)
+                self.a.alui(ALU_SUB, R_RSP, 24)
+                self.a.load(R_RAX, mm(R_RBX, TH_T_STACK))
+                self.a.alui(ALU_ADD, R_RAX, TH_GUARD)
+                self.a.store(mm(R_RSP, 0), R_RAX)
+                self.a.store_imm(mm(R_RSP, 8), 0)
+                self.a.movi(R_RAX, 32768)
+                self.a.store(mm(R_RSP, 16), R_RAX)
+                self.a.mov(R_RDI, R_RSP)
+                self.a.movi(R_RSI, 0)
+                self.sys(131)
+                self.a.alui(ALU_ADD, R_RSP, 24)
+            }
+            self.thread_run()
+            // what it gave back is there before the kernel says it ended
+            self.a.fence()
+            self.a.movi(R_RDI, 0)
+            self.sys(60)
+    } else if self.os == OS_WINDOWS {
+            // its "finished" event (manual reset; kept with its memory,
+            // so made once): await and .done wait on it
+            made := self.a.label()
+            had := self.a.label()
+            fresh := self.a.label()
+            out := self.a.label()
+            self.a.load(R_RCX, mm(R_RBX, TH_T_ID))
+            self.a.test(R_RCX, R_RCX)
+            self.a.jcc(CC_NE, had)
+            self.a.movi(R_RCX, 0)
+            self.a.movi(R_RDX, 1)
+            self.a.movi(R_R8, 0)
+            self.a.movi(R_R9, 0)
+            self.win_call("CreateEventW", [])
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, fail)
+            self.a.store(mm(R_RBX, TH_T_ID), R_RAX)
+            self.a.jmp(made)
+            self.a.bind(had)
+            self.win_call("ResetEvent", [])
+            self.a.bind(made)
+            // a system thread parked on the pool takes it, else a new one
+            top := self.bss("pool_top", 8)
+            self.pool_lock()
+            self.a.load(R_R12, top)
+            self.a.test(R_R12, R_R12)
+            self.a.jcc(CC_E, fresh)
+            self.a.load(R_RAX, mm(R_R12, 0))
+            self.a.store(top, R_RAX)
+            self.pool_unlock()
+            self.a.store(mm(R_R12, 16), R_RBX)
+            self.a.load(R_RCX, mm(R_R12, 8))
+            self.win_call("SetEvent", [])
+            self.a.jmp(out)
+            self.a.bind(fresh)
+            self.pool_unlock()
+            // CreateThread(0, STACK reserved, entry, thread, 0x10000, 0)
+            entry := self.rt_label(rt(RT_THREADENTRY))
+            self.a.movi(R_RCX, 0)
+            self.a.movi(R_RDX, self.th_stack())
+            self.a.lea(R_R8, rip_label(self.a.win_callback(entry)))
+            self.a.mov(R_R9, R_RBX)
+            self.a.movi(R_R10, 0x10000)
+            self.a.movi(R_R11, 0)
+            self.win_call("CreateThread", [R_R10, R_R11])
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, fail)
+            // (its handle isn't needed: the event says when it's done)
+            self.a.mov(R_RCX, R_RAX)
+            self.win_call("CloseHandle", [])
+            self.a.bind(out)
+            self.a.mov(R_RAX, R_RBX)
+            for r in [R_R13, R_R12, R_RBX] {
+                self.a.pop(r)
+            }
+            self.a.ret()
+    }
+    self.a.bind(fail)
+    self.panic_here("can't start a thread (out of memory, or too many threads)")
+}
+
+// Windows: the pool of parked system threads is this thread's alone
+// until pool_unlock (a spin lock: it's held for a few instructions).
+fn Gen.pool_lock(mut self) {
+    lock := self.bss("pool_lock", 8)
+    spin := self.a.label()
+    got := self.a.label()
+    self.a.bind(spin)
+    self.a.movi(R_RAX, 1)
+    self.a.xchg_m(R_RAX, lock)
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, got)
+    self.a.pause()
+    self.a.jmp(spin)
+    self.a.bind(got)
+}
+
+fn Gen.pool_unlock(mut self) {
+    lock := self.bss("pool_lock", 8)
+    self.a.fence()
+    self.a.store_imm(lock, 0)
+}
+
+// A new thread's work (rbx = the thread): call the function with its
+// arguments, keep what it gives back, free what it was given.
+fn Gen.thread_run(mut self) {
+    self.a.alui(ALU_AND, R_RSP, -16)
+    self.a.load(R_R12, mm(R_RBX, TH_T_N))
+    even := self.a.label()
+    self.a.test_i(R_R12, 1)
+    self.a.jcc(CC_E, even)
+    self.a.alui(ALU_SUB, R_RSP, 8)
+    self.a.bind(even)
+    self.a.mov(R_RCX, R_R12)
+    pushed := self.a.label()
+    self.a.test(R_RCX, R_RCX)
+    self.a.jcc(CC_E, pushed)
+    more := self.a.here()
+    self.a.load(R_RAX, mmi(R_RBX, R_RCX, 8, TH_T_STK - 8))
+    self.a.push(R_RAX)
+    self.a.dec(R_RCX)
+    self.a.jcc(CC_NE, more)
+    self.a.bind(pushed)
+    for k, r in [R_RDI, R_RSI, R_RDX, R_RCX, R_R8, R_R9] {
+        self.a.load(r, mm(R_RBX, TH_T_ARGS + 8 * k))
+    }
+    self.a.load(R_RAX, mm(R_RBX, TH_T_FN))
+    self.a.call_r(R_RAX)
+    self.a.store(mm(R_RBX, TH_T_R0), R_RAX)
+    self.a.store(mm(R_RBX, TH_T_R1), R_RDX)
+    none := self.a.label()
+    self.a.load(R_RAX, mm(R_RBX, TH_T_FREE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, none)
+    self.a.lea(R_RDI, mm(R_RBX, TH_T_ARGS))
+    self.a.movi(R_RSI, 0)
+    self.a.call_r(R_RAX)
+    self.a.bind(none)
+}
+
+fn Gen.rt_thread_join(mut self) {
+    // rdi = thread -> rax, rdx = what it gave back. Waits for it to end;
+    // then it's spare memory of this thread.
+    self.a.push(R_RBX)
+    self.a.mov(R_RBX, R_RDI)
+    if self.os == OS_LINUX {
+            // futex(T_ID, FUTEX_WAIT, id) until the kernel zeroes it
+            top := self.a.here()
+            ended := self.a.label()
+            self.a.load32(R_RDX, mm(R_RBX, TH_T_ID))
+            self.a.test32(R_RDX, R_RDX)
+            self.a.jcc(CC_E, ended)
+            self.a.lea(R_RDI, mm(R_RBX, TH_T_ID))
+            self.a.movi(R_RSI, 0)
+            self.a.movi(R_R10, 0)
+            self.sys(202)
+            self.a.jmp(top)
+            // (its stack stays, for the next thread)
+            self.a.bind(ended)
+            self.a.fence()
+    } else if self.os == OS_WINDOWS {
+            // (its event stays with its memory, for the next thread)
+            self.a.load(R_RCX, mm(R_RBX, TH_T_ID))
+            self.a.movi(R_RDX, -1)
+            self.win_call("WaitForSingleObject", [])
+    }
+    // it becomes spare memory of this thread, and so do its own spares
+    self.thread_block(R_R11)
+    self.a.load(R_RAX, mm(R_RBX, TH_T_BLOCK + TH_SPARE))
+    self.a.store(mm(R_RBX, TH_T_FN), R_RAX)
+    self.a.mov(R_RDX, R_RBX)
+    tail := self.a.here()
+    last := self.a.label()
+    self.a.load(R_RAX, mm(R_RDX, TH_T_FN))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, last)
+    self.a.mov(R_RDX, R_RAX)
+    self.a.jmp(tail)
+    self.a.bind(last)
+    self.a.load(R_RAX, mm(R_R11, TH_SPARE))
+    self.a.store(mm(R_RDX, TH_T_FN), R_RAX)
+    self.a.store(mm(R_R11, TH_SPARE), R_RBX)
+    self.a.load(R_RAX, mm(R_RBX, TH_T_R0))
+    self.a.load(R_RDX, mm(R_RBX, TH_T_R1))
+    self.a.pop(R_RBX)
+    self.a.ret()
+}
+
+// Puts each free list of the block at `src` in front of the one of
+// the block at `dst`, leaving `src`'s empty; with `unused`, only the
+// lists `src` didn't take from lately (and it clears those marks).
+// Uses rax rcx rdx rsi.
+fn Gen.splice_lists(mut self, int dst, int src, bool unused) {
+    self.a.movi(R_RCX, 0)
+    top := self.a.here()
+    next := self.a.label()
+    had := self.a.label()
+    self.a.load(R_RAX, mmi(src, R_RCX, 1, TH_HEADS))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, next)
+    if unused {
+        self.a.alui_m(ALU_CMP, mmi(src, R_RCX, 1, TH_USED), 0)
+        self.a.jcc(CC_NE, next)
+    }
+    self.a.load(R_RDX, mmi(src, R_RCX, 1, TH_TAILS))
+    self.a.load(R_RSI, mmi(dst, R_RCX, 1, TH_HEADS))
+    self.a.store(mm(R_RDX, 0), R_RSI)
+    self.a.test(R_RSI, R_RSI)
+    self.a.jcc(CC_NE, had)
+    self.a.store(mmi(dst, R_RCX, 1, TH_TAILS), R_RDX)
+    self.a.bind(had)
+    self.a.store(mmi(dst, R_RCX, 1, TH_HEADS), R_RAX)
+    self.a.store_imm(mmi(src, R_RCX, 1, TH_HEADS), 0)
+    self.a.bind(next)
+    if unused {
+        self.a.store_imm(mmi(src, R_RCX, 1, TH_USED), 0)
+    }
+    self.a.alui(ALU_ADD, R_RCX, 8)
+    self.a.alui(ALU_CMP, R_RCX, 64 * 8)
+    self.a.jcc(CC_B, top)
+}
+
+fn Gen.rt_thread_adopt(mut self) {
+    // r11 = this thread's block -> rax = 0 if it has no spare memory;
+    // else the first spare's free lists and arena are now its own (it
+    // keeps the bigger of the two arenas' rests). Keeps r11.
+    none := self.a.label()
+    self.a.load(R_RAX, mm(R_R11, TH_SPARE))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, none)
+    self.a.push(R_RBX)
+    self.a.mov(R_RBX, R_RAX)
+    self.a.load(R_RAX, mm(R_RBX, TH_T_FN))
+    self.a.store(mm(R_R11, TH_SPARE), R_RAX)
+    // its free lists go in front of this thread's
+    self.a.lea(R_RDI, mm(R_RBX, TH_T_BLOCK))
+    self.splice_lists(R_R11, R_RDI, false)
+    keep := self.a.label()
+    rest := TH_END
+    if self.os == OS_WINDOWS {
+        rest = TH_LIMIT
+    }
+    self.a.load(R_RAX, mm(R_RBX, TH_T_BLOCK + rest))
+    self.a.alu_m(ALU_SUB, R_RAX, mm(R_RBX, TH_T_BLOCK + TH_CUR))
+    self.a.load(R_RDX, mm(R_R11, rest))
+    self.a.alu_m(ALU_SUB, R_RDX, mm(R_R11, TH_CUR))
+    self.a.alu(ALU_CMP, R_RAX, R_RDX)
+    self.a.jcc(CC_BE, keep)
+    int[] fields := [TH_CUR, TH_END]
+    if self.os == OS_WINDOWS {
+        fields.add(TH_LIMIT)
+    }
+    for f in fields {
+        self.a.load(R_RAX, mm(R_RBX, TH_T_BLOCK + f))
+        self.a.store(mm(R_R11, f), R_RAX)
+    }
+    self.a.bind(keep)
+    // its stack (Linux) or wait timer (Windows) goes
+    if self.os == OS_LINUX {
+            self.a.load(R_RDI, mm(R_RBX, TH_T_STACK))
+            self.a.movi(R_RSI, (self.th_stack() + TH_GUARD))
+            self.sys(11)
+    } else if self.os == OS_WINDOWS {
+            no := self.a.label()
+            self.a.load(R_RCX, mm(R_RBX, TH_T_BLOCK + TH_TIMER))
+            self.a.test(R_RCX, R_RCX)
+            self.a.jcc(CC_E, no)
+            self.a.push(R_R11)
+            self.win_call("CloseHandle", [])
+            self.a.pop(R_R11)
+            self.a.bind(no)
+            no_event := self.a.label()
+            self.a.load(R_RCX, mm(R_RBX, TH_T_ID))
+            self.a.test(R_RCX, R_RCX)
+            self.a.jcc(CC_E, no_event)
+            self.a.push(R_R11)
+            self.win_call("CloseHandle", [])
+            self.a.pop(R_R11)
+            self.a.bind(no_event)
+    }
+    self.a.mov(R_RDI, R_RBX)
+    self.call_rt(rt(RT_FREE))
+    self.a.movi(R_RAX, 1)
+    self.a.pop(R_RBX)
+    self.a.bind(none)
+    self.a.ret()
+}

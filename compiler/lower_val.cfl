@@ -1,0 +1,768 @@
+// Lowering expressions to values (lower.rs val, spawn, cast, user_call,
+// input).
+include lower_expr.cfl
+include check.cfl
+include passes.cfl
+
+fn Lower.val(mut self, TExpr e) -> int[] {
+    switch e.kind {
+        case Int(hi, lo): return [self.konst(i64_of(lo))]
+        case Float(bits): return [self.konst(i64_of(bits))]
+        case Bool(b): return [self.konst(int.long(b))]
+        case Str(s): return self.lit(s)
+        case Load(p): return self.read_place(p)
+        case Take(p):
+            // the value, and the variable left empty
+            v := self.read_place(p)
+            int[] empty := []
+            if ty_is_list(e.ty) {
+                empty.add(self.empty_list())
+            } else {
+                z := self.konst(0)
+                for k in 0..words(e.ty) {
+                    empty.add(z)
+                }
+            }
+            self.write_place(p, empty)
+            return v
+        case TakeField(p, sid, i):
+            // the field's value, and the field left empty
+            f := self.prog.types.structs[sid].fields[i]
+            bv := self.read_place(p)
+            bvv := self.need(bv, 1)[0]
+            a := addr_val(bvv, f.off)
+            r := self.load_item(a, f.ty)
+            if owns_heap(f.ty) {
+                self.store(a, opd_i(0))
+            }
+            return r
+        case Unary(op, a):
+            v := self.val(a)
+            vv := self.need(v, 1)[0]
+            if op == UnOp.Not {
+                return [self.bin(OP_XOR, vv, opd_i(1))]
+            }
+            if op == UnOp.BitNot {
+                r := self.un(U_NOT, vv)
+                return [self.wrap(r, e.ty)]
+            }
+            if e.ty == T_F64 {
+                return [self.bin(OP_XOR, vv, opd_i(-9223372036854775807 - 1))]
+            }
+            r := self.un(U_NEG, vv)
+            return [self.wrap(r, e.ty)]
+        case Binary(op, a, b):
+            if op == BinOp.And or op == BinOp.Or {
+                return [self.bool_value(e)]
+            }
+            if binop_is_compare(op) and a.ty == T_F64 {
+                return [self.fcmp(op, a, b)]
+            }
+            if binop_is_compare(op) {
+                cc := cc_for(op, ty_is_signed(a.ty))
+                av := self.val(a)
+                avv := self.need(av, 1)[0]
+                bo := self.operand(b)
+                d := self.v()
+                self.fs[0].blocks[self.cur].insts.add(i_cmp(d, cc, avv, bo))
+                return [d]
+            }
+            if op == BinOp.BitOr or op == BinOp.BitXor {
+                rot := rotation(a, b, e.ty)
+                if rot.ok {
+                    // `x >> 7 | x << 25`: one rotate instruction
+                    xv := self.val(rot.x)
+                    xvv := self.need(xv, 1)[0]
+                    o := OP_ROR32
+                    if ty_bits(e.ty) == 64 {
+                        o = OP_ROR
+                    }
+                    return [self.bin(o, xvv, opd_i(rot.n))]
+                }
+            }
+            av := self.val(a)
+            avv := self.need(av, 1)[0]
+            bv := self.val(b)
+            bvv := self.need(bv, 1)[0]
+            return [self.arith(op, e.ty, avv, bvv, e.span)]
+        case Cast(a): return [self.cast(a, e.ty, e.span)]
+        case Call(fid, args): return self.user_call(fid, args)
+        case StrLen(a):
+            v := self.val(a)
+            v = self.need(v, 2)
+            n := self.rt(rt(RT_STRCHARS), v, 1)
+            if is_temp(a) {
+                self.free(v[0])
+            }
+            return n
+        case RandRange(a, b):
+            av := self.val(a)
+            avv := self.need(av, 1)[0]
+            bv := self.val(b)
+            bvv := self.need(bv, 1)[0]
+            m := self.stub(e.span, "random(a, b) needs a to be at most b")
+            self.trap(CC_G, avv, opd_v(bvv), m)
+            if self.threads {
+                return self.rt(rt(RT_RANDRANGE), [avv, bvv], 1)
+            }
+            // here, not a call: the high half of random * count, plus a
+            // (count 0 is every 64-bit number: the bits themselves)
+            z := self.rand_bits()
+            d := self.bin(OP_SUB, bvv, opd_v(avv))
+            count := self.bin(OP_ADD, d, opd_i(1))
+            some := self.block()
+            all := self.block()
+            join := self.block()
+            s := self.temp_svar()
+            self.br(CC_NE, count, opd_i(0), some, all)
+            self.seal(some)
+            self.seal(all)
+            self.cur = some
+            hi := self.bin(OP_MULHIU, z, opd_v(count))
+            r1 := self.bin(OP_ADD, hi, opd_v(avv))
+            self.write(s, some, r1)
+            self.jmp(join)
+            self.cur = all
+            r2 := self.bin(OP_ADD, z, opd_v(avv))
+            self.write(s, all, r2)
+            self.jmp(join)
+            self.seal(join)
+            self.cur = join
+            return [self.read(s, join)]
+        case StrAt(s, i):
+            sv := self.val(s)
+            sv = self.need(sv, 2)
+            iv := self.val(i)
+            ivv := self.need(iv, 1)[0]
+            r := self.rt(rt(RT_STRAT), [sv[0], sv[1], ivv], 1)[0]
+            if is_temp(s) {
+                self.free(sv[0])
+            }
+            m := self.stub(e.span, "this index is outside the string")
+            self.trap(CC_L, r, opd_i(0), m)
+            return [r]
+        case StrDecode(s, i): return self.str_step(rt(RT_STRDECODE), s, i)
+        case StrNext(s, i): return self.str_step(rt(RT_STRNEXT), s, i)
+        case StrEq(a, b):
+            av := self.val(a)
+            av = self.need(av, 2)
+            bv := self.val(b)
+            bv = self.need(bv, 2)
+            r := self.rt(rt(RT_STREQ), [av[0], av[1], bv[0], bv[1]], 1)
+            if is_temp(a) {
+                self.free(av[0])
+            }
+            if is_temp(b) {
+                self.free(bv[0])
+            }
+            return r
+        case Concat(ps):
+            if all_text(ps) {
+                return self.lit(pieces_text(ps))
+            }
+            return self.build(ps)
+        case Address(p):
+            a := self.place_addr(p)
+            return [self.lea(a)]
+        case Input(prompt, has_place, place, secret): return self.input(prompt, has_place, place, secret)
+        case Exit(a):
+            v := self.val(a)
+            vv := self.need(v, 1)[0]
+            self.terminate(t_exit(vv))
+            self.dead()
+            int[] nothing := []
+            return nothing
+        case Spawn(fid, args): return self.spawn(fid, args, false)
+        case Thread(fid, args): return self.spawn(fid, args, true)
+        case Await(p):
+            thread := ty_is_thread(self.place_ty(p))
+            h := self.read_place(p)[0]
+            z := self.konst(0)
+            self.write_place(p, [z])
+            msg := "there's no task here to await (it was awaited already)"
+            if thread {
+                msg = "there's no thread here to await (it was awaited already)"
+            }
+            m := self.stub(e.span, msg)
+            self.trap(CC_E, h, opd_i(0), m)
+            r := rt(RT_TASKAWAIT)
+            if thread {
+                r = rt(RT_THREADJOIN)
+            }
+            return self.rt(r, [h], words(e.ty))
+        case AwaitAll(p):
+            // the variable is left an empty list
+            res := task_result(self.place_ty(p))
+            h := self.read_place(p)[0]
+            z := self.empty_list()
+            self.write_place(p, [z])
+            if res == T_VOID {
+                self.rt(rt(RT_THREADLISTDROP), [h], 0)
+                int[] nothing := []
+                return nothing
+            }
+            return self.rt(rt_of(RT_THREADAWAITALL, item_size(res), 0), [h], 1)
+        case TaskDone(p):
+            thread := ty_is_thread(self.place_ty(p))
+            h := self.read_place(p)[0]
+            r := rt(RT_TASKISDONE)
+            if thread {
+                r = rt(RT_THREADDONE)
+            }
+            return self.rt(r, [h], 1)
+        case Key(a):
+            v := self.val(a)
+            v = self.need(v, 1)
+            return self.rt(rt(RT_KEY), v, 2)
+        case Wait(a, how):
+            v := self.val(a)
+            vv := self.need(v, 1)[0]
+            r := rt(RT_WAITMSF)
+            if how == WaitIn.Ns {
+                r = rt(RT_WAITNS)
+            } else if how == WaitIn.Ms {
+                r = rt(RT_WAITMS)
+            }
+            return self.rt(r, [vv], 0)
+        case Clock: return self.rt(rt(RT_CLOCK), [], 1)
+        case ListLit(items):
+            if items.len == 0 {
+                return [self.empty_list()]
+            }
+            size := self.prog.types.elem_size(e.ty)
+            n := self.konst(items.len)
+            sz := self.konst(size)
+            l := self.rt(rt(RT_LISTNEW), [n, sz], 1)[0]
+            for k, it in items {
+                vals := self.value_owned(it)
+                vals = self.need(vals, words(it.ty))
+                self.store_item(addr_val(l, L_ITEMS + size * k), vals, it.ty)
+            }
+            return [l]
+        case Index(l, i):
+            c := self.cached_item(l, i)
+            if c >= 0 {
+                return [c]
+            }
+            inside := self.fits_index(l, i)
+            lv := self.val(l)
+            lvv := self.need(lv, 1)[0]
+            iv := self.val(i)
+            ivv := self.need(iv, 1)[0]
+            a := Addr()
+            if inside {
+                a = self.item_at(lvv, ivv, e.ty)
+            } else {
+                a = self.item_addr(lvv, ivv, e.ty, e.span)
+            }
+            r := self.load_item(a, e.ty)
+            if is_temp(l) {
+                if owns_heap(e.ty) {
+                    // moved out: the list mustn't free it
+                    self.store(a, opd_i(0))
+                }
+                self.drop_word(l.ty, lvv)
+            }
+            return r
+        case OptValue(x):
+            // item 0, or the program stops: there's none
+            lv := self.val(x)
+            lvv := self.need(lv, 1)[0]
+            len := self.load(addr_val(lvv, L_LEN))
+            m := self.stub(e.span, "this has no value: it's none")
+            self.trap(CC_E, len, opd_i(0), m)
+            zero := self.konst(0)
+            a := self.item_at(lvv, zero, e.ty)
+            r := self.load_item(a, e.ty)
+            if is_temp(x) {
+                if owns_heap(e.ty) {
+                    // moved out: the optional mustn't free it
+                    self.store(a, opd_i(0))
+                }
+                self.drop_word(x.ty, lvv)
+            }
+            return r
+        case OptOr(x, d): return self.opt_or(e, x, d)
+        case StructNew(id, fields):
+            def := self.prog.types.structs[id]
+            size := self.konst(def.size)
+            p := self.rt(rt(RT_ALLOC), [size], 1)[0]
+            for k, f in def.fields {
+                vals := self.value_owned(fields[k])
+                vals = self.need(vals, words(f.ty))
+                self.store_item(addr_val(p, f.off), vals, f.ty)
+            }
+            return [p]
+        case Field(b, i):
+            f := self.prog.types.structs[ty_num(b.ty)].fields[i]
+            bv := self.val(b)
+            bvv := self.need(bv, 1)[0]
+            a := addr_val(bvv, f.off)
+            r := self.load_item(a, f.ty)
+            if is_temp(b) {
+                if owns_heap(f.ty) {
+                    // moved out: the struct mustn't free it
+                    self.store(a, opd_i(0))
+                }
+                self.drop_word(b.ty, bvv)
+            }
+            return r
+        case ListLen(l):
+            lv := self.val(l)
+            lvv := self.need(lv, 1)[0]
+            n := self.load(addr_val(lvv, L_LEN))
+            if is_temp(l) {
+                self.drop_word(l.ty, lvv)
+            }
+            return [n]
+        case File(op, args): return self.file_op(e, op, args)
+        case Parse(a):
+            v := self.val(a)
+            v = self.need(v, 2)
+            dst := e.ty
+            sg := self.konst(int.long(ty_is_signed(dst)))
+            r := rt(RT_PARSEINT)
+            if dst == T_F64 {
+                r = rt(RT_PARSEDOUBLE)
+            }
+            res := self.rt(r, [v[0], v[1], sg], 2)
+            if is_temp(a) {
+                self.free(v[0])
+            }
+            m := self.stub(e.span, self.parse_msg(dst))
+            self.trap(CC_E, res[1], opd_i(0), m)
+            if ty_is_int(dst) and ty_bits(dst) < 64 {
+                if ty_is_signed(dst) {
+                    self.trap(CC_L, res[0], opd_i(i64_of(ty_min(dst).lo_bits())), m)
+                    self.trap(CC_G, res[0], opd_i(i64_of(ty_max(dst).lo_bits())), m)
+                } else {
+                    self.trap(CC_A, res[0], opd_i(i64_of(ty_max(dst).lo_bits())), m)
+                }
+            }
+            return [res[0]]
+        case ListRemove(s, i):
+            lty := self.slot_ty(s)
+            at := self.slot_at(s)
+            iv := self.val(i)
+            ivv := self.need(iv, 1)[0]
+            lv := self.at_read(at)
+            ety := self.prog.types.elem(lty)
+            a := self.item_addr(lv, ivv, ety, e.span)
+            item := self.load_item(a, ety)
+            size := self.konst(self.prog.types.elem_size(lty))
+            self.rt(rt(RT_LISTREMOVE), [lv, size, ivv], 0)
+            return item
+        case Args:
+            self.wants.rts.add(rt(RT_ARGSINIT))
+            t := self.want_bss("args", 8)
+            return [self.load(addr_rip(TG_BSS, t, 0))]
+        case ListPop(s):
+            lty := self.slot_ty(s)
+            at := self.slot_at(s)
+            lv := self.at_read(at)
+            len := self.load(addr_val(lv, L_LEN))
+            m := self.stub(e.span, "pop() on an empty list")
+            self.trap(CC_E, len, opd_i(0), m)
+            last := self.bin(OP_SUB, len, opd_i(1))
+            self.store(addr_val(lv, L_LEN), opd_v(last))
+            ety := self.prog.types.elem(lty)
+            a := self.item_at(lv, last, ety)
+            return self.load_item(a, ety)
+        case Method(m, args): return self.method(e, m, args)
+    }
+    int[] nothing := []
+    return nothing
+}
+
+fn Lower.str_step(mut self, int.long r, TExpr s, TExpr i) -> int[] {
+    sv := self.val(s)
+    sv = self.need(sv, 2)
+    iv := self.val(i)
+    ivv := self.need(iv, 1)[0]
+    res := self.rt(r, [sv[0], sv[1], ivv], 1)[0]
+    if is_temp(s) {
+        self.free(sv[0])
+    }
+    return [res]
+}
+
+fn Lower.opt_or(mut self, TExpr e, TExpr x, TExpr d) -> int[] {
+    // item 0 (its own), or d: one hidden variable a word
+    n := words(e.ty)
+    lv := self.val(x)
+    lvv := self.need(lv, 1)[0]
+    len := self.load(addr_val(lvv, L_LEN))
+    has := self.block()
+    nothing := self.block()
+    join := self.block()
+    int[] vars := []
+    for k in 0..n {
+        vars.add(self.temp_svar())
+    }
+    self.br(CC_NE, len, opd_i(0), has, nothing)
+    self.seal(has)
+    self.seal(nothing)
+    self.cur = has
+    zero := self.konst(0)
+    a := self.item_at(lvv, zero, e.ty)
+    r := self.load_item(a, e.ty)
+    if owns_heap(e.ty) {
+        if is_temp(x) {
+            self.store(a, opd_i(0))
+        } else {
+            r = self.own_copy(e.ty, r)
+        }
+    }
+    for k in 0..n {
+        self.write(vars[k], self.cur, r[k])
+    }
+    self.jmp(join)
+    self.cur = nothing
+    dv := self.value_owned(d)
+    dv = self.need(dv, n)
+    for k in 0..n {
+        self.write(vars[k], self.cur, dv[k])
+    }
+    self.jmp(join)
+    self.seal(join)
+    self.cur = join
+    int[] out := []
+    for k in 0..n {
+        out.add(self.read(vars[k], join))
+    }
+    if is_temp(x) {
+        self.drop_word(x.ty, lvv)
+    }
+    return out
+}
+
+fn Lower.file_op(mut self, TExpr e, FileOp op, TExpr[] args) -> int[] {
+    pv := self.val(args[0])
+    p := self.need(pv, 2)
+    int[] d := []
+    if args.len > 1 {
+        dv := self.val(args[1])
+        d = self.need(dv, 2)
+    }
+    int[] r := []
+    if op == FileOp.Read {
+        r = self.rt(rt(RT_FILEREAD), [p[0], p[1]], 2)
+    } else if op == FileOp.Exists {
+        r = self.rt(rt(RT_FILEEXISTS), [p[0], p[1]], 1)
+    } else if op == FileOp.Delete {
+        r = self.rt(rt(RT_FILEDELETE), [p[0], p[1]], 1)
+    } else {
+        mode := 1
+        if op == FileOp.Append {
+            mode = 2
+        }
+        mv := self.konst(mode)
+        r = self.rt(rt(RT_FILEWRITE), [p[0], p[1], d[0], d[1], mv], 1)
+    }
+    if is_temp(args[0]) {
+        self.free(p[0])
+    }
+    if args.len > 1 and is_temp(args[1]) {
+        self.free(d[0])
+    }
+    if op == FileOp.Read {
+        self.file_errors(r[1], op, e.span)
+        return r
+    }
+    if op == FileOp.Exists {
+        return r
+    }
+    self.file_errors(r[0], op, e.span)
+    int[] nothing := []
+    return nothing
+}
+
+fn Lower.method(mut self, TExpr e, Meth m, TExpr[] args) -> int[] {
+    if m.which == M.Sqrt and args.len == 1 {
+        // one instruction, not a call: the value stays in its register,
+        // and so does everything else around it
+        v := self.val(args[0])
+        vv := self.need(v, 1)[0]
+        return [self.un(U_FSQRT, vv)]
+    }
+    if m.which == M.WrapAdd or m.which == M.WrapSub or m.which == M.WrapMul {
+        // plain 64-bit arithmetic: it wraps in a release build anyway
+        a := self.val(args[0])
+        av := self.need(a, 1)[0]
+        b := self.val(args[1])
+        bv := self.need(b, 1)[0]
+        op := BinOp.Mul
+        if m.which == M.WrapAdd {
+            op = BinOp.Add
+        } else if m.which == M.WrapSub {
+            op = BinOp.Sub
+        }
+        return [self.arith(op, e.ty, av, bv, e.span)]
+    }
+    if m.which == M.RandDouble and !self.threads {
+        // 53 random bits / 2^53, here (see rand_bits)
+        z := self.rand_bits()
+        top := self.bin(OP_SHR, z, opd_i(11))
+        d := self.un(U_I2F, top)
+        k := self.konst(i64_of(float_bits(1.0 / 9007199254740992.0)))
+        return [self.bin(OP_FMUL, d, opd_v(k))]
+    }
+    int[] ws := []
+    int[] temps := []
+    int[] temp_tys := []
+    for a in args {
+        vals := self.val(a)
+        vals = self.need(vals, words(a.ty))
+        if is_temp(a) {
+            temps.add(vals[0])
+            temp_tys.add(a.ty)
+        }
+        ws.extend(vals)
+    }
+    r := self.rt(meth_rt(m), ws, words(e.ty))
+    for k in 0..temps.len {
+        self.drop_word(temp_tys[k], temps[k])
+    }
+    return r
+}
+
+// Starts a task or a thread; it gets its own copy of every string argument.
+fn Lower.spawn(mut self, int fid, TArg[] args, bool thread) -> int[] {
+    int[] ws := []
+    for a in args {
+        switch a {
+            case Val(v):
+                if owns_heap(v.ty) {
+                    // a task or thread owns copies of its strings, lists and
+                    // structs (it runs on while the caller changes its own)
+                    vals := self.value_owned(v)
+                    ws.extend(self.need(vals, words(v.ty)))
+                } else {
+                    vals := self.val(v)
+                    ws.extend(self.need(vals, words(v.ty)))
+                }
+            default:
+        }
+    }
+    ck := CK_SPAWN
+    if thread {
+        ck = CK_THREAD
+    }
+    return self.call(ck, fid, ws, 1)
+}
+
+fn Lower.cast(mut self, TExpr a, int dst, int.long sp) -> int {
+    vals := self.val(a)
+    v := self.need(vals, 1)[0]
+    from := a.ty
+    if from == dst or from == T_NEVER {
+        return v
+    }
+    if dst == T_F64 {
+        if from == T_U64 {
+            return self.rt(rt(RT_U64TOF64), [v], 1)[0]
+        }
+        return self.un(U_I2F, v)
+    }
+    if from == T_F64 {
+        // must fit once cut toward zero: x > lo (x >= lo for int.long) and x < hi
+        m := self.stub(sp, "this value doesn't fit in {self.prog.types.name(dst)} ({range_text(dst)})")
+        lo, hi := double_range(dst)
+        lov := self.konst(i64_of(float_bits(lo)))
+        hiv := self.konst(i64_of(float_bits(hi)))
+        d := self.v()
+        cc := CC_G
+        if dst == T_I64 {
+            cc = CC_GE
+        }
+        self.fs[0].blocks[self.cur].insts.add(i_fcmp(d, cc, v, lov))
+        self.trap(CC_E, d, opd_i(0), m)
+        d2 := self.v()
+        self.fs[0].blocks[self.cur].insts.add(i_fcmp(d2, CC_L, v, hiv))
+        self.trap(CC_E, d2, opd_i(0), m)
+        if dst == T_U64 {
+            return self.rt(rt(RT_F64TOU64), [v], 1)[0]
+        }
+        return self.un(U_F2I, v)
+    }
+    if ty_is_int(dst) {
+        if from == T_BOOL or (wide_cmp(ty_min(from), ty_min(dst)) >= 0 and wide_cmp(ty_max(from), ty_max(dst)) <= 0) {
+            return v
+        }
+        m := self.stub(sp, "this value doesn't fit in {self.prog.types.name(dst)} ({range_text(dst)})")
+        if (from == T_U64 and ty_is_signed(dst)) or (ty_is_signed(from) and dst == T_U64) {
+            self.trap(CC_L, v, opd_i(0), m)
+        }
+        if ty_bits(dst) < 64 {
+            w := self.wrap(v, dst)
+            self.trap(CC_NE, v, opd_v(w), m)
+        }
+        return v
+    }
+    if dst == T_CHAR {
+        m := self.stub(sp, "this value isn't a char (chars go from 0 to 1114111)")
+        self.trap(CC_A, v, opd_i(0x10FFFF), m)
+    }
+    return v
+}
+
+fn Lower.user_call(mut self, int fid, TArg[] args) -> int[] {
+    int[] ws := []
+    int[] temps := []
+    int[] temp_tys := []
+    self_mut := self.prog.funcs[fid].self_mut
+    // `x.method()`, x a global (or a mut parameter) the method changes
+    // some other way too: it works on a copy, written back after (see
+    // self_back; back_*: x's place, what it held, the copy)
+    int.long back_p := 0
+    back_orig := -1
+    back_copy := -1
+    back_ty := 0
+    for ai, a in args {
+        switch a {
+            case Val(v):
+                // a global the callee may replace goes as a copy
+                copy := false
+                if owns_heap(v.ty) {
+                    g := borrowed_global(v)
+                    if g >= 0 {
+                        if ai == 0 and self_mut {
+                            copy = self.writes[fid].changes_itself(g)
+                        } else {
+                            copy = self.writes[fid].changes(g)
+                        }
+                    }
+                }
+                if ai == 0 and self_mut and self_back(self.writes, self.prog.globals, fid, v) {
+                    back_p = back_place(v)
+                    back_ty = v.ty
+                    back_orig = self.need(self.val(v), 1)[0]
+                    back_copy = self.own_copy(v.ty, [back_orig])[0]
+                    ws.add(back_copy)
+                    continue
+                }
+                int[] vals := []
+                if copy {
+                    vals = self.value_owned(v)
+                } else {
+                    vals = self.val(v)
+                }
+                vals = self.need(vals, words(v.ty))
+                if copy or is_temp(v) {
+                    temps.add(vals[0])
+                    temp_tys.add(v.ty)
+                }
+                ws.extend(vals)
+            case Ref(p, sp):
+                addr := self.place_addr(p)
+                ws.add(self.lea(addr))
+        }
+    }
+    n := words(self.prog.funcs[fid].ret)
+    rets := self.call(CK_FN, fid, ws, n)
+    if back_copy >= 0 {
+        // the copy goes back unless the call replaced the global as a
+        // whole (then that stays): branch-free, eq ? copy : cur
+        t := back_ty
+        cur := self.read_place(back_p)[0]
+        eq := self.v()
+        self.fs[0].blocks[self.cur].insts.add(i_cmp(eq, CC_E, cur, opd_v(back_orig)))
+        mask := self.un(U_NEG, eq)
+        x1 := self.bin(OP_XOR, cur, opd_v(back_copy))
+        x2 := self.bin(OP_AND, x1, opd_v(mask))
+        keep := self.bin(OP_XOR, cur, opd_v(x2))
+        y1 := self.bin(OP_XOR, back_copy, opd_v(back_orig))
+        y2 := self.bin(OP_AND, y1, opd_v(mask))
+        dead := self.bin(OP_XOR, back_copy, opd_v(y2))
+        self.write_place(back_p, [keep])
+        self.drop_word(t, dead)
+    }
+    for k in 0..temps.len {
+        self.drop_word(temp_tys[k], temps[k])
+    }
+    return rets
+}
+
+// Reads into `place` (gives back whether it did), or with no place gives
+// back the line ("" at the end of input).
+fn Lower.input(mut self, Piece[] prompt, bool has_place, int.long place, bool secret) -> int[] {
+    ty := T_STR
+    if has_place {
+        ty = self.place_ty(place)
+    }
+    temp := !all_text(prompt)
+    int[] pr := []
+    if temp {
+        pr = self.build(prompt)
+    } else {
+        pr = self.lit(pieces_text(prompt))
+    }
+    kind := 2
+    if ty == T_STR {
+        kind = 0
+    } else if ty == T_CHAR {
+        kind = 3
+    } else if ty == T_BOOL {
+        kind = 4
+    } else if ty == T_F64 {
+        kind = 5
+    } else if ty_is_signed(ty) {
+        kind = 1
+    }
+    if ty == T_F64 {
+        // the input routine reads doubles only in programs that need it
+        self.wants.rts.add(rt(RT_PARSEDOUBLE))
+    }
+    sec := self.konst(int.long(secret))
+    k := self.konst(kind)
+    int.long lo := 0
+    int.long hi := 0
+    if ty_is_int(ty) {
+        lo = i64_of(ty_min(ty).lo_bits())
+        hi = i64_of(ty_max(ty).lo_bits())
+    }
+    lov := self.konst(lo)
+    hiv := self.konst(hi)
+    r := self.rt(rt(RT_INPUT), [pr[0], pr[1], sec, k, lov, hiv], 3)
+    if temp {
+        self.free(pr[0])
+    }
+    if !has_place {
+        return [r[1], r[2]]
+    }
+    set := self.block()
+    join := self.block()
+    self.br(CC_NE, r[0], opd_i(0), set, join)
+    self.seal(set)
+    self.cur = set
+    if ty == T_STR {
+        old := self.read_place(place)[0]
+        self.free(old)
+        self.write_place(place, [r[1], r[2]])
+    } else {
+        self.write_place(place, [r[1]])
+    }
+    self.jmp(join)
+    self.seal(join)
+    self.cur = join
+    return [r[0]]
+}
+
+// ---------- `corflic lowered` ----------
+
+// Each function as lowering makes it, in the order they're lowered, as
+// `CORFLI_DUMP=lowered corfli build` prints them.
+fn dump_lowered(string entry, bool windows, bool web) {
+    prog, ok, diags, l := check_and_pass(entry, windows, web)
+    if !ok or diags.len > 0 {
+        print_diags(diags)
+        return
+    }
+    order := reachable_funcs(prog)
+    lw := lower_new(prog, l.srcs)
+    for fid in order {
+        f := lw.lower_func(fid)
+        d := lfunc_dump(f, lw.prog.funcs[fid].name, lw.rnames, lw.rshapes)
+        print(d.slice(0, d.len - 1))
+    }
+}

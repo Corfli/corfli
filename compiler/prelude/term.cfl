@@ -1,0 +1,12 @@
+struct term {
+    string output
+}
+
+fn term.run(mut self, string command) -> int {
+    self.output += __term_capture(command)
+    return __term_code()
+}
+
+fn term.clear(mut self) {
+    self.output = ""
+}

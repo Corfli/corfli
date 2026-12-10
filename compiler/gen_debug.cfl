@@ -1,0 +1,2493 @@
+// The debug backend (codegen.rs func, stmt, expr): a plain stack machine.
+// Every value is computed into rax (rdx holds a string's length) and
+// temporaries go on the machine stack. Every variable lives in memory.
+// Used for `-d` builds (overflow stops the program) and `--no-opt`.
+include gen.cfl
+include image.cfl
+
+// Where a variable's words are: the frame (from rbp) or writable memory.
+struct DLoc {
+    bool bss
+    int off
+}
+
+fn DLoc.at(self, int k) -> Mem {
+    if self.bss {
+        return ripd(TG_BSS, int.long(self.off), 8 * k)
+    }
+    return mm(R_RBP, self.off + 8 * k)
+}
+
+// Where a variable lives: in one place (a), or replaced from another block:
+// p points at the current home, and each `:=` moves it to the other home.
+struct DStore {
+    bool dyn
+    DLoc a
+    DLoc p
+    DLoc b
+}
+
+// What a scope frees at its end: a variable, or a value made for a moment.
+struct DClean {
+    bool temp
+    DLoc loc
+    int key
+}
+
+struct DLoop {
+    int brk
+    int cont
+    int depth
+}
+
+// Where a slot's value is (see d_slot_loc): a place, or a frame slot
+// holding the value's address.
+struct DSlotLoc {
+    bool mem
+    int.long place
+    DLoc loc
+}
+
+// The function being made.
+struct DFn {
+    int fid
+    int frame
+    DStore[int.long] store
+    int[int] cur
+    DClean[][] scopes
+    DLoop[] loops
+    int exit_l
+    bool has_ret
+    DLoc ret_slot
+    int[] stub_l
+    string[] stub_t
+    int[] is_l
+    int[] is_idx
+    int[] is_list
+    string[] is_place
+    int[string] stub_map
+}
+
+fn d_frame(int off) -> DLoc {
+    return DLoc(off = off)
+}
+
+// ---------- the program ----------
+
+// The executable of a program made by the debug backend (codegen.rs
+// generate, without the optimizer).
+fn make_exe_debug(Program prog, SourceFile[] srcs, int os, bool debug) -> byte[] {
+    order := reachable_funcs(prog)
+    lw := lower_new(prog, srcs)
+    g := gen_from(lw, os)
+    g.debug = debug
+    for fid in order {
+        g.d_func(fid)
+    }
+    g.runtime_all()
+    real := g.start()
+    g.runtime_all()
+    g.print_map(real)
+    bss := g.bss_size
+    asm := g.a
+    if g.os == OS_WINDOWS {
+        return pe_write(asm, real, bss, false, Obf())
+    }
+    return elf_write(asm, real, bss, false, Obf())
+}
+
+// ---------- small helpers ----------
+
+fn Gen.d_slot(mut self, int n) -> DLoc {
+    self.df.frame += 8 * max(n, 1)
+    return d_frame(-self.df.frame)
+}
+
+fn Gen.d_place_text(self, int.long sp) -> (string, int, int) {
+    f := self.srcs[span_file(sp)]
+    line, col := f.line_col(span_lo(sp))
+    return f.display, line, col
+}
+
+// A jump target for `cmp idx, [list + LEN]` failing: the error names the
+// index and the length.
+fn Gen.d_index_stub(mut self, int.long sp, int idx, int list) -> int {
+    d, line, col := self.d_place_text(sp)
+    l := self.a.label()
+    self.df.is_l.add(l)
+    self.df.is_idx.add(idx)
+    self.df.is_list.add(list)
+    self.df.is_place.add("  --> {d}:{line}:{col}\n")
+    return l
+}
+
+// A jump target that reports a runtime error at `sp` and stops.
+fn Gen.d_stub(mut self, int.long sp, string msg) -> int {
+    d, line, col := self.d_place_text(sp)
+    text := "error: {msg}\n  --> {d}:{line}:{col}\n"
+    if text in self.df.stub_map {
+        return self.df.stub_map[text]
+    }
+    l := self.a.label()
+    self.df.stub_map[text] = l
+    self.df.stub_l.add(l)
+    self.df.stub_t.add(text)
+    return l
+}
+
+fn Gen.d_var(self, int key) -> Var {
+    if key_is_global(key) {
+        return self.prog.globals[key_index(key)]
+    }
+    return self.prog.funcs[self.df.fid].locals[key]
+}
+
+fn Gen.d_storage(self, int.long r) -> DStore {
+    key := ref_key(r)
+    if key_is_global(key) {
+        st := self.gstore[key_index(key)]
+        return DStore(dyn = st.dynamic, a = DLoc(bss = true, off = int(st.a.t)), p = DLoc(bss = true, off = int(st.p.t)), b = DLoc(bss = true, off = int(st.b.t)))
+    }
+    if self.d_var(key).dynamic {
+        return self.df.store[var_ref(key, 0)]
+    }
+    return self.df.store[var_ref(key, ref_ver(r))]
+}
+
+// Memory of a variable's first slot (may load r11).
+fn Gen.d_var_base(mut self, int.long r) -> Mem {
+    st := self.d_storage(r)
+    if st.dyn {
+        self.a.load(R_R11, st.p.at(0))
+        return mm(R_R11, 0)
+    }
+    return st.a.at(0)
+}
+
+// Memory of a place's first slot (may load r11).
+fn Gen.d_place_mem(mut self, int.long p) -> Mem {
+    m := self.d_var_base(place_var(p))
+    if place_is_deref(p) {
+        self.a.load(R_R11, m)
+        return mm(R_R11, 0)
+    }
+    return m
+}
+
+fn Gen.d_place_ty(self, int.long p) -> int {
+    r := place_var(p)
+    v := self.d_var(ref_key(r))
+    return v.vers[min(ref_ver(r), v.vers.len - 1)]
+}
+
+fn Gen.d_slot_ty(self, Slot s) -> int {
+    t := self.d_place_ty(s.root)
+    for st in s.path {
+        switch st {
+            case FieldStep(i): t = self.prog.types.structs[ty_num(t)].fields[i].ty
+            case ItemStep(e): t = self.prog.types.elem(t)
+        }
+    }
+    return t
+}
+
+// Works out where a slot's value is: the indexes on the way first, then
+// the pointers from the variable inward; a field's address is kept in a
+// frame slot. Changes the scratch registers.
+fn Gen.d_slot_loc(mut self, Slot s) -> DSlotLoc {
+    if s.path.len == 0 {
+        return DSlotLoc(place = s.root)
+    }
+    DLoc[] idx := []
+    for i in slot_indexes(s) {
+        self.d_expr(i)
+        l := self.d_slot(1)
+        self.a.store(l.at(0), R_RAX)
+        idx.add(l)
+    }
+    ty := self.d_place_ty(s.root)
+    m := self.d_place_mem(s.root)
+    self.a.load(R_RDI, m)
+    next := 0
+    for n, st in s.path {
+        if n > 0 {
+            self.a.load(R_RDI, mm(R_RDI, 0))
+        }
+        switch st {
+            case FieldStep(i):
+                f := self.prog.types.structs[ty_num(ty)].fields[i]
+                self.a.lea(R_RDI, mm(R_RDI, f.off))
+                ty = f.ty
+            case ItemStep(e):
+                ty = self.prog.types.elem(ty)
+                self.a.mov(R_RCX, R_RDI)
+                l := idx[next]
+                next += 1
+                self.a.load(R_RDX, l.at(0))
+                self.d_item_addr(R_RCX, R_RDX, ty, s.span)
+        }
+    }
+    l := self.d_slot(1)
+    self.a.store(l.at(0), R_RDI)
+    return DSlotLoc(mem = true, loc = l)
+}
+
+// The memory a slot's value is in (worked out again each time, since calls
+// change r11).
+fn Gen.d_slot_mem(mut self, DSlotLoc l) -> Mem {
+    if !l.mem {
+        return self.d_place_mem(l.place)
+    }
+    self.a.load(R_R11, l.loc.at(0))
+    return mm(R_R11, 0)
+}
+
+// Does this version of the variable own its string (so it must free it)?
+fn Gen.d_owned(self, int key, int ver) -> bool {
+    v := self.d_var(key)
+    switch v.kind {
+        case MutParam(i): return false
+        case Borrowed: return false
+        case Param(i): return ver > 0 or v.dynamic or self.prog.funcs[self.df.fid].owns_params
+        default: return true
+    }
+}
+
+fn Gen.d_store_val(mut self, Mem m, int t) {
+    if t == T_STR {
+        self.a.store(m, R_RAX)
+        self.a.store(mem_plus(m, 8), R_RDX)
+    } else if t != T_VOID and t != T_NEVER {
+        self.a.store(m, R_RAX)
+    }
+}
+
+fn Gen.d_load_val(mut self, Mem m, int t) {
+    if t == T_STR {
+        self.a.load(R_RAX, m)
+        self.a.load(R_RDX, mem_plus(m, 8))
+    } else if t != T_VOID and t != T_NEVER {
+        self.a.load(R_RAX, m)
+    }
+}
+
+// Brings rax back to the normal 64-bit form of `ty` (wrapping).
+fn Gen.d_wrap(mut self, int ty) {
+    if ty == T_I16 {
+        self.a.movsx16(R_RAX, R_RAX)
+    } else if ty == T_I32 {
+        self.a.movsxd(R_RAX, R_RAX)
+    } else if ty == T_U8 {
+        self.a.movzx8(R_RAX, R_RAX)
+    } else if ty == T_U16 {
+        self.a.movzx16(R_RAX, R_RAX)
+    } else if ty == T_U32 or ty == T_CHAR {
+        self.a.mov32(R_RAX, R_RAX)
+    }
+}
+
+// Jumps to `l` if rax (64-bit math) doesn't fit in the narrower `ty`.
+fn Gen.d_check_fit(mut self, int ty, int l) {
+    self.a.mov(R_RCX, R_RAX)
+    self.d_wrap(ty)
+    self.a.alu(ALU_CMP, R_RAX, R_RCX)
+    self.a.jcc(CC_NE, l)
+}
+
+// Stops the program if `r` holds a file error kind (negative).
+fn Gen.d_file_errors(mut self, int r, FileOp op, int.long sp) {
+    for k in 1..4 {
+        l := self.d_stub(sp, file_error(op, k))
+        self.d_cmp_imm(r, -k)
+        self.a.jcc(CC_E, l)
+    }
+    l := self.d_stub(sp, file_error(op, 0))
+    self.a.test(r, r)
+    self.a.jcc(CC_S, l)
+}
+
+fn Gen.d_cmp_imm(mut self, int r, int.long v) {
+    if fits32(v) {
+        self.a.alui(ALU_CMP, r, int(v))
+    } else {
+        s := R_RCX
+        if r == R_RCX {
+            s = R_RDX
+        }
+        self.a.movi(s, v)
+        self.a.alu(ALU_CMP, r, s)
+    }
+}
+
+fn Gen.d_type_name(self, int t) -> string {
+    return self.prog.types.name(t)
+}
+
+// ---------- functions ----------
+
+fn Gen.d_func(mut self, int fid) {
+    f := self.prog.funcs[fid]
+    self.a.bind(self.fn_labels[fid])
+    self.a.push(R_RBP)
+    self.a.mov(R_RBP, R_RSP)
+    patch := self.a.sub_rsp_patchable()
+    exit_l := self.a.label()
+    self.df = DFn(fid = fid, exit_l = exit_l)
+    // a try's function: a record in its frame ([0] the try around it, [8]
+    // where to go on) that an error comes back to
+    catch := f.name.starts_with("\x01tryH")
+    gave_up := self.a.label()
+    rec := d_frame(0)
+    if catch {
+        rec = self.d_slot(2)
+        self.a.lea(R_RAX, rip_label(gave_up))
+        self.a.store(rec.at(1), R_RAX)
+        st := self.try_state(R_RCX)
+        self.a.load(R_RAX, st)
+        self.a.store(rec.at(0), R_RAX)
+        self.a.lea(R_RAX, rec.at(0))
+        self.a.store(st, R_RAX)
+    }
+    // parameters were pushed first-to-last, so the first is highest
+    total := 0
+    for p in f.params {
+        if p.is_mut {
+            total += 1
+        } else {
+            total += ty_slots(p.ty)
+        }
+    }
+    DLoc[] ploc := []
+    c := 0
+    for p in f.params {
+        s := ty_slots(p.ty)
+        if p.is_mut {
+            s = 1
+        }
+        ploc.add(d_frame(16 + 8 * (total - c - s)))
+        c += s
+    }
+    for i, v in f.locals {
+        key := key_local(i)
+        maxs := 1
+        for t in v.vers {
+            maxs = max(maxs, ty_slots(t))
+        }
+        if v.dynamic {
+            p := self.d_slot(1)
+            a := self.d_slot(maxs)
+            b := self.d_slot(maxs)
+            self.df.store[var_ref(key, 0)] = DStore(dyn = true, p = p, a = a, b = b)
+        } else {
+            for ver, t in v.vers {
+                pi := -1
+                switch v.kind {
+                    case Param(n): pi = n
+                    case MutParam(n): pi = n
+                    default:
+                }
+                loc := DLoc()
+                if pi >= 0 and ver == 0 {
+                    loc = ploc[pi]
+                } else {
+                    loc = self.d_slot(ty_slots(t))
+                }
+                self.df.store[var_ref(key, ver)] = DStore(a = loc)
+            }
+        }
+    }
+    DClean[] first := []
+    self.df.scopes.add(first)
+    for i, v in f.locals {
+        pi := -1
+        switch v.kind {
+            case Param(n): pi = n
+            default:
+        }
+        if pi < 0 {
+            continue
+        }
+        key := key_local(i)
+        self.df.cur[key] = 0
+        self.df.scopes[0].add(DClean(key = key))
+        st := self.df.store[var_ref(key, 0)]
+        if st.dyn {
+            // a parameter that gets replaced from inner blocks: its own copy
+            src := ploc[pi]
+            t := v.vers[0]
+            self.d_load_val(src.at(0), t)
+            if owns_heap(t) and !f.owns_params {
+                self.d_copy_rax(t)
+            }
+            self.d_store_val(st.a.at(0), t)
+            self.a.lea(R_RAX, st.a.at(0))
+            self.a.store(st.p.at(0), R_RAX)
+        }
+    }
+    for s in f.body {
+        self.d_stmt(s)
+    }
+    self.d_emit_drops(0)
+    self.a.bind(exit_l)
+    if catch {
+        self.a.load(R_R11, rec.at(0))
+        st := self.try_state(R_RCX)
+        self.a.store(st, R_R11)
+    }
+    self.a.mov(R_RSP, R_RBP)
+    self.a.pop(R_RBP)
+    self.a.ret()
+    if catch {
+        // an error inside: rsp is at the record; false
+        self.a.bind(gave_up)
+        self.a.lea(R_RBP, mm(R_RSP, -rec.off))
+        self.a.movi(R_RAX, 0)
+        self.a.jmp(exit_l)
+    }
+    for k in 0..self.df.is_l.len {
+        place := self.df.is_place[k]
+        self.a.bind(self.df.is_l[k])
+        self.a.push(self.df.is_idx[k])
+        self.a.load(R_R11, mm(self.df.is_list[k], LS_LEN))
+        self.a.push(R_R11)
+        self.a.pop(R_RSI)
+        self.a.pop(R_RDI)
+        self.lea_lit(R_RDX, place)
+        self.a.movi(R_RCX, blen(place))
+        p := self.rt_label(rt(RT_INDEXERROR))
+        self.a.jmp(p)
+    }
+    for k in 0..self.df.stub_l.len {
+        text := self.df.stub_t[k]
+        self.a.bind(self.df.stub_l[k])
+        self.lea_lit(R_RDI, text)
+        self.a.movi(R_RSI, blen(text))
+        p := self.rt_label(rt(RT_PANIC))
+        self.a.jmp(p)
+    }
+    size := (self.df.frame + 15) & ~15
+    self.a.patch32(patch, size)
+}
+
+// ---------- scopes ----------
+
+fn Gen.d_emit_drop(mut self, DClean d) {
+    if d.temp {
+        self.a.load(R_RDI, d.loc.at(0))
+        self.call_rt(rt(RT_FREE))
+        return
+    }
+    if !(d.key in self.df.cur) {
+        return
+    }
+    ver := self.df.cur[d.key]
+    ty := self.d_var(d.key).vers[ver]
+    if !self.d_owned(d.key, ver) or !(owns_heap(ty) or ty_is_task(ty)) {
+        return
+    }
+    m := self.d_var_base(var_ref(d.key, ver))
+    self.a.load(R_RDI, m)
+    self.drop_rdi(ty)
+}
+
+// rax (rdx) = a value of type t that owns heap: a copy of its own.
+fn Gen.d_copy_rax(mut self, int t) {
+    if t == T_STR {
+        self.a.mov(R_RDI, R_RAX)
+        self.a.mov(R_RSI, R_RDX)
+        self.call_rt(rt(RT_STRCOPY))
+    } else if ty_is_struct(t) {
+        self.a.mov(R_RDI, R_RAX)
+        self.call_rt(rt_of(RT_STRUCTCOPY, ty_num(t), 0))
+    } else if ty_is_list(t) {
+        self.a.mov(R_RDI, R_RAX)
+        self.copy_list_rdi(t)
+    }
+}
+
+// rdi = a list of type t: emptied (what was in it freed).
+fn Gen.clear_list_rdi(mut self, int t) {
+    s := self.prog.types.struct_items(t)
+    if s >= 0 {
+        self.call_rt(rt_of(RT_STRUCTLISTCLEAR, s, 0))
+    } else if self.prog.types.list_items(t) >= 0 {
+        self.call_rt(rt_of(RT_NESTEDCLEAR, ty_num(t), 0))
+    } else {
+        str := 0
+        if self.prog.types.elem(t) == T_STR {
+            str = 1
+        }
+        self.a.movi(R_RSI, str)
+        self.call_rt(rt(RT_LISTCLEAR))
+    }
+}
+
+// Frees what scopes[from..] own (innermost first), without leaving them.
+fn Gen.d_emit_drops(mut self, int from) {
+    si := self.df.scopes.len - 1
+    while si >= from {
+        items := self.df.scopes[si]
+        k := items.len - 1
+        while k >= 0 {
+            self.d_emit_drop(items[k])
+            k -= 1
+        }
+        si -= 1
+    }
+}
+
+fn Gen.d_block(mut self, TStmt[] ss) {
+    DClean[] fresh := []
+    self.df.scopes.add(fresh)
+    for s in ss {
+        self.d_stmt(s)
+    }
+    top := self.df.scopes.len - 1
+    self.d_emit_drops(top)
+    self.df.scopes.pop()
+}
+
+// ---------- statements ----------
+
+// Evaluates a value that is about to be stored: a borrowed one is copied.
+fn Gen.d_value_owned(mut self, TExpr e) {
+    self.d_expr(e)
+    if e.ty == T_STR and needs_copy(e) {
+        self.a.mov(R_RDI, R_RAX)
+        self.a.mov(R_RSI, R_RDX)
+        self.call_rt(rt(RT_STRCOPY))
+    } else if ty_is_list(e.ty) and needs_copy(e) {
+        self.a.mov(R_RDI, R_RAX)
+        self.copy_list_rdi(e.ty)
+    } else if ty_is_struct(e.ty) and needs_copy(e) {
+        self.a.mov(R_RDI, R_RAX)
+        self.call_rt(rt_of(RT_STRUCTCOPY, ty_num(e.ty), 0))
+    }
+}
+
+priv fn concat_rest(TExpr e) -> Piece[] {
+    switch e.kind {
+        case Concat(ps):
+            Piece[] out := []
+            for k in 1..ps.len {
+                out.add(ps[k])
+            }
+            return out
+        default:
+    }
+    Piece[] none := []
+    return none
+}
+
+fn Gen.d_stmt(mut self, TStmt s) {
+    switch s {
+        case Decl(r, e):
+            borrowed := false
+            switch self.d_var(ref_key(r)).kind {
+                case Borrowed: borrowed = true
+                default:
+            }
+            if borrowed {
+                self.d_expr(e)
+            } else {
+                self.d_value_owned(e)
+            }
+            t := e.ty
+            st := self.d_storage(r)
+            if st.dyn {
+                self.d_store_val(st.a.at(0), t)
+                self.a.lea(R_RAX, st.a.at(0))
+                self.a.store(st.p.at(0), R_RAX)
+            } else {
+                self.d_store_val(st.a.at(0), t)
+            }
+            self.df.cur[ref_key(r)] = ref_ver(r)
+            if !key_is_global(ref_key(r)) {
+                self.df.scopes[self.df.scopes.len - 1].add(DClean(key = ref_key(r)))
+            }
+        case Replace(r, e):
+            self.d_value_owned(e)
+            self.d_replace(r, e.ty)
+        case Assign(p, e, sp):
+            if is_self_append(p, e) and !append_rest_writes(self.writes, p, e) {
+                // s += ...: added where the string is
+                rest := concat_rest(e)
+                bl := self.d_slot(3)
+                m := self.d_place_mem(p)
+                self.a.load(R_RSI, m)
+                self.a.load(R_RDX, mem_plus(m, 8))
+                self.a.lea(R_RDI, bl.at(0))
+                self.call_rt(rt(RT_SBADOPT))
+                self.d_build_into(bl, rest)
+                self.a.lea(R_RDI, bl.at(0))
+                self.call_rt(rt(RT_SBFINISH))
+                m2 := self.d_place_mem(p)
+                self.d_store_val(m2, T_STR)
+                return
+            }
+            t := self.d_place_ty(p)
+            if ty_is_task(t) {
+                // the task that was here keeps running on its own
+                self.d_expr(e)
+                self.a.push(R_RAX)
+                m := self.d_place_mem(p)
+                self.a.load(R_RDI, m)
+                self.call_rt(drop_rt(t))
+                self.a.pop(R_RAX)
+            } else if owns_heap(t) {
+                self.d_value_owned(e)
+                self.a.push(R_RDX)
+                self.a.push(R_RAX)
+                m := self.d_place_mem(p)
+                self.a.load(R_RDI, m)
+                self.drop_rdi(t)
+                self.a.pop(R_RAX)
+                self.a.pop(R_RDX)
+            } else {
+                self.d_expr(e)
+            }
+            m := self.d_place_mem(p)
+            self.d_store_val(m, t)
+        case OpAssign(p, op, e, sp):
+            t := self.d_place_ty(p)
+            self.d_expr(e)
+            self.a.push(R_RAX)
+            m := self.d_place_mem(p)
+            self.a.load(R_RAX, m)
+            self.a.pop(R_RCX)
+            self.d_arith(op, t, sp)
+            m2 := self.d_place_mem(p)
+            self.a.store(m2, R_RAX)
+        case IncDec(p, inc, sp):
+            t := self.d_place_ty(p)
+            m := self.d_place_mem(p)
+            self.a.load(R_RAX, m)
+            if t == T_F64 {
+                self.a.movi(R_RCX, 4607182418800017408)
+            } else {
+                self.a.movi(R_RCX, 1)
+            }
+            if inc {
+                self.d_arith(BinOp.Add, t, sp)
+            } else {
+                self.d_arith(BinOp.Sub, t, sp)
+            }
+            m2 := self.d_place_mem(p)
+            self.a.store(m2, R_RAX)
+        case Do(e):
+            self.d_expr(e)
+            if is_temp(e) {
+                self.a.mov(R_RDI, R_RAX)
+                self.drop_rdi(e.ty)
+            } else if ty_is_task(e.ty) {
+                // started and not kept: it runs on its own
+                self.a.mov(R_RDI, R_RAX)
+                self.call_rt(drop_rt(e.ty))
+            }
+        case IfStmt(arms, els):
+            end := self.a.label()
+            for arm in arms {
+                next := self.a.label()
+                self.d_cond_jump(arm.cond, next, false)
+                self.d_block(arm.body)
+                self.a.jmp(end)
+                self.a.bind(next)
+            }
+            if els.present {
+                self.d_block(els.stmts)
+            }
+            self.a.bind(end)
+        case WhileStmt(c, body):
+            top := self.a.here()
+            brk := self.a.label()
+            self.d_cond_jump(c, brk, false)
+            depth := self.df.scopes.len
+            self.df.loops.add(DLoop(brk = brk, cont = top, depth = depth))
+            self.d_block(body)
+            self.df.loops.pop()
+            self.a.jmp(top)
+            self.a.bind(brk)
+        case ForStmt(fl):
+            self.d_for_loop(fl)
+        case SwitchStmt(subject, cases, def):
+            self.d_switch(subject, cases, def)
+        case BreakStmt:
+            l := self.df.loops[self.df.loops.len - 1]
+            self.d_emit_drops(l.depth)
+            self.a.jmp(l.brk)
+        case ContinueStmt:
+            l := self.df.loops[self.df.loops.len - 1]
+            self.d_emit_drops(l.depth)
+            self.a.jmp(l.cont)
+        case ReturnStmt(re):
+            if re != none {
+                e := re.value
+                self.d_value_owned(e)
+                if e.ty != T_NEVER and e.ty != T_VOID {
+                    if !self.df.has_ret {
+                        self.df.ret_slot = self.d_slot(2)
+                        self.df.has_ret = true
+                    }
+                    rs := self.df.ret_slot
+                    self.d_store_val(rs.at(0), e.ty)
+                    self.d_emit_drops(0)
+                    self.d_load_val(rs.at(0), e.ty)
+                } else {
+                    self.d_emit_drops(0)
+                }
+            } else {
+                self.d_emit_drops(0)
+            }
+            self.a.jmp(self.df.exit_l)
+        case Destroy(r, ty, sp):
+            m := self.d_var_base(r)
+            if ty_is_task(ty) {
+                self.a.load(R_RDI, m)
+                self.call_rt(drop_rt(ty))
+                m2 := self.d_var_base(r)
+                self.a.store_imm(m2, 0)
+            } else if ty_is_list(ty) {
+                self.a.load(R_RDI, m)
+                str := 0
+                if self.prog.types.elem(ty) == T_STR {
+                    str = 1
+                }
+                self.a.movi(R_RSI, str)
+                self.a.movi(R_RDX, 1)
+                self.call_rt(rt(RT_LISTFREE))
+                self.lea_empty_list(R_RAX)
+                m2 := self.d_var_base(r)
+                self.a.store(m2, R_RAX)
+            } else if ty == T_STR {
+                self.a.load(R_RDI, m)
+                self.call_rt(rt(RT_WIPEFREE))
+                self.lea_lit(R_RAX, "")
+                m2 := self.d_var_base(r)
+                self.a.store(m2, R_RAX)
+                self.a.store_imm(mem_plus(m2, 8), 0)
+            } else {
+                self.a.store_imm(m, 0)
+            }
+        case Print(ps):
+            self.d_print(ps, 1)
+        case Assert(c, ps):
+            ok := self.a.label()
+            self.d_cond_jump(c, ok, true)
+            if self.has_try() {
+                // as a string, so a try around it can keep the message
+                msg := TExpr(kind = EK.Concat(ps), ty = T_STR, span = c.span)
+                self.d_expr(msg)
+                self.a.mov(R_RDI, R_RAX)
+                self.a.mov(R_RSI, R_RDX)
+                self.call_rt(rt(RT_PANIC))
+            } else {
+                self.d_print(ps, 2)
+                self.a.movi(R_RAX, 1)
+                self.exit_rax()
+            }
+            self.a.bind(ok)
+        case SetField(sl, op, value, sp):
+            ty := self.d_slot_ty(sl)
+            if op == none {
+                self.d_value_owned(value)
+            } else {
+                self.d_expr(value)
+            }
+            v := self.d_slot(2)
+            self.d_store_val(v.at(0), ty)
+            loc := self.d_slot_loc(sl)
+            m := self.d_slot_mem(loc)
+            self.a.lea(R_RDI, m)
+            if op == none {
+                if owns_heap(ty) {
+                    self.a.push(R_RDI)
+                    self.a.load(R_RDI, mm(R_RDI, 0))
+                    self.drop_rdi(ty)
+                    self.a.pop(R_RDI)
+                }
+                self.d_load_val(v.at(0), ty)
+                self.d_store_item(mm(R_RDI, 0), ty)
+            } else {
+                self.a.push(R_RDI)
+                self.d_load_item(mm(R_RDI, 0), ty)
+                self.a.load(R_RCX, v.at(0))
+                self.d_arith(op.value, ty, sp)
+                self.a.pop(R_RDI)
+                self.d_store_item(mm(R_RDI, 0), ty)
+            }
+        case ListAdd(sl, e):
+            lty := self.d_slot_ty(sl)
+            self.d_value_owned(e)
+            v := self.d_slot(2)
+            self.d_store_val(v.at(0), e.ty)
+            loc := self.d_slot_loc(sl)
+            m := self.d_slot_mem(loc)
+            self.a.load(R_RDI, m)
+            self.a.movi(R_RSI, self.prog.types.elem_size(lty))
+            self.call_rt(rt(RT_LISTADD))
+            m2 := self.d_slot_mem(loc)
+            self.a.store(m2, R_RAX)
+            self.a.mov(R_RDI, R_RDX)
+            self.d_load_val(v.at(0), e.ty)
+            self.d_store_item(mm(R_RDI, 0), e.ty)
+        case ListInsert(list, index, value, sp):
+            lty := self.d_slot_ty(list)
+            self.d_value_owned(value)
+            v := self.d_slot(2)
+            self.d_store_val(v.at(0), value.ty)
+            loc := self.d_slot_loc(list)
+            self.d_expr(index)
+            self.a.mov(R_RDX, R_RAX)
+            out := self.d_index_stub(sp, R_RDX, R_RDI)
+            m := self.d_slot_mem(loc)
+            self.a.load(R_RDI, m)
+            self.a.alu_m(ALU_CMP, R_RDX, mm(R_RDI, LS_LEN))
+            self.a.jcc(CC_A, out)
+            self.a.movi(R_RSI, self.prog.types.elem_size(lty))
+            self.call_rt(rt(RT_LISTINSERT))
+            m2 := self.d_slot_mem(loc)
+            self.a.store(m2, R_RAX)
+            self.a.mov(R_RDI, R_RDX)
+            self.d_load_val(v.at(0), value.ty)
+            self.d_store_item(mm(R_RDI, 0), value.ty)
+        case ListClear(sl):
+            lty := self.d_slot_ty(sl)
+            loc := self.d_slot_loc(sl)
+            m := self.d_slot_mem(loc)
+            self.a.load(R_RDI, m)
+            self.clear_list_rdi(lty)
+    }
+}
+
+// rdi = address of item `idx` of `list` (registers), after checking the
+// index is inside the list. Changes rax.
+fn Gen.d_item_addr(mut self, int list, int idx, int item, int.long sp) {
+    out := self.d_index_stub(sp, idx, list)
+    self.a.alu_m(ALU_CMP, idx, mm(list, LS_LEN))
+    self.a.jcc(CC_AE, out)
+    self.d_item_at(list, idx, item)
+}
+
+// rdi = address of item `idx` of `list`, unchecked. Changes rax.
+fn Gen.d_item_at(mut self, int list, int idx, int item) {
+    n := item_size(item)
+    if n == 16 {
+        self.a.mov(R_RAX, idx)
+        self.a.shl_i(R_RAX, 4)
+        self.a.lea(R_RDI, mmi(list, R_RAX, 1, LS_ITEMS))
+    } else {
+        self.a.lea(R_RDI, mmi(list, idx, n, LS_ITEMS))
+    }
+}
+
+// rax (+ rdx for a string) = the list item of type `item` at `m`.
+fn Gen.d_load_item(mut self, Mem m, int item) {
+    n := item_size(item)
+    if n == 16 {
+        self.d_load_val(m, T_STR)
+    } else if n == 8 {
+        self.a.load(R_RAX, m)
+    } else if n == 4 and ty_is_signed(item) {
+        self.a.movsxd_m(R_RAX, m)
+    } else if n == 4 {
+        self.a.load32(R_RAX, m)
+    } else if n == 2 {
+        self.a.load_u16(R_RAX, m)
+        if ty_is_signed(item) {
+            self.a.movsx16(R_RAX, R_RAX)
+        }
+    } else {
+        self.a.load_u8(R_RAX, m)
+    }
+}
+
+// The list item at `m` = rax (+ rdx for a string).
+fn Gen.d_store_item(mut self, Mem m, int item) {
+    n := item_size(item)
+    if n == 16 {
+        self.d_store_val(m, T_STR)
+    } else if n == 8 {
+        self.a.store(m, R_RAX)
+    } else if n == 4 {
+        self.a.store32(m, R_RAX)
+    } else if n == 2 {
+        self.a.store16(m, R_RAX)
+    } else {
+        self.a.store8(m, R_RAX)
+    }
+}
+
+fn Gen.d_replace(mut self, int.long r, int t) {
+    key := ref_key(r)
+    v := self.d_var(key)
+    prev := self.df.cur.get(key, ref_ver(r))
+    old_ty := v.vers[min(prev, v.vers.len - 1)]
+    st := self.d_storage(r)
+    if !st.dyn {
+        self.d_store_val(st.a.at(0), t)
+        if (owns_heap(old_ty) or ty_is_task(old_ty)) and self.d_owned(key, prev) and prev != ref_ver(r) {
+            old := self.d_storage(var_ref(key, prev))
+            if !old.dyn {
+                self.a.load(R_RDI, old.a.at(0))
+                self.drop_rdi(old_ty)
+            }
+        }
+    } else {
+        // new home = the one that isn't current
+        use_a := self.a.label()
+        self.a.load(R_R11, st.p.at(0))
+        self.a.lea(R_RCX, st.a.at(0))
+        self.a.alu(ALU_CMP, R_R11, R_RCX)
+        self.a.jcc(CC_NE, use_a)
+        self.a.lea(R_RCX, st.b.at(0))
+        self.a.bind(use_a)
+        self.d_store_val(mm(R_RCX, 0), t)
+        self.a.store(st.p.at(0), R_RCX)
+        if owns_heap(old_ty) or ty_is_task(old_ty) {
+            self.a.load(R_RDI, mm(R_R11, 0))
+            self.drop_rdi(old_ty)
+        }
+    }
+    self.df.cur[key] = ref_ver(r)
+}
+
+fn Gen.d_for_loop(mut self, ForLoop fl) {
+    DClean[] fresh := []
+    self.df.scopes.add(fresh)
+    depth := self.df.scopes.len - 1
+    self.df.cur[ref_key(fl.var)] = 0
+    self.d_expr(fl.start)
+    vm := self.d_var_base(fl.var)
+    self.a.store(vm, R_RAX)
+    self.d_expr(fl.end)
+    e := self.d_slot(1)
+    self.a.store(e.at(0), R_RAX)
+    signed := ty_is_signed(fl.ty)
+    brk := self.a.label()
+    cont := self.a.label()
+    ge := CC_AE
+    gt := CC_A
+    if signed {
+        ge = CC_GE
+        gt = CC_G
+    }
+    vm2 := self.d_var_base(fl.var)
+    self.a.load(R_RAX, vm2)
+    self.a.alu_m(ALU_CMP, R_RAX, e.at(0))
+    if fl.inclusive {
+        self.a.jcc(gt, brk)
+    } else {
+        self.a.jcc(ge, brk)
+    }
+    top := self.a.here()
+    self.df.loops.add(DLoop(brk = brk, cont = cont, depth = depth))
+    for s in fl.body {
+        self.d_stmt(s)
+    }
+    self.df.loops.pop()
+    self.d_emit_drops(depth)
+    self.a.bind(cont)
+    vm3 := self.d_var_base(fl.var)
+    self.a.load(R_RAX, vm3)
+    if fl.inclusive {
+        self.a.alu_m(ALU_CMP, R_RAX, e.at(0))
+        self.a.jcc(ge, brk)
+        self.a.inc(R_RAX)
+        self.a.store(vm3, R_RAX)
+        self.a.jmp(top)
+    } else {
+        self.a.inc(R_RAX)
+        self.a.store(vm3, R_RAX)
+        self.a.alu_m(ALU_CMP, R_RAX, e.at(0))
+        self.a.jcc(invert(ge), top)
+    }
+    self.a.bind(brk)
+    self.df.scopes.pop()
+}
+
+fn Gen.d_switch(mut self, TExpr? subject, TCase[] cases, Body def) {
+    end := self.a.label()
+    int[] bodies := []
+    for c in cases {
+        bodies.add(self.a.label())
+    }
+    def_l := -1
+    if def.present {
+        def_l = self.a.label()
+    }
+    miss := end
+    if def_l >= 0 {
+        miss = def_l
+    }
+    DClean[] fresh := []
+    self.df.scopes.add(fresh)
+    outer := self.df.scopes.len - 1
+    if subject == none {
+        for i, c in cases {
+            for p in c.pats {
+                switch p {
+                    case CondPat(e): self.d_cond_jump(e, bodies[i], true)
+                    default:
+                }
+            }
+        }
+        self.a.jmp(miss)
+    } else {
+        e := subject.value
+        t := e.ty
+        self.d_expr(e)
+        sl := self.d_slot(ty_slots(t))
+        self.d_store_val(sl.at(0), t)
+        if is_temp(e) {
+            self.df.scopes[outer].add(DClean(temp = true, loc = sl))
+        }
+        if t == T_STR {
+            for i, c in cases {
+                for p in c.pats {
+                    switch p {
+                        case StrPat(s):
+                            self.a.load(R_RDI, sl.at(0))
+                            self.a.load(R_RSI, sl.at(1))
+                            self.lea_lit(R_RDX, s)
+                            self.a.movi(R_RCX, blen(s))
+                            self.call_rt(rt(RT_STREQ))
+                            self.a.test32(R_RAX, R_RAX)
+                            self.a.jcc(CC_NE, bodies[i])
+                        default:
+                    }
+                }
+            }
+            self.a.jmp(miss)
+        } else {
+            self.a.load(R_RAX, sl.at(0))
+            if !self.d_jump_table(cases, bodies, miss) {
+                for i, c in cases {
+                    for p in c.pats {
+                        switch p {
+                            case IntPat(hi, lo):
+                                self.d_cmp_imm(R_RAX, i64_of(lo))
+                                self.a.jcc(CC_E, bodies[i])
+                            case RangePat(lhi, llo, hhi, hlo):
+                                lw := wide_from_bits(lhi, llo)
+                                hw := wide_from_bits(hhi, hlo)
+                                self.a.mov(R_RCX, R_RAX)
+                                self.a.movi(R_RDX, wide_i64(lw))
+                                self.a.alu(ALU_SUB, R_RCX, R_RDX)
+                                self.a.movi(R_RDX, wide_i64(wide_sub(hw, lw)))
+                                self.a.alu(ALU_CMP, R_RCX, R_RDX)
+                                self.a.jcc(CC_BE, bodies[i])
+                            default:
+                        }
+                    }
+                }
+                self.a.jmp(miss)
+            }
+        }
+    }
+    for i, c in cases {
+        self.a.bind(bodies[i])
+        self.d_block(c.body)
+        if c.falls {
+            next := end
+            if i + 1 < cases.len {
+                next = bodies[i + 1]
+            } else if def_l >= 0 {
+                next = def_l
+            }
+            self.a.jmp(next)
+        } else {
+            self.a.jmp(end)
+        }
+    }
+    if def_l >= 0 {
+        self.a.bind(def_l)
+        self.d_block(def.stmts)
+    }
+    self.a.bind(end)
+    self.d_emit_drops(outer)
+    self.df.scopes.pop()
+}
+
+// Dense whole-number cases jump straight to the right body (value in rax).
+fn Gen.d_jump_table(mut self, TCase[] cases, int[] bodies, int miss) -> bool {
+    Wide[] vals := []
+    int[] which := []
+    for i, c in cases {
+        for p in c.pats {
+            switch p {
+                case IntPat(hi, lo):
+                    vals.add(wide_from_bits(hi, lo))
+                    which.add(i)
+                case RangePat(lhi, llo, hhi, hlo):
+                    lw := wide_from_bits(lhi, llo)
+                    hw := wide_from_bits(hhi, hlo)
+                    if wide_cmp(wide_sub(hw, lw), Wide(m0 = 256)) > 0 {
+                        return false
+                    }
+                    x := lw
+                    while wide_cmp(x, hw) <= 0 {
+                        vals.add(x)
+                        which.add(i)
+                        x = wide_add(x, Wide(m0 = 1))
+                    }
+                default:
+                    return false
+            }
+        }
+    }
+    if vals.len < 4 {
+        return false
+    }
+    lo := vals[0]
+    hi := vals[0]
+    for v in vals {
+        if wide_cmp(v, lo) < 0 {
+            lo = v
+        }
+        if wide_cmp(v, hi) > 0 {
+            hi = v
+        }
+    }
+    span := wide_sub(hi, lo)
+    if wide_cmp(span, Wide(m0 = 1024)) > 0 or wide_cmp(span, Wide(m0 = 3 * int.long(vals.len) + 8)) > 0 {
+        return false
+    }
+    n := int(span.lo_bits())
+    int[] map := [-1].repeat(n + 1)
+    for k, v in vals {
+        o := int(wide_sub(v, lo).lo_bits())
+        if map[o] < 0 {
+            map[o] = which[k]
+        }
+    }
+    if !lo.is_zero() {
+        self.a.movi(R_RCX, wide_i64(lo))
+        self.a.alu(ALU_SUB, R_RAX, R_RCX)
+    }
+    self.d_cmp_imm(R_RAX, int.long(n))
+    self.a.jcc(CC_A, miss)
+    table := self.a.label()
+    self.a.lea(R_RCX, rip_label(table))
+    self.a.movsxd_m(R_RAX, mmi(R_RCX, R_RAX, 4, 0))
+    self.a.alu(ALU_ADD, R_RAX, R_RCX)
+    self.a.jmp_r(R_RAX)
+    self.a.bind(table)
+    for o in 0..n + 1 {
+        target := miss
+        if map[o] >= 0 {
+            target = bodies[map[o]]
+        }
+        self.a.table_entry(target, table)
+    }
+    return true
+}
+
+priv fn all_words(Piece[] ps) -> bool {
+    for p in ps {
+        switch p {
+            case Words(t):
+            default: return false
+        }
+    }
+    return true
+}
+
+priv fn words_text(Piece[] ps) -> string {
+    s := ""
+    for p in ps {
+        switch p {
+            case Words(t): s += t
+            default:
+        }
+    }
+    return s
+}
+
+// Writes the pieces to fd 1 (stdout) or 2 (stderr).
+fn Gen.d_print(mut self, Piece[] ps, int fd) {
+    if all_words(ps) {
+        text := words_text(ps)
+        self.a.movi(R_RDI, fd)
+        self.lea_lit(R_RSI, text)
+        self.a.movi(R_RDX, blen(text))
+        self.call_rt(rt(RT_WRITE))
+        return
+    }
+    bl := self.d_build(ps)
+    self.a.lea(R_RDI, bl.at(0))
+    self.call_rt(rt(RT_SBFINISH))
+    self.a.push(R_RAX)
+    self.a.mov(R_RSI, R_RAX)
+    self.a.movi(R_RDI, fd)
+    self.call_rt(rt(RT_WRITE))
+    self.a.pop(R_RDI)
+    self.call_rt(rt(RT_FREE))
+}
+
+// Appends every piece to a new string builder; gives back where it lives.
+fn Gen.d_build(mut self, Piece[] ps) -> DLoc {
+    bl := self.d_slot(3)
+    self.a.movi(R_RAX, 0)
+    for k in 0..3 {
+        self.a.store(bl.at(k), R_RAX)
+    }
+    self.d_build_into(bl, ps)
+    return bl
+}
+
+// Appends the pieces to the builder at bl.
+fn Gen.d_build_into(mut self, DLoc bl, Piece[] ps) {
+    for p in ps {
+        switch p {
+            case Words(t):
+                if t == "" {
+                    continue
+                }
+                self.a.lea(R_RDI, bl.at(0))
+                self.lea_lit(R_RSI, t)
+                self.a.movi(R_RDX, blen(t))
+                self.call_rt(rt(RT_SBAPPEND))
+            case Value(v):
+                self.d_expr(v)
+                t := v.ty
+                if t == T_STR {
+                    temp := is_temp(v)
+                    if temp {
+                        self.a.push(R_RAX)
+                    }
+                    self.a.mov(R_RSI, R_RAX)
+                    self.a.lea(R_RDI, bl.at(0))
+                    self.call_rt(rt(RT_SBAPPEND))
+                    if temp {
+                        self.a.pop(R_RDI)
+                        self.call_rt(rt(RT_FREE))
+                    }
+                } else if t == T_CHAR {
+                    self.a.mov32(R_RSI, R_RAX)
+                    self.a.lea(R_RDI, bl.at(0))
+                    self.call_rt(rt(RT_SBCHAR))
+                } else if t == T_BOOL {
+                    done := self.a.label()
+                    self.lea_lit(R_RSI, "true")
+                    self.a.movi(R_RDX, 4)
+                    self.a.test32(R_RAX, R_RAX)
+                    self.a.jcc(CC_NE, done)
+                    self.lea_lit(R_RSI, "false")
+                    self.a.movi(R_RDX, 5)
+                    self.a.bind(done)
+                    self.a.lea(R_RDI, bl.at(0))
+                    self.call_rt(rt(RT_SBAPPEND))
+                } else if t == T_ADDR {
+                    self.a.mov(R_RSI, R_RAX)
+                    self.a.lea(R_RDI, bl.at(0))
+                    self.call_rt(rt(RT_SBHEX))
+                } else if t == T_F64 {
+                    self.a.mov(R_RSI, R_RAX)
+                    self.a.lea(R_RDI, bl.at(0))
+                    self.call_rt(rt(RT_SBDOUBLE))
+                } else if ty_is_enum(t) {
+                    self.a.mov(R_RSI, R_RAX)
+                    self.a.lea(R_RDI, bl.at(0))
+                    self.call_rt(rt_of(RT_SBENUM, ty_num(t), 0))
+                } else if ty_is_struct(t) {
+                    temp := is_temp(v)
+                    if temp {
+                        self.a.push(R_RAX)
+                    }
+                    self.a.mov(R_RSI, R_RAX)
+                    self.a.lea(R_RDI, bl.at(0))
+                    self.call_rt(rt_of(RT_SBSTRUCT, ty_num(t), 0))
+                    if temp {
+                        self.a.pop(R_RDI)
+                        self.drop_rdi(t)
+                    }
+                } else if ty_is_list(t) {
+                    temp := is_temp(v)
+                    if temp {
+                        self.a.push(R_RAX)
+                    }
+                    self.a.mov(R_RSI, R_RAX)
+                    self.a.lea(R_RDI, bl.at(0))
+                    if self.prog.types.is_opt(t) {
+                        // shown alone: a string as it is
+                        self.call_rt(rt_of(RT_SBOPT, ty_num(t), 1))
+                    } else {
+                        self.sb_list_rsi(t)
+                    }
+                    if temp {
+                        self.a.pop(R_RDI)
+                        self.drop_rdi(t)
+                    }
+                } else if t != T_VOID and t != T_NEVER {
+                    self.a.mov(R_RSI, R_RAX)
+                    self.a.lea(R_RDI, bl.at(0))
+                    if ty_is_signed(t) {
+                        self.a.movi(R_RDX, 1)
+                    } else {
+                        self.a.movi(R_RDX, 0)
+                    }
+                    self.call_rt(rt(RT_SBINT))
+                }
+        }
+    }
+}
+
+// ---------- expressions ----------
+
+fn d_cc_for(BinOp op, bool signed) -> int {
+    switch op {
+        case BinOp.Eq: return CC_E
+        case BinOp.Ne: return CC_NE
+        case BinOp.Lt:
+            if signed {
+                return CC_L
+            }
+            return CC_B
+        case BinOp.Le:
+            if signed {
+                return CC_LE
+            }
+            return CC_BE
+        case BinOp.Gt:
+            if signed {
+                return CC_G
+            }
+            return CC_A
+        default:
+            if signed {
+                return CC_GE
+            }
+            return CC_AE
+    }
+}
+
+fn Gen.d_cond_jump(mut self, TExpr e, int target, bool when) {
+    switch e.kind {
+        case Bool(b):
+            if b == when {
+                self.a.jmp(target)
+            }
+            return
+        case Unary(op, a):
+            if op == UnOp.Not {
+                self.d_cond_jump(a, target, !when)
+                return
+            }
+        case Binary(op, a, b):
+            if op == BinOp.And {
+                if when {
+                    skip := self.a.label()
+                    self.d_cond_jump(a, skip, false)
+                    self.d_cond_jump(b, target, true)
+                    self.a.bind(skip)
+                } else {
+                    self.d_cond_jump(a, target, false)
+                    self.d_cond_jump(b, target, false)
+                }
+                return
+            }
+            if op == BinOp.Or {
+                if when {
+                    self.d_cond_jump(a, target, true)
+                    self.d_cond_jump(b, target, true)
+                } else {
+                    skip := self.a.label()
+                    self.d_cond_jump(a, skip, true)
+                    self.d_cond_jump(b, target, false)
+                    self.a.bind(skip)
+                }
+                return
+            }
+            if binop_is_compare(op) and a.ty != T_F64 {
+                self.d_operands(a, b)
+                self.a.alu(ALU_CMP, R_RAX, R_RCX)
+                cc := d_cc_for(op, ty_is_signed(a.ty))
+                if when {
+                    self.a.jcc(cc, target)
+                } else {
+                    self.a.jcc(invert(cc), target)
+                }
+                return
+            }
+        default:
+    }
+    self.d_expr(e)
+    self.a.test32(R_RAX, R_RAX)
+    if when {
+        self.a.jcc(CC_NE, target)
+    } else {
+        self.a.jcc(CC_E, target)
+    }
+}
+
+// rax = left, rcx = right
+fn Gen.d_operands(mut self, TExpr a, TExpr b) {
+    switch b.kind {
+        case Int(hi, lo):
+            self.d_expr(a)
+            self.a.movi(R_RCX, i64_of(lo))
+            return
+        default:
+    }
+    self.d_expr(a)
+    self.a.push(R_RAX)
+    self.d_expr(b)
+    self.a.mov(R_RCX, R_RAX)
+    self.a.pop(R_RAX)
+}
+
+fn Gen.d_fit_msg(self, int ty) -> string {
+    return "the result doesn't fit in {self.d_type_name(ty)} ({range_text(ty)})"
+}
+
+// rax = rax `op` rcx, as type `ty`, with the checks the build asks for.
+fn Gen.d_arith(mut self, BinOp op, int ty, int.long sp) {
+    if ty == T_F64 and op == BinOp.Rem {
+        self.a.mov(R_RDI, R_RAX)
+        self.a.mov(R_RSI, R_RCX)
+        self.call_rt(rt(RT_FMOD))
+        return
+    }
+    if ty == T_F64 {
+        self.a.movq_xr(0, R_RAX)
+        self.a.movq_xr(1, R_RCX)
+        if op == BinOp.Add {
+            self.a.addsd(0, 1)
+        } else if op == BinOp.Sub {
+            self.a.subsd(0, 1)
+        } else if op == BinOp.Mul {
+            self.a.mulsd(0, 1)
+        } else {
+            self.a.divsd(0, 1)
+        }
+        self.a.movq_rx(R_RAX, 0)
+        return
+    }
+    if ty == T_CHAR {
+        alu := ALU_ADD
+        if op == BinOp.Sub {
+            alu = ALU_SUB
+        }
+        self.a.alu(alu, R_RAX, R_RCX)
+        bad := self.d_stub(sp, "this isn't a valid char (chars go from 0 to 1114111)")
+        self.a.movi(R_RCX, 0x10FFFF)
+        self.a.alu(ALU_CMP, R_RAX, R_RCX)
+        self.a.jcc(CC_A, bad)
+        return
+    }
+    signed := ty_is_signed(ty)
+    wide := ty_bits(ty) == 64
+    of := -1
+    if self.debug {
+        of = self.d_stub(sp, self.d_fit_msg(ty))
+    }
+    if op == BinOp.Add or op == BinOp.Sub {
+        if op == BinOp.Add {
+            self.a.alu(ALU_ADD, R_RAX, R_RCX)
+        } else {
+            self.a.alu(ALU_SUB, R_RAX, R_RCX)
+        }
+        if signed {
+            self.d_overflow(ty, of, CC_O)
+        } else {
+            self.d_overflow(ty, of, CC_B)
+        }
+    } else if op == BinOp.Mul {
+        if !signed and wide {
+            self.a.mul(R_RCX)
+            if of >= 0 {
+                self.a.jcc(CC_O, of)
+            }
+        } else {
+            self.a.imul(R_RAX, R_RCX)
+            self.d_overflow(ty, of, CC_O)
+        }
+    } else if op == BinOp.Div or op == BinOp.Rem {
+        z := self.d_stub(sp, "dividing by zero")
+        self.a.test(R_RCX, R_RCX)
+        self.a.jcc(CC_E, z)
+        if signed {
+            done := self.a.label()
+            if wide {
+                // i64 min / -1 doesn't fit and would crash the CPU instruction
+                normal := self.a.label()
+                self.a.alui(ALU_CMP, R_RCX, -1)
+                self.a.jcc(CC_NE, normal)
+                if op == BinOp.Div {
+                    self.a.neg(R_RAX)
+                    if of >= 0 {
+                        self.a.jcc(CC_O, of)
+                    }
+                } else {
+                    self.a.movi(R_RAX, 0)
+                }
+                self.a.jmp(done)
+                self.a.bind(normal)
+            }
+            self.a.cqo()
+            self.a.idiv(R_RCX)
+            if op == BinOp.Rem {
+                self.a.mov(R_RAX, R_RDX)
+            } else if !wide {
+                self.d_overflow(ty, of, CC_O)
+            }
+            self.a.bind(done)
+        } else {
+            self.a.movi(R_RDX, 0)
+            self.a.div(R_RCX)
+            if op == BinOp.Rem {
+                self.a.mov(R_RAX, R_RDX)
+            }
+        }
+    } else if op == BinOp.Shl {
+        self.a.shl_cl(R_RAX)
+        self.d_wrap(ty)
+    } else if op == BinOp.Shr {
+        if signed {
+            self.a.sar_cl(R_RAX)
+        } else {
+            self.a.shr_cl(R_RAX)
+        }
+    } else if op == BinOp.BitAnd {
+        self.a.alu(ALU_AND, R_RAX, R_RCX)
+    } else if op == BinOp.BitOr {
+        self.a.alu(ALU_OR, R_RAX, R_RCX)
+    } else if op == BinOp.BitXor {
+        self.a.alu(ALU_XOR, R_RAX, R_RCX)
+    }
+}
+
+// After an add/sub/mul: report (debug) or wrap (release).
+fn Gen.d_overflow(mut self, int ty, int of, int flag) {
+    if of < 0 {
+        self.d_wrap(ty)
+    } else if ty_bits(ty) == 64 {
+        self.a.jcc(flag, of)
+    } else {
+        self.d_check_fit(ty, of)
+    }
+}
+
+// The value moved out of a temporary: the temporary mustn't free it, and
+// goes itself (keeps rax, rdx).
+fn Gen.d_drop_temp_after(mut self, DLoc ls, int ty) {
+    self.a.push(R_RDX)
+    self.a.push(R_RAX)
+    self.a.load(R_RDI, ls.at(0))
+    self.drop_rdi(ty)
+    self.a.pop(R_RAX)
+    self.a.pop(R_RDX)
+}
+
+fn Gen.d_expr(mut self, TExpr e) {
+    switch e.kind {
+        case Int(hi, lo):
+            self.a.movi(R_RAX, i64_of(lo))
+        case Float(bits):
+            self.a.movi(R_RAX, i64_of(bits))
+        case Bool(b):
+            if b {
+                self.a.movi(R_RAX, 1)
+            } else {
+                self.a.movi(R_RAX, 0)
+            }
+        case Str(s):
+            self.lea_lit(R_RAX, s)
+            self.a.movi(R_RDX, blen(s))
+        case Load(p):
+            m := self.d_place_mem(p)
+            self.d_load_val(m, e.ty)
+        case Take(p):
+            // the value, and the variable left empty
+            m := self.d_place_mem(p)
+            self.d_load_val(m, e.ty)
+            if ty_is_list(e.ty) {
+                self.lea_empty_list(R_RCX)
+            } else {
+                self.a.movi(R_RCX, 0)
+            }
+            self.a.store(m, R_RCX)
+            if e.ty == T_STR {
+                self.a.store(mem_plus(m, 8), R_RCX)
+            }
+        case TakeField(p, sid, i):
+            // the field's value, and the field left empty
+            f := self.prog.types.structs[sid].fields[i]
+            m := self.d_place_mem(p)
+            self.a.load(R_RDI, m)
+            self.d_load_item(mm(R_RDI, f.off), f.ty)
+            if owns_heap(f.ty) {
+                self.a.movi(R_RCX, 0)
+                self.a.store(mm(R_RDI, f.off), R_RCX)
+            }
+        case Unary(op, a):
+            self.d_expr(a)
+            if op == UnOp.Not {
+                self.a.alui32(ALU_XOR, R_RAX, 1)
+            } else if op == UnOp.BitNot {
+                self.a.not_r(R_RAX)
+                self.d_wrap(e.ty)
+            } else if e.ty == T_F64 {
+                // flip the sign bit
+                self.a.movi(R_RCX, -9223372036854775807 - 1)
+                self.a.alu(ALU_XOR, R_RAX, R_RCX)
+            } else {
+                self.a.neg(R_RAX)
+                of := -1
+                if self.debug {
+                    of = self.d_stub(e.span, self.d_fit_msg(e.ty))
+                }
+                self.d_overflow(e.ty, of, CC_O)
+            }
+        case Binary(op, a, b):
+            if op == BinOp.And or op == BinOp.Or {
+                no := self.a.label()
+                done := self.a.label()
+                self.d_cond_jump(e, no, false)
+                self.a.movi(R_RAX, 1)
+                self.a.jmp(done)
+                self.a.bind(no)
+                self.a.movi(R_RAX, 0)
+                self.a.bind(done)
+            } else if binop_is_compare(op) and a.ty == T_F64 {
+                self.d_operands(a, b)
+                self.d_fcmp(op)
+            } else if binop_is_compare(op) {
+                self.d_operands(a, b)
+                self.a.alu(ALU_CMP, R_RAX, R_RCX)
+                self.a.setcc(d_cc_for(op, ty_is_signed(a.ty)), R_RAX)
+                self.a.movzx8(R_RAX, R_RAX)
+            } else {
+                self.d_operands(a, b)
+                self.d_arith(op, e.ty, e.span)
+            }
+        case Cast(a):
+            self.d_cast(a, e.ty, e.span)
+        case Call(fid, args):
+            self.d_call(fid, args)
+        case StrLen(a):
+            self.d_expr(a)
+            temp := is_temp(a)
+            if temp {
+                self.a.push(R_RAX)
+            }
+            self.a.mov(R_RDI, R_RAX)
+            self.a.mov(R_RSI, R_RDX)
+            self.call_rt(rt(RT_STRCHARS))
+            if temp {
+                self.a.pop(R_RDI)
+                self.a.push(R_RAX)
+                self.call_rt(rt(RT_FREE))
+                self.a.pop(R_RAX)
+            }
+        case RandRange(a, b):
+            self.d_expr(a)
+            at := self.d_slot(1)
+            self.a.store(at.at(0), R_RAX)
+            self.d_expr(b)
+            self.a.mov(R_RSI, R_RAX)
+            self.a.load(R_RDI, at.at(0))
+            bad := self.d_stub(e.span, "random(a, b) needs a to be at most b")
+            self.a.alu(ALU_CMP, R_RDI, R_RSI)
+            self.a.jcc(CC_G, bad)
+            self.call_rt(rt(RT_RANDRANGE))
+        case StrAt(s, i):
+            self.d_expr(s)
+            ss := self.d_slot(2)
+            self.d_store_val(ss.at(0), T_STR)
+            self.d_expr(i)
+            self.a.mov(R_RDX, R_RAX)
+            self.a.load(R_RDI, ss.at(0))
+            self.a.load(R_RSI, ss.at(1))
+            self.call_rt(rt(RT_STRAT))
+            if is_temp(s) {
+                self.a.push(R_RAX)
+                self.a.load(R_RDI, ss.at(0))
+                self.call_rt(rt(RT_FREE))
+                self.a.pop(R_RAX)
+            }
+            bad := self.d_stub(e.span, "this index is outside the string")
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_S, bad)
+        case StrDecode(s, i):
+            self.d_str_step(s, i, rt(RT_STRDECODE))
+        case StrNext(s, i):
+            self.d_str_step(s, i, rt(RT_STRNEXT))
+        case StrEq(a, b):
+            self.d_expr(a)
+            sa := self.d_slot(2)
+            self.d_store_val(sa.at(0), T_STR)
+            self.d_expr(b)
+            sb := self.d_slot(2)
+            self.d_store_val(sb.at(0), T_STR)
+            self.a.load(R_RDI, sa.at(0))
+            self.a.load(R_RSI, sa.at(1))
+            self.a.load(R_RDX, sb.at(0))
+            self.a.load(R_RCX, sb.at(1))
+            self.call_rt(rt(RT_STREQ))
+            if is_temp(a) or is_temp(b) {
+                self.a.push(R_RAX)
+                if is_temp(a) {
+                    self.a.load(R_RDI, sa.at(0))
+                    self.call_rt(rt(RT_FREE))
+                }
+                if is_temp(b) {
+                    self.a.load(R_RDI, sb.at(0))
+                    self.call_rt(rt(RT_FREE))
+                }
+                self.a.pop(R_RAX)
+            }
+        case Concat(ps):
+            if all_words(ps) {
+                text := words_text(ps)
+                self.lea_lit(R_RAX, text)
+                self.a.movi(R_RDX, blen(text))
+                return
+            }
+            bl := self.d_build(ps)
+            self.a.lea(R_RDI, bl.at(0))
+            self.call_rt(rt(RT_SBFINISH))
+        case Address(p):
+            m := self.d_place_mem(p)
+            self.a.lea(R_RAX, m)
+        case Input(prompt, has_place, place, secret):
+            self.d_input(prompt, has_place, place, secret)
+        case Exit(a):
+            self.d_expr(a)
+            self.exit_rax()
+        case Spawn(fid, args):
+            self.d_spawn(fid, args, false)
+        case Thread(fid, args):
+            self.d_spawn(fid, args, true)
+        case Await(p):
+            thread := ty_is_thread(self.d_place_ty(p))
+            msg := "there's no task here to await (it was awaited already)"
+            if thread {
+                msg = "there's no thread here to await (it was awaited already)"
+            }
+            gone := self.d_stub(e.span, msg)
+            m := self.d_place_mem(p)
+            self.a.load(R_RAX, m)
+            m2 := self.d_place_mem(p)
+            self.a.store_imm(m2, 0)
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_E, gone)
+            self.a.mov(R_RDI, R_RAX)
+            if thread {
+                self.call_rt(rt(RT_THREADJOIN))
+            } else {
+                self.call_rt(rt(RT_TASKAWAIT))
+            }
+        case AwaitAll(p):
+            // the variable is left an empty list
+            res := task_result(self.d_place_ty(p))
+            m := self.d_place_mem(p)
+            self.a.load(R_RDI, m)
+            self.lea_empty_list(R_RAX)
+            m2 := self.d_place_mem(p)
+            self.a.store(m2, R_RAX)
+            if res == T_VOID {
+                self.call_rt(rt(RT_THREADLISTDROP))
+            } else {
+                self.call_rt(rt_of(RT_THREADAWAITALL, item_size(res), 0))
+            }
+        case TaskDone(p):
+            thread := ty_is_thread(self.d_place_ty(p))
+            m := self.d_place_mem(p)
+            self.a.load(R_RDI, m)
+            if thread {
+                self.call_rt(rt(RT_THREADDONE))
+            } else {
+                self.call_rt(rt(RT_TASKISDONE))
+            }
+        case Key(a):
+            self.d_expr(a)
+            self.a.mov(R_RDI, R_RAX)
+            self.call_rt(rt(RT_KEY))
+        case Wait(a, how):
+            self.d_expr(a)
+            self.a.mov(R_RDI, R_RAX)
+            switch how {
+                case WaitIn.Ns: self.call_rt(rt(RT_WAITNS))
+                case WaitIn.Ms: self.call_rt(rt(RT_WAITMS))
+                default: self.call_rt(rt(RT_WAITMSF))
+            }
+        case Clock:
+            self.call_rt(rt(RT_CLOCK))
+        case ListLit(items):
+            if items.len == 0 {
+                self.lea_empty_list(R_RAX)
+                return
+            }
+            size := self.prog.types.elem_size(e.ty)
+            self.a.movi(R_RDI, items.len)
+            self.a.movi(R_RSI, size)
+            self.call_rt(rt(RT_LISTNEW))
+            l := self.d_slot(1)
+            self.a.store(l.at(0), R_RAX)
+            for k, it in items {
+                self.d_value_owned(it)
+                self.a.load(R_RCX, l.at(0))
+                self.d_store_item(mm(R_RCX, LS_ITEMS + size * k), it.ty)
+            }
+            self.a.load(R_RAX, l.at(0))
+        case Index(l, i):
+            self.d_expr(l)
+            ls := self.d_slot(1)
+            self.a.store(ls.at(0), R_RAX)
+            self.d_expr(i)
+            self.a.mov(R_RDX, R_RAX)
+            self.a.load(R_RCX, ls.at(0))
+            self.d_item_addr(R_RCX, R_RDX, e.ty, e.span)
+            self.d_load_item(mm(R_RDI, 0), e.ty)
+            if is_temp(l) {
+                if owns_heap(e.ty) {
+                    // moved out: the list mustn't free it
+                    self.a.movi(R_RCX, 0)
+                    self.a.store(mm(R_RDI, 0), R_RCX)
+                }
+                self.d_drop_temp_after(ls, l.ty)
+            }
+        case OptValue(x):
+            // item 0, or the program stops: there's none
+            self.d_expr(x)
+            ls := self.d_slot(1)
+            self.a.store(ls.at(0), R_RAX)
+            none_l := self.d_stub(e.span, "this has no value: it's none")
+            self.a.alui_m(ALU_CMP, mm(R_RAX, LS_LEN), 0)
+            self.a.jcc(CC_E, none_l)
+            self.a.lea(R_RDI, mm(R_RAX, LS_ITEMS))
+            self.d_load_item(mm(R_RDI, 0), e.ty)
+            if is_temp(x) {
+                if owns_heap(e.ty) {
+                    // moved out: the optional mustn't free it
+                    self.a.movi(R_RCX, 0)
+                    self.a.store(mm(R_RDI, 0), R_RCX)
+                }
+                self.d_drop_temp_after(ls, x.ty)
+            }
+        case OptOr(x, d):
+            // item 0 (its own), or d
+            none_l := self.a.label()
+            done := self.a.label()
+            self.d_expr(x)
+            ls := self.d_slot(1)
+            self.a.store(ls.at(0), R_RAX)
+            self.a.alui_m(ALU_CMP, mm(R_RAX, LS_LEN), 0)
+            self.a.jcc(CC_E, none_l)
+            self.a.lea(R_RDI, mm(R_RAX, LS_ITEMS))
+            self.d_load_item(mm(R_RDI, 0), e.ty)
+            if owns_heap(e.ty) {
+                if is_temp(x) {
+                    self.a.movi(R_RCX, 0)
+                    self.a.store(mm(R_RDI, 0), R_RCX)
+                } else {
+                    self.d_copy_rax(e.ty)
+                }
+            }
+            self.a.jmp(done)
+            self.a.bind(none_l)
+            self.d_value_owned(d)
+            self.a.bind(done)
+            if is_temp(x) {
+                self.d_drop_temp_after(ls, x.ty)
+            }
+        case StructNew(id, fields):
+            def := self.prog.types.structs[id]
+            self.a.movi(R_RDI, def.size)
+            self.call_rt(rt(RT_ALLOC))
+            ps := self.d_slot(1)
+            self.a.store(ps.at(0), R_RAX)
+            for k, f in def.fields {
+                if k >= fields.len {
+                    break
+                }
+                self.d_value_owned(fields[k])
+                self.a.load(R_RCX, ps.at(0))
+                self.d_store_item(mm(R_RCX, f.off), f.ty)
+            }
+            self.a.load(R_RAX, ps.at(0))
+        case Field(b, i):
+            f := self.prog.types.structs[ty_num(b.ty)].fields[i]
+            self.d_expr(b)
+            self.a.mov(R_RDI, R_RAX)
+            self.d_load_item(mm(R_RDI, f.off), f.ty)
+            if is_temp(b) {
+                if owns_heap(f.ty) {
+                    // moved out: the struct mustn't free it
+                    self.a.movi(R_RCX, 0)
+                    self.a.store(mm(R_RDI, f.off), R_RCX)
+                }
+                self.a.push(R_RDX)
+                self.a.push(R_RAX)
+                self.drop_rdi(b.ty)
+                self.a.pop(R_RAX)
+                self.a.pop(R_RDX)
+            }
+        case ListLen(l):
+            self.d_expr(l)
+            if is_temp(l) {
+                self.a.load(R_RCX, mm(R_RAX, LS_LEN))
+                self.a.push(R_RCX)
+                self.a.mov(R_RDI, R_RAX)
+                self.drop_rdi(l.ty)
+                self.a.pop(R_RAX)
+            } else {
+                self.a.load(R_RAX, mm(R_RAX, LS_LEN))
+            }
+        case File(op, args):
+            self.d_file(op, args, e.span)
+        case Parse(a):
+            self.d_parse(a, e.ty, e.span)
+        case ListRemove(sl, i):
+            lty := self.d_slot_ty(sl)
+            loc := self.d_slot_loc(sl)
+            self.d_expr(i)
+            at := self.d_slot(1)
+            self.a.store(at.at(0), R_RAX)
+            self.a.mov(R_RDX, R_RAX)
+            m := self.d_slot_mem(loc)
+            self.a.load(R_RCX, m)
+            item := self.prog.types.elem(lty)
+            self.d_item_addr(R_RCX, R_RDX, item, e.span)
+            self.d_load_item(mm(R_RDI, 0), item)
+            it := self.d_slot(2)
+            self.d_store_val(it.at(0), T_STR)
+            m2 := self.d_slot_mem(loc)
+            self.a.load(R_RDI, m2)
+            self.a.movi(R_RSI, self.prog.types.elem_size(lty))
+            self.a.load(R_RDX, at.at(0))
+            self.call_rt(rt(RT_LISTREMOVE))
+            self.d_load_val(it.at(0), T_STR)
+        case Args:
+            self.rt_label(rt(RT_ARGSINIT))
+            a := self.bss("args", 8)
+            self.a.load(R_RAX, a)
+        case ListPop(sl):
+            lty := self.d_slot_ty(sl)
+            empty := self.d_stub(e.span, "pop() on an empty list")
+            loc := self.d_slot_loc(sl)
+            m := self.d_slot_mem(loc)
+            self.a.load(R_RCX, m)
+            self.a.load(R_RDX, mm(R_RCX, LS_LEN))
+            self.a.test(R_RDX, R_RDX)
+            self.a.jcc(CC_E, empty)
+            self.a.dec(R_RDX)
+            self.a.store(mm(R_RCX, LS_LEN), R_RDX)
+            item := self.prog.types.elem(lty)
+            self.d_item_at(R_RCX, R_RDX, item)
+            self.d_load_item(mm(R_RDI, 0), item)
+        case Method(m, args):
+            self.d_method(m, args, e.ty)
+    }
+}
+
+fn Gen.d_str_step(mut self, TExpr s, TExpr i, int.long r) {
+    self.d_expr(s)
+    ss := self.d_slot(2)
+    self.d_store_val(ss.at(0), T_STR)
+    self.d_expr(i)
+    self.a.mov(R_RDX, R_RAX)
+    self.a.load(R_RDI, ss.at(0))
+    self.a.load(R_RSI, ss.at(1))
+    self.call_rt(r)
+    if is_temp(s) {
+        self.a.push(R_RAX)
+        self.a.load(R_RDI, ss.at(0))
+        self.call_rt(rt(RT_FREE))
+        self.a.pop(R_RAX)
+    }
+}
+
+fn Gen.d_file(mut self, FileOp op, TExpr[] args, int.long sp) {
+    self.d_expr(args[0])
+    ps := self.d_slot(2)
+    self.d_store_val(ps.at(0), T_STR)
+    ds := self.d_slot(2)
+    if args.len > 1 {
+        self.d_expr(args[1])
+        self.d_store_val(ds.at(0), T_STR)
+    }
+    self.d_load_val(ps.at(0), T_STR)
+    self.a.mov(R_RDI, R_RAX)
+    self.a.mov(R_RSI, R_RDX)
+    switch op {
+        case FileOp.Read: self.call_rt(rt(RT_FILEREAD))
+        case FileOp.Exists: self.call_rt(rt(RT_FILEEXISTS))
+        case FileOp.Delete: self.call_rt(rt(RT_FILEDELETE))
+        default:
+            self.a.load(R_RDX, ds.at(0))
+            self.a.load(R_RCX, ds.at(1))
+            if op == FileOp.Append {
+                self.a.movi(R_R8, 2)
+            } else {
+                self.a.movi(R_R8, 1)
+            }
+            self.call_rt(rt(RT_FILEWRITE))
+    }
+    DLoc[] temps := []
+    if is_temp(args[0]) {
+        temps.add(ps)
+    }
+    if args.len > 1 and is_temp(args[1]) {
+        temps.add(ds)
+    }
+    if temps.len > 0 {
+        self.a.push(R_RAX)
+        self.a.push(R_RDX)
+        for s in temps {
+            self.a.load(R_RDI, s.at(0))
+            self.call_rt(rt(RT_FREE))
+        }
+        self.a.pop(R_RDX)
+        self.a.pop(R_RAX)
+    }
+    if op == FileOp.Read {
+        self.d_file_errors(R_RDX, op, sp)
+    } else if op != FileOp.Exists {
+        self.d_file_errors(R_RAX, op, sp)
+    }
+}
+
+fn Gen.d_parse_msg(self, int dst) -> string {
+    if dst == T_F64 {
+        return "this text isn't a number"
+    }
+    return "this text isn't a whole number that fits in {self.d_type_name(dst)} ({ty_min(dst).text()} to {ty_max(dst).text()})"
+}
+
+fn Gen.d_parse(mut self, TExpr a, int dst, int.long sp) {
+    self.d_expr(a)
+    temp := is_temp(a)
+    if temp {
+        self.a.push(R_RAX)
+    }
+    bad := self.d_stub(sp, self.d_parse_msg(dst))
+    self.a.mov(R_RDI, R_RAX)
+    self.a.mov(R_RSI, R_RDX)
+    if ty_is_signed(dst) {
+        self.a.movi(R_RDX, 1)
+    } else {
+        self.a.movi(R_RDX, 0)
+    }
+    if dst == T_F64 {
+        self.call_rt(rt(RT_PARSEDOUBLE))
+    } else {
+        self.call_rt(rt(RT_PARSEINT))
+    }
+    if temp {
+        self.a.pop(R_RDI)
+        self.a.push(R_RAX)
+        self.a.push(R_RDX)
+        self.call_rt(rt(RT_FREE))
+        self.a.pop(R_RDX)
+        self.a.pop(R_RAX)
+    }
+    self.a.test(R_RDX, R_RDX)
+    self.a.jcc(CC_E, bad)
+    if ty_is_int(dst) and ty_bits(dst) < 64 {
+        if ty_is_signed(dst) {
+            self.d_cmp_imm(R_RAX, wide_i64(ty_min(dst)))
+            self.a.jcc(CC_L, bad)
+            self.d_cmp_imm(R_RAX, wide_i64(ty_max(dst)))
+            self.a.jcc(CC_G, bad)
+        } else {
+            self.d_cmp_imm(R_RAX, wide_i64(ty_max(dst)))
+            self.a.jcc(CC_A, bad)
+        }
+    }
+}
+
+fn Gen.d_method(mut self, Meth m, TExpr[] args, int ty) {
+    // every value to its own slot first: working one out can call routines
+    DLoc[] slots := []
+    for a in args {
+        self.d_expr(a)
+        sl := self.d_slot(ty_slots(a.ty))
+        self.d_store_val(sl.at(0), a.ty)
+        slots.add(sl)
+    }
+    // the first six words in registers, the rest on the stack (the last
+    // pushed first), as for a function's parameters
+    regs := [R_RDI, R_RSI, R_RDX, R_RCX, R_R8, R_R9]
+    Mem[] words := []
+    for k, a in args {
+        for w in 0..ty_slots(a.ty) {
+            words.add(slots[k].at(w))
+        }
+    }
+    k := words.len - 1
+    while k >= 6 {
+        self.a.load(R_RAX, words[k])
+        self.a.push(R_RAX)
+        k -= 1
+    }
+    for j in 0..min(words.len, 6) {
+        self.a.load(regs[j], words[j])
+    }
+    self.call_rt(meth_rt(m))
+    if m.which == M.WrapAdd or m.which == M.WrapSub or m.which == M.WrapMul {
+        // (worked out in 64 bits: back to the type's size)
+        self.d_wrap(ty)
+    }
+    if words.len > 6 {
+        self.a.alui(ALU_ADD, R_RSP, 8 * (words.len - 6))
+    }
+    any_temp := false
+    for a in args {
+        if is_temp(a) {
+            any_temp = true
+        }
+    }
+    if any_temp {
+        self.a.push(R_RDX)
+        self.a.push(R_RAX)
+        for j, a in args {
+            if is_temp(a) {
+                self.a.load(R_RDI, slots[j].at(0))
+                self.drop_rdi(a.ty)
+            }
+        }
+        self.a.pop(R_RAX)
+        self.a.pop(R_RDX)
+    }
+}
+
+// Starts a task or a thread: the arguments are pushed like for a call, and
+// it gets its own copy of each string (a thread: of each string, list and
+// struct).
+fn Gen.d_spawn(mut self, int fid, TArg[] args, bool thread) {
+    pushed := 0
+    for a in args {
+        switch a {
+            case Val(v):
+                self.d_value_owned(v)
+                if v.ty == T_STR {
+                    self.a.push(R_RDX)
+                    self.a.push(R_RAX)
+                    pushed += 2
+                } else if v.ty != T_VOID and v.ty != T_NEVER {
+                    self.a.push(R_RAX)
+                    pushed += 1
+                }
+            default:
+        }
+    }
+    self.spawn_call(fid, pushed, thread)
+    if pushed > 0 {
+        self.a.alui(ALU_ADD, R_RSP, 8 * pushed)
+    }
+}
+
+fn Gen.d_cast(mut self, TExpr a, int dst, int.long sp) {
+    self.d_expr(a)
+    from := a.ty
+    if from == dst or from == T_NEVER {
+        return
+    }
+    if dst == T_F64 {
+        self.d_to_double(from)
+        return
+    }
+    msg := "this value doesn't fit in {self.d_type_name(dst)} ({range_text(dst)})"
+    if from == T_F64 {
+        bad := self.d_stub(sp, msg)
+        self.d_from_double(dst, bad)
+        return
+    }
+    if ty_is_int(dst) {
+        if from == T_BOOL or (wide_cmp(ty_min(from), ty_min(dst)) >= 0 and wide_cmp(ty_max(from), ty_max(dst)) <= 0) {
+            return
+        }
+        bad := self.d_stub(sp, msg)
+        if (from == T_U64 and ty_is_signed(dst)) or (ty_is_signed(from) and dst == T_U64) {
+            self.a.test(R_RAX, R_RAX)
+            self.a.jcc(CC_S, bad)
+        }
+        if ty_bits(dst) < 64 {
+            self.d_check_fit(dst, bad)
+        }
+    } else if dst == T_CHAR {
+        bad := self.d_stub(sp, "this value isn't a char (chars go from 0 to 1114111)")
+        self.a.movi(R_RCX, 0x10FFFF)
+        self.a.alu(ALU_CMP, R_RAX, R_RCX)
+        self.a.jcc(CC_A, bad)
+    }
+}
+
+// rax = (a cc b) for doubles in rax (a) and rcx (b); false when either is
+// NaN, except for !=.
+fn Gen.d_fcmp(mut self, BinOp op) {
+    self.a.movq_xr(0, R_RAX)
+    self.a.movq_xr(1, R_RCX)
+    if op == BinOp.Lt or op == BinOp.Le {
+        self.a.ucomisd(1, 0)
+    } else {
+        self.a.ucomisd(0, 1)
+    }
+    if op == BinOp.Gt or op == BinOp.Lt {
+        self.a.setcc(CC_A, R_RAX)
+    } else if op == BinOp.Ge or op == BinOp.Le {
+        self.a.setcc(CC_AE, R_RAX)
+    } else if op == BinOp.Eq {
+        self.a.setcc(CC_E, R_RAX)
+        self.a.setcc(CC_NP, R_RCX)
+        self.a.alu32(ALU_AND, R_RAX, R_RCX)
+    } else {
+        self.a.setcc(CC_NE, R_RAX)
+        self.a.setcc(CC_P, R_RCX)
+        self.a.alu32(ALU_OR, R_RAX, R_RCX)
+    }
+    self.a.movzx8(R_RAX, R_RAX)
+}
+
+// rax = the whole number of type `from` in rax, as a double.
+fn Gen.d_to_double(mut self, int from) {
+    if from == T_U64 {
+        // above 2^63 cvtsi2sd sees a negative number: halve, keeping the
+        // lowest bit so it still rounds right, and double again
+        big := self.a.label()
+        done := self.a.label()
+        self.a.test(R_RAX, R_RAX)
+        self.a.jcc(CC_S, big)
+        self.a.cvtsi2sd(0, R_RAX)
+        self.a.jmp(done)
+        self.a.bind(big)
+        self.a.mov(R_RCX, R_RAX)
+        self.a.shr_i(R_RCX, 1)
+        self.a.alui32(ALU_AND, R_RAX, 1)
+        self.a.alu(ALU_OR, R_RCX, R_RAX)
+        self.a.cvtsi2sd(0, R_RCX)
+        self.a.addsd(0, 0)
+        self.a.bind(done)
+    } else {
+        self.a.cvtsi2sd(0, R_RAX)
+    }
+    self.a.movq_rx(R_RAX, 0)
+}
+
+// rax = the double in rax cut toward zero to `dst`, or jump to `bad` if that
+// doesn't fit (or it's NaN).
+fn Gen.d_from_double(mut self, int dst, int bad) {
+    lo, hi := double_range(dst)
+    self.a.movq_xr(0, R_RAX)
+    self.a.movi(R_RCX, bits_of(lo))
+    self.a.movq_xr(1, R_RCX)
+    // below: needs x > lo (or x >= lo for int.long, whose lowest is exact)
+    self.a.ucomisd(0, 1)
+    if dst == T_I64 {
+        self.a.jcc(CC_B, bad)
+    } else {
+        self.a.jcc(CC_BE, bad)
+    }
+    self.a.movi(R_RCX, bits_of(hi))
+    self.a.movq_xr(1, R_RCX)
+    self.a.ucomisd(1, 0)
+    self.a.jcc(CC_BE, bad)
+    if dst == T_U64 {
+        small := self.a.label()
+        done := self.a.label()
+        self.a.movi(R_RCX, 4890909195324358656)
+        self.a.movq_xr(1, R_RCX)
+        self.a.ucomisd(0, 1)
+        self.a.jcc(CC_B, small)
+        self.a.subsd(0, 1)
+        self.a.cvttsd2si(R_RAX, 0)
+        self.a.movi(R_RCX, -9223372036854775807 - 1)
+        self.a.alu(ALU_XOR, R_RAX, R_RCX)
+        self.a.jmp(done)
+        self.a.bind(small)
+        self.a.cvttsd2si(R_RAX, 0)
+        self.a.bind(done)
+    } else {
+        self.a.cvttsd2si(R_RAX, 0)
+    }
+}
+
+fn Gen.d_call(mut self, int fid, TArg[] args) {
+    pushed := 0
+    int[] temp_at := []
+    int[] temp_ty := []
+    self_mut := self.prog.funcs[fid].self_mut
+    // `x.method()`, x a global (or a mut parameter) the method changes
+    // some other way too: it works on a copy, written back after (as in
+    // Lower.user_call): x's place, a frame slot with what it held, the
+    // copy's place on the stack
+    back := false
+    int.long back_p := 0
+    back_ty := 0
+    back_at := 0
+    DLoc back_orig := d_frame(0)
+    for ai, a in args {
+        switch a {
+            case Val(v):
+                // a global the callee may replace goes as a copy
+                copy := false
+                if owns_heap(v.ty) {
+                    g := borrowed_global(v)
+                    if g >= 0 {
+                        if ai == 0 and self_mut {
+                            copy = self.writes[fid].changes_itself(g)
+                        } else {
+                            copy = self.writes[fid].changes(g)
+                        }
+                    }
+                }
+                if ai == 0 and self_mut and self_back(self.writes, self.prog.globals, fid, v) {
+                    back = true
+                    back_p = back_place(v)
+                    back_ty = v.ty
+                    self.d_expr(v)
+                    back_orig = self.d_slot(1)
+                    self.a.store(back_orig.at(0), R_RAX)
+                    self.d_copy_rax(v.ty)
+                    self.a.push(R_RAX)
+                    pushed += 1
+                    back_at = pushed - 1
+                    continue
+                }
+                if copy {
+                    self.d_value_owned(v)
+                } else {
+                    self.d_expr(v)
+                }
+                temp := copy or is_temp(v)
+                if v.ty == T_STR {
+                    self.a.push(R_RDX)
+                    self.a.push(R_RAX)
+                    pushed += 2
+                    if temp {
+                        temp_at.add(pushed - 1)
+                        temp_ty.add(v.ty)
+                    }
+                } else if v.ty != T_VOID and v.ty != T_NEVER {
+                    self.a.push(R_RAX)
+                    pushed += 1
+                    if temp {
+                        temp_at.add(pushed - 1)
+                        temp_ty.add(v.ty)
+                    }
+                }
+            case Ref(p, sp):
+                m := self.d_place_mem(p)
+                self.a.lea(R_RAX, m)
+                self.a.push(R_RAX)
+                pushed += 1
+        }
+    }
+    self.a.call(self.fn_labels[fid])
+    if temp_at.len > 0 or back {
+        self.a.push(R_RDX)
+        self.a.push(R_RAX)
+        for k in 0..temp_at.len {
+            self.a.load(R_RDI, mm(R_RSP, 16 + 8 * (pushed - 1 - temp_at[k])))
+            self.drop_rdi(temp_ty[k])
+        }
+        if back {
+            // the copy goes back unless the call replaced the global as
+            // a whole (then that stays); the other one is freed
+            replaced := self.a.label()
+            done := self.a.label()
+            m := self.d_place_mem(back_p)
+            self.a.load(R_RCX, m)
+            self.a.load(R_RDI, back_orig.at(0))
+            self.a.load(R_RSI, mm(R_RSP, 16 + 8 * (pushed - 1 - back_at)))
+            self.a.alu(ALU_CMP, R_RCX, R_RDI)
+            self.a.jcc(CC_NE, replaced)
+            self.a.store(m, R_RSI)
+            self.drop_rdi(back_ty)
+            self.a.jmp(done)
+            self.a.bind(replaced)
+            self.a.mov(R_RDI, R_RSI)
+            self.drop_rdi(back_ty)
+            self.a.bind(done)
+        }
+        self.a.pop(R_RAX)
+        self.a.pop(R_RDX)
+    }
+    if pushed > 0 {
+        self.a.alui(ALU_ADD, R_RSP, 8 * pushed)
+    }
+}
+
+// Reads into `place` (rax = whether it did), or with no place gives back the
+// line in rax, rdx ("" at the end of input).
+fn Gen.d_input(mut self, Piece[] prompt, bool has_place, int.long place, bool secret) {
+    ty := T_STR
+    if has_place {
+        ty = self.d_place_ty(place)
+    }
+    temp := !all_words(prompt)
+    if temp {
+        bl := self.d_build(prompt)
+        self.a.lea(R_RDI, bl.at(0))
+        self.call_rt(rt(RT_SBFINISH))
+    } else {
+        text := words_text(prompt)
+        self.lea_lit(R_RAX, text)
+        self.a.movi(R_RDX, blen(text))
+    }
+    ps := self.d_slot(1)
+    self.a.store(ps.at(0), R_RAX)
+    self.a.mov(R_RDI, R_RAX)
+    self.a.mov(R_RSI, R_RDX)
+    if secret {
+        self.a.movi(R_RDX, 1)
+    } else {
+        self.a.movi(R_RDX, 0)
+    }
+    kind := 2
+    if ty == T_STR {
+        kind = 0
+    } else if ty == T_CHAR {
+        kind = 3
+    } else if ty == T_BOOL {
+        kind = 4
+    } else if ty == T_F64 {
+        kind = 5
+    } else if ty_is_signed(ty) {
+        kind = 1
+    }
+    if ty == T_F64 {
+        // the input routine reads doubles only in programs that need it
+        self.rt_label(rt(RT_PARSEDOUBLE))
+    }
+    self.a.movi(R_RCX, kind)
+    if ty_is_int(ty) {
+        self.a.movi(R_R8, wide_i64(ty_min(ty)))
+        self.a.movi(R_R9, wide_i64(ty_max(ty)))
+    }
+    self.call_rt(rt(RT_INPUT))
+    res := self.d_slot(3)
+    self.a.store(res.at(0), R_RAX)
+    self.a.store(res.at(1), R_RDX)
+    self.a.store(res.at(2), R_RCX)
+    if temp {
+        self.a.load(R_RDI, ps.at(0))
+        self.call_rt(rt(RT_FREE))
+    }
+    if !has_place {
+        self.a.load(R_RAX, res.at(1))
+        self.a.load(R_RDX, res.at(2))
+        return
+    }
+    done := self.a.label()
+    self.a.load(R_RAX, res.at(0))
+    self.a.test(R_RAX, R_RAX)
+    self.a.jcc(CC_E, done)
+    if ty == T_STR {
+        m := self.d_place_mem(place)
+        self.a.load(R_RDI, m)
+        self.call_rt(rt(RT_FREE))
+        self.a.load(R_RAX, res.at(1))
+        self.a.load(R_RDX, res.at(2))
+        m2 := self.d_place_mem(place)
+        self.d_store_val(m2, T_STR)
+    } else {
+        self.a.load(R_RAX, res.at(1))
+        m2 := self.d_place_mem(place)
+        self.a.store(m2, R_RAX)
+    }
+    self.a.load(R_RAX, res.at(0))
+    self.a.bind(done)
+}

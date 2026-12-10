@@ -1,0 +1,71 @@
+The compiler and build tool for Corfli
+
+Usage: corfli <command> [options] [file] [-- args]
+
+Commands:
+  new <name>    Create a new project in the folder <name>
+  build         Build the program
+  run           Build and run the program
+  check         Check for errors without building
+  test          Build and run the programs in tests/
+  fmt           Lay out the code the standard way
+  fix           Repair corfli.toml, or make one
+  fix <module>  Put back corfli's copy of a module (yours: <module>.old)
+  add <module>  Copy a module into modules/ (alone: list the modules)
+  remove <name> Delete a module that's as corfli added it
+  search <word> Find modules by name or what they do ("": all)
+  update        Get the newest corfli now (Windows does it by itself too)
+  clean         Remove the out folder
+  help          Print this help
+
+Without a file, corfli works on the project it's in: it looks for
+corfli.toml here and in the folders above, and starts at src/main.cfl.
+Name a .cfl file to work on just that. test and fmt also take a folder.
+
+Options:
+  -d, --debug          Debug build: builds faster, stops on overflow
+                       (goes to out/debug/)
+  -t, --target <for>   What to build for (the default: this computer):
+                         windows, linux       64-bit PCs
+                         windows32, linux32   old 32-bit PCs
+                         windows-arm          Windows on ARM (Snapdragon PCs)
+                         arm                  ARM Linux: Raspberry Pi, Jetson
+                         arm32                older 32-bit ARM Linux
+                         handheld             a retro handheld (muOS, Knulli,
+                                              ROCKNIX: RG35XX, TrimUI...): an
+                                              app folder (handheld32: Miyoo)
+                         web                  a browser: name.wasm and the
+                                              name.js that runs it
+  -w, --windows        Short for -t windows (-l, --linux: -t linux;
+                       --wasm: -t web)
+  -o, --out <path>     Write the program here instead of out/
+  -j, --jobs <n>       Build on n threads (default: every core); the
+                       program comes out the same either way
+  -b[N], --obfuscate[=N]
+                       Leave the built program encrypted on disk, with a
+                       stub that unpacks it at startup, so a disassembler
+                       sees nothing (for crackmes and the like). N picks how
+                       hard it is to pick apart, 1 (fastest) to 7 (strongest:
+                       the key isn't in the file, and tampering or a debugger
+                       makes it decrypt to garbage). Bare -b means 3. Works
+                       with build and run.
+      --no-opt         Release build without the optimizer, to compare
+      --check          fmt, fix: say what would change, change nothing
+  -h, --help           Print this help
+  -V, --version        Print the version
+  -- <args>            run: pass everything after -- to the program
+
+Environment:
+  CORFLI_DUMP=1        Print each function's optimized code while
+                       building (release builds)
+  CORFLI_JOBS=n        The same as -j n
+  CORFLI_TIME=1        Print how long each stage of a build takes
+
+Examples:
+  corfli new hello            make a project (then cd hello)
+  corfli run                  build and run it
+  corfli run game.cfl -- 3    run one file and give it the argument 3
+  corfli build -w             build out/hello.exe for Windows
+  corfli fmt --check          see which files need formatting
+  corfli add table            copy the table module into modules/table/,
+                              then: include modules/table

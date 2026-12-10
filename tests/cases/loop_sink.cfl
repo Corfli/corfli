@@ -1,0 +1,57 @@
+// (no try in this program: a loop's field writes wait for the loop's end)
+// every way out of a loop has to leave the fields right
+struct C {
+    int.long total
+    int n
+    string tag
+}
+fn C.run(mut self, int upto) -> int {
+    for i in 0..upto {
+        self.total += i
+        self.n++
+        if self.total > 5000 {
+            return i
+        }
+    }
+    return -1
+}
+fn C.until(mut self, int stop) {
+    while true {
+        self.total += 3
+        self.n += 1
+        if self.n >= stop { break }
+        if self.total % 1000 == 7 { break }
+    }
+}
+int.long g := 0
+int count := 0
+fn spin(int k) -> int.long {
+    for i in 0..k {
+        g += i * 2
+        count++
+        switch i % 5 {
+            case 4:
+                if g > 100000000 { return g }
+            default:
+        }
+    }
+    return 0
+}
+a := C(tag = "a")
+print(a.run(50), a.total, a.n)
+print(a.run(500), a.total, a.n)
+b := C(tag = "b")
+b.until(40)
+print(b.total, b.n)
+b.until(1000)
+print(b.total, b.n)
+print(spin(10), g, count)
+print(spin(20000), g, count)
+cs := [C(tag = "x"), C(tag = "y")]
+for k in 0..cs.len {
+    for i in 0..7 {
+        cs[k].total += i * (k + 1)
+        cs[k].n++
+    }
+}
+print(cs[0].total, cs[0].n, cs[1].total, cs[1].n)

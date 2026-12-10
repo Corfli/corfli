@@ -1,0 +1,27 @@
+// Appending pieces of every length 0..70 (the short ones are copied as
+// overlapping words), to a builder with and without room; `in` and find
+// on string lists with items of the same length and last letter
+base := "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!?#$%&*+-=<>"
+int.long sum := 0
+s := ""
+for n in 0..71 {
+    piece := base.slice(0, n)
+    s += piece
+    t := "[{piece}]"
+    sum += t.len
+    u := ""
+    for k in 0..n {
+        u += piece.slice(k, k + 1)
+    }
+    if u != piece {
+        print("bad", n)
+    }
+}
+print(s.len, sum, s.slice(2400, 2420))
+words := ["", "a", "ab", "ba", "abc", "cbc", "xbc", "name7", "name17", "name27", "nome7", "long name with spaces", "long name with spacez"]
+probes := ["", "a", "b", "ab", "bb", "cbc", "abc", "zbc", "name7", "name37", "name27", "nome7", "long name with spacez", "long name with spaces", "long name with spacey"]
+line := ""
+for p in probes {
+    line += "{words.find(p)}{p in words} "
+}
+print(line)

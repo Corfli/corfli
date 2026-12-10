@@ -1,0 +1,2187 @@
+// The optimizer, part 6 (opt.rs): the passes after inlining, run once on
+// each function right before registers are given out.
+include opt5.cfl
+
+const I32_MIN := -2147483648
+const I32_MAX := 2147483647
+
+// Sets an instruction's results to `fresh`, in order (lir.rs map_defs).
+fn set_defs(mut Inst i, int[] fresh) {
+    if i.op == I_CALL {
+        i.rets = fresh
+    } else if i.op == I_PARCOPY {
+        i.dsts = fresh
+    } else if fresh.len > 0 {
+        i.d = fresh[0]
+    }
+}
+
+fn sorted_unique(int[] v) -> int[] {
+    s := v
+    s.sort()
+    int[] out := []
+    for x in s {
+        if out.len == 0 or out[out.len - 1] != x {
+            out.add(x)
+        }
+    }
+    return out
+}
+
+// ---------- narrow ----------
+
+priv fn want(mut int[] need, int v, int bits) -> bool {
+    if need[v] < bits {
+        need[v] = bits
+        return true
+    }
+    return false
+}
+
+// An `int` lives sign-extended in a 64-bit register: extensions whose
+// upper bits nothing reads go (opt.rs narrow).
+fn narrow(mut LFunc f) -> bool {
+    int[] ub3 := []
+    int[] ub2 := []
+    int[] ub1 := []
+    // (the ranges are worked out once for both passes unless the first one
+    // changed something; neither changes the blocks' order)
+    order := rpo(f)
+    bounds := nonneg_bounds(f, order)
+    ints := int_values_with(f, order, bounds)
+    checked := unwrappable(f, order, ints)
+    if checked {
+        bounds = nonneg_bounds(f, order)
+        ints = int_values_with(f, order, bounds)
+    }
+    w32 := compares_32(f, ints, bounds)
+    // (values never negative and under 2^31; -1: not known to be)
+    for v, h in bounds {
+        if h >= 0 and h <= I32_MAX {
+            sx_flag(f, v)
+        }
+    }
+    split_divides(f)
+    // (exit_extensions may add blocks on the edges out, when there are loops)
+    loopy := exit_extensions(f, order)
+    if loopy {
+        order = rpo(f)
+    }
+    n := f.nv
+    // how many low bits of each value something reads
+    int[] need := [0].repeat(n)
+    while true {
+        ch := false
+        oi := order.len - 1
+        while oi >= 0 {
+            b := order[oi]
+            oi -= 1
+            bits := 64
+            if f.blocks[b].term.kind == TM_BR and f.blocks[b].term.w32 {
+                bits = 32
+            }
+            f.blocks[b].term.uses_into(ub1)
+            for v in ub1 {
+                if want(need, v, bits) {
+                    ch = true
+                }
+            }
+            k := f.blocks[b].insts.len - 1
+            while k >= 0 {
+                i := f.blocks[b].insts[k]
+                k -= 1
+                op := i.op
+                s := i.sub
+                if ((op == I_CMP or op == I_TRAP) and i.flag) or (op == I_BIN and (s == OP_SDIV32 or s == OP_SREM32 or s == OP_UDIV32 or s == OP_UREM32 or s == OP_ROR32)) {
+                    i.uses_into(ub2)
+                    for v in ub2 {
+                        if want(need, v, 32) {
+                            ch = true
+                        }
+                    }
+                } else if op == I_COPY or (op == I_UN and (s == U_NEG or s == U_NOT)) {
+                    if want(need, i.a, need[i.d]) {
+                        ch = true
+                    }
+                } else if op == I_BIN and (s == OP_ADD or s == OP_SUB or s == OP_MUL or s == OP_AND or s == OP_OR or s == OP_XOR) {
+                    kd := need[i.d]
+                    if want(need, i.a, kd) {
+                        ch = true
+                    }
+                    if i.b.is_v and want(need, i.b.v, kd) {
+                        ch = true
+                    }
+                } else if op == I_BIN and s == OP_SHL {
+                    if want(need, i.a, need[i.d]) {
+                        ch = true
+                    }
+                    if i.b.is_v and want(need, i.b.v, 64) {
+                        ch = true
+                    }
+                } else if op == I_UN and s != U_I2F and s != U_F2I and s != U_FSQRT {
+                    w := 8
+                    if s == U_SX32 or s == U_ZX32 {
+                        w = 32
+                    } else if s == U_SX16 or s == U_ZX16 {
+                        w = 16
+                    }
+                    if want(need, i.a, min(need[i.d], w)) {
+                        ch = true
+                    }
+                } else if op == I_STOREN {
+                    if i.addr.base == A_VAL {
+                        if want(need, i.addr.x, 64) {
+                            ch = true
+                        }
+                    } else if i.addr.base == A_IDX {
+                        if want(need, i.addr.x, 64) {
+                            ch = true
+                        }
+                        if want(need, i.addr.y, 64) {
+                            ch = true
+                        }
+                    }
+                    if want(need, i.a, i.w * 8) {
+                        ch = true
+                    }
+                } else {
+                    i.uses_into(ub3)
+                    for v in ub3 {
+                        if want(need, v, 64) {
+                            ch = true
+                        }
+                    }
+                }
+            }
+            for ph in f.blocks[b].phis {
+                kd := need[ph.d]
+                for a in ph.vals {
+                    if want(need, a, kd) {
+                        ch = true
+                    }
+                }
+            }
+        }
+        if !ch {
+            break
+        }
+    }
+    f.low32 = [(k <= 32) for k in need]
+    bool[int] sunk := {}
+    if loopy {
+        sunk = sink_extensions(f, need, order)
+    }
+    alias := identity_alias(n)
+    any := sunk.len > 0
+    for b in 0..f.blocks.len {
+        drop := false
+        for i in f.blocks[b].insts {
+            if i.op == I_UN and (i.sub == U_SX32 or i.sub == U_ZX32 or i.sub == U_SX16 or i.sub == U_ZX16 or i.sub == U_ZX8) {
+                drop = true
+                break
+            }
+        }
+        if !drop {
+            continue
+        }
+        Inst[] keep := []
+        for i in f.blocks[b].insts {
+            if i.op == I_UN {
+                w := 0
+                if i.sub == U_SX32 or i.sub == U_ZX32 {
+                    w = 32
+                } else if i.sub == U_SX16 or i.sub == U_ZX16 {
+                    w = 16
+                } else if i.sub == U_ZX8 {
+                    w = 8
+                }
+                if w > 0 {
+                    wide := true
+                    if i.d < need.len {
+                        wide = need[i.d] > w
+                    }
+                    if !wide or i.d in sunk {
+                        alias[i.d] = i.a
+                        any = true
+                        continue
+                    }
+                }
+            }
+            keep.add(i)
+        }
+        f.blocks[b].insts = keep
+    }
+    if any {
+        if f.sx_ok.len > 0 {
+            sx_unflag(f, alias)
+        }
+        apply_alias(f, alias)
+    }
+    return any or checked or w32
+}
+
+// (sx_ok) v always holds an int
+fn sx_flag(mut LFunc f, int v) {
+    while f.sx_ok.len <= v {
+        f.sx_ok.add(false)
+    }
+    f.sx_ok[v] = true
+}
+
+// Extensions are about to go (alias): what's worked out from what one made
+// may not be an int any more.
+priv fn sx_unflag(mut LFunc f, int[] alias) {
+    int[] ub := []
+    int[] db := []
+    bool[] bad := [false].repeat(f.nv)
+    for v in 0..alias.len {
+        if alias[v] != v {
+            bad[v] = true
+        }
+    }
+    ch := true
+    while ch {
+        ch = false
+        for b in 0..f.blocks.len {
+            for ph in f.blocks[b].phis {
+                if !bad[ph.d] {
+                    for a in ph.vals {
+                        if a >= 0 and a < bad.len and bad[a] {
+                            bad[ph.d] = true
+                            ch = true
+                            break
+                        }
+                    }
+                }
+            }
+            for k in 0..f.blocks[b].insts.len {
+                f.blocks[b].insts[k].uses_into(ub)
+                hit := false
+                for u in ub {
+                    if u >= 0 and u < bad.len and bad[u] {
+                        hit = true
+                        break
+                    }
+                }
+                if hit {
+                    f.blocks[b].insts[k].defs_into(db)
+                    for d in db {
+                        if d >= 0 and d < bad.len and !bad[d] {
+                            bad[d] = true
+                            ch = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for v in 0..min(bad.len, f.sx_ok.len) {
+        if bad[v] {
+            f.sx_ok[v] = false
+        }
+    }
+}
+
+// Read at a block outside a loop the value was made in.
+priv fn leaves_loop(int v, int at, bool[] ints, int[] home, Loop[] loops) -> bool {
+    if v >= ints.len or !ints[v] {
+        return false
+    }
+    h := home[v]
+    if h < 0 {
+        return false
+    }
+    for l in loops {
+        if h in l.body and !(at in l.body) {
+            return true
+        }
+    }
+    return false
+}
+
+// An int made in a loop and read after it gets a fresh extension right
+// where it's read outside (opt.rs exit_extensions).
+// (`order` is rpo(f). Says whether f has loops; without any it does nothing.)
+fn exit_extensions(mut LFunc f, int[] order) -> bool {
+    int[] ub6 := []
+    int[] ub5 := []
+    int[] db4 := []
+    if !has_cycle(f, order) {
+        return false
+    }
+    idom := dominators(f, order)
+    loops := natural_loops(f, order, idom)
+    if loops.len == 0 {
+        return false
+    }
+    ints := int_values(f, order)
+    int[] home := [-1].repeat(f.nv)
+    for b in order {
+        for ph in f.blocks[b].phis {
+            home[ph.d] = b
+        }
+        for i in f.blocks[b].insts {
+            i.defs_into(db4)
+            for d in db4 {
+                home[d] = b
+            }
+        }
+    }
+    for b in order {
+        // (most blocks read nothing that left a loop: those stay as they are)
+        reads := f.blocks[b].phis.len > 0
+        for i in f.blocks[b].insts {
+            if reads {
+                break
+            }
+            if !(i.op == I_UN and i.sub == U_SX32) {
+                i.uses_into(ub5)
+                for u in ub5 {
+                    if leaves_loop(u, b, ints, home, loops) {
+                        reads = true
+                    }
+                }
+            }
+        }
+        if !reads {
+            f.blocks[b].term.uses_into(ub6)
+            for u in ub6 {
+                if leaves_loop(u, b, ints, home, loops) {
+                    reads = true
+                }
+            }
+        }
+        if !reads {
+            continue
+        }
+        // instructions and the branch
+        insts := f.blocks[b].insts
+        Inst[] out := []
+        for i in insts {
+            if !(i.op == I_UN and i.sub == U_SX32) {
+                int[] wide := []
+                i.uses_into(ub5)
+                for u in ub5 {
+                    if leaves_loop(u, b, ints, home, loops) {
+                        wide.add(u)
+                    }
+                }
+                for u in sorted_unique(wide) {
+                    x := f.new_v()
+                    out.add(i_un(x, U_SX32, u))
+                    int[int] m := {}
+                    m[u] = x
+                    remap_by(i, m)
+                }
+            }
+            out.add(i)
+        }
+        int[] tw := []
+        f.blocks[b].term.uses_into(ub6)
+        for u in ub6 {
+            if leaves_loop(u, b, ints, home, loops) {
+                tw.add(u)
+            }
+        }
+        for u in sorted_unique(tw) {
+            x := f.new_v()
+            out.add(i_un(x, U_SX32, u))
+            int[int] m := {}
+            m[u] = x
+            tm := f.blocks[b].term
+            term_remap_by(tm, m)
+            f.blocks[b].term = tm
+        }
+        f.blocks[b].insts = out
+        // phis: the extension at the end of the way in, on a block of its
+        // own when that way in is still inside the loop
+        int[int] edge_block := {}
+        for k in 0..f.blocks[b].phis.len {
+            for j in 0..f.blocks[b].phis[k].from.len {
+                q := f.blocks[b].phis[k].from[j]
+                u := f.blocks[b].phis[k].vals[j]
+                if !leaves_loop(u, b, ints, home, loops) {
+                    continue
+                }
+                inside := false
+                for l in loops {
+                    if q in l.body and !(b in l.body) {
+                        inside = true
+                    }
+                }
+                at := q
+                if !inside and f.blocks[q].term.succs().len <= 1 {
+                    at = q
+                } else if q in edge_block {
+                    at = edge_block[q]
+                } else {
+                    e := f.new_block()
+                    f.blocks[e].term = t_jmp(b)
+                    f.blocks[e].preds = [q]
+                    qt := f.blocks[q].term
+                    qt.retarget(b, e)
+                    f.blocks[q].term = qt
+                    for x in 0..f.blocks[b].preds.len {
+                        if f.blocks[b].preds[x] == q {
+                            f.blocks[b].preds[x] = e
+                        }
+                    }
+                    for pk in 0..f.blocks[b].phis.len {
+                        for pj in 0..f.blocks[b].phis[pk].from.len {
+                            if f.blocks[b].phis[pk].from[pj] == q {
+                                f.blocks[b].phis[pk].from[pj] = e
+                            }
+                        }
+                    }
+                    edge_block[q] = e
+                    at = e
+                }
+                x := f.new_v()
+                f.blocks[at].insts.add(i_un(x, U_SX32, u))
+                f.blocks[b].phis[k].vals[j] = x
+                if at != q {
+                    f.blocks[b].phis[k].from[j] = at
+                }
+            }
+        }
+    }
+    return true
+}
+
+// Whether some edge goes back to an earlier block of `order` (rpo(f)):
+// without one there are no loops, and no need for the dominators.
+fn has_cycle(LFunc f, int[] order) -> bool {
+    int[] sb := []
+    int[] pos := [-1].repeat(f.blocks.len)
+    for k, b in order {
+        pos[b] = k
+    }
+    for k, b in order {
+        f.blocks[b].term.succs_into(sb)
+        for s in sb {
+            if pos[s] <= k {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// A 32-bit divide's result as the raw 32 bits, then an explicit sign
+// extension.
+fn split_divides(mut LFunc f) {
+    for b in 0..f.blocks.len {
+        has := false
+        for i in f.blocks[b].insts {
+            if i.op == I_BIN and (i.sub == OP_SDIV32 or i.sub == OP_SREM32) {
+                has = true
+            }
+        }
+        if !has {
+            continue
+        }
+        insts := f.blocks[b].insts
+        Inst[] out := []
+        for i in insts {
+            if i.op == I_BIN and (i.sub == OP_SDIV32 or i.sub == OP_SREM32) {
+                raw := f.new_v()
+                out.add(i_bin(raw, i.sub, i.a, i.b))
+                out.add(i_un(i.d, U_SX32, raw))
+            } else {
+                out.add(i)
+            }
+        }
+        f.blocks[b].insts = out
+    }
+}
+
+priv fn is_int_v(int v, bool[] ints, int.long[] bounds) -> bool {
+    if ints[v] {
+        return true
+    }
+    h := nonneg_hi(bounds, v)
+    return h >= 0 and h <= I32_MAX
+}
+
+priv fn fits_int(Opd o, bool[] ints, int.long[] bounds) -> bool {
+    if !o.is_v {
+        return o.i >= I32_MIN and o.i <= I32_MAX
+    }
+    return is_int_v(o.v, ints, bounds)
+}
+
+// Compares of two ints become 32-bit ones (opt.rs compares_32).
+// (ints: int_values(f); bounds: nonneg_bounds(f))
+fn compares_32(mut LFunc f, bool[] ints, int.long[] bounds) -> bool {
+    any := false
+    for b in 0..f.blocks.len {
+        // (read in place: a copy of each instruction costs more than the pass)
+        for k in 0..f.blocks[b].insts.len {
+            op := f.blocks[b].insts[k].op
+            if (op != I_CMP and op != I_TRAP) or f.blocks[b].insts[k].flag {
+                continue
+            }
+            if op == I_TRAP and f.stubs[f.blocks[b].insts[k].msg].index {
+                continue
+            }
+            if is_int_v(f.blocks[b].insts[k].a, ints, bounds) and fits_int(f.blocks[b].insts[k].b, ints, bounds) {
+                f.blocks[b].insts[k].flag = true
+                any = true
+            }
+        }
+        if f.blocks[b].term.kind == TM_BR and !f.blocks[b].term.w32 and is_int_v(f.blocks[b].term.a, ints, bounds) and fits_int(f.blocks[b].term.b, ints, bounds) {
+            f.blocks[b].term.w32 = true
+            any = true
+        }
+    }
+    return any
+}
+
+// Which values certainly hold an int-range number, sign-extended.
+fn int_values(LFunc f, int[] order) -> bool[] {
+    return int_values_with(f, order, nonneg_bounds(f, order))
+}
+
+// (bounds: nonneg_bounds(f), for a caller that has them already)
+fn int_values_with(LFunc f, int[] order, int.long[] bounds) -> bool[] {
+    int[] db7 := []
+    n := f.nv
+    bool[] ok := [false].repeat(n)
+    bool[] sure := [false].repeat(n)
+    for v in 0..min(n, bounds.len) {
+        if bounds[v] >= 0 and bounds[v] <= I32_MAX {
+            sure[v] = true
+        }
+    }
+    // values that are ints if all of these are: md[k] with
+    // margs[mlo[k]..mlo[k + 1]]
+    int[] md := []
+    int[] mlo := []
+    int[] margs := []
+    for b in order {
+        for ph in f.blocks[b].phis {
+            ok[ph.d] = true
+            md.add(ph.d)
+            mlo.add(margs.len)
+            for a in ph.vals {
+                margs.add(a)
+            }
+        }
+        for i in f.blocks[b].insts {
+            yes := false
+            op := i.op
+            if op == I_UN and (i.sub == U_SX32 or i.sub == U_SX16 or i.sub == U_ZX16 or i.sub == U_ZX8) {
+                yes = true
+            } else if op == I_CMP {
+                yes = true
+            } else if op == I_BIN and (i.sub == OP_SDIV32 or i.sub == OP_SREM32) {
+                yes = true
+            } else if op == I_PARAM {
+                yes = i.msg < f.param_small.len and f.param_small[i.msg]
+            } else if op == I_CONST {
+                yes = i.imm >= I32_MIN and i.imm <= I32_MAX
+            } else if op == I_LOADN {
+                yes = i.w < 4 or i.flag
+            } else if op == I_COPY {
+                md.add(i.d)
+                mlo.add(margs.len)
+                margs.add(i.a)
+                yes = true
+            }
+            i.defs_into(db7)
+            for d in db7 {
+                ok[d] = yes or sure[d]
+            }
+        }
+    }
+    mlo.add(margs.len)
+    while true {
+        changed := false
+        for k in 0..md.len {
+            d := md[k]
+            if ok[d] and !sure[d] {
+                all := true
+                for x in mlo[k]..mlo[k + 1] {
+                    a := margs[x]
+                    if !ok[a] {
+                        all = false
+                        break
+                    }
+                }
+                if !all {
+                    ok[d] = false
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    return ok
+}
+
+// The range x has in block b, from the branches that lead there.
+priv fn branch_bounds(LFunc f, int[] idom, bool[] ok, int b, int x) -> (int.long, int.long) {
+    int.long lo := I32_MIN
+    int.long hi := I32_MAX
+    cur := b
+    while idom[cur] >= 0 and idom[cur] != cur {
+        p := idom[cur]
+        if f.blocks[cur].preds.len == 1 and f.blocks[cur].preds[0] == p {
+            pt := f.blocks[p].term
+            if pt.kind == TM_BR and pt.t != pt.f {
+                cc := pt.cc
+                if cur != pt.t {
+                    cc = invert(cc)
+                }
+                has := false
+                int.long klo := 0
+                int.long khi := 0
+                if !pt.b.is_v {
+                    has = true
+                    klo = pt.b.i
+                    khi = pt.b.i
+                } else if ok[pt.b.v] {
+                    has = true
+                    klo = I32_MIN
+                    khi = I32_MAX
+                }
+                if pt.a == x and has {
+                    if cc == CC_L {
+                        hi = min(hi, sat_sub(khi, 1))
+                    } else if cc == CC_LE {
+                        hi = min(hi, khi)
+                    } else if cc == CC_G {
+                        lo = max(lo, sat_add(klo, 1))
+                    } else if cc == CC_GE {
+                        lo = max(lo, klo)
+                    }
+                }
+            }
+        }
+        cur = p
+    }
+    return lo, hi
+}
+
+// Removes `sx32(x + c)` when the branches leading here already show x + c
+// can't leave int's range (opt.rs unwrappable).
+// (order: rpo(f); ok: int_values(f))
+fn unwrappable(mut LFunc f, int[] order, bool[] ok) -> bool {
+    int[] db8 := []
+    n := f.nv
+    int[] def_b := [-1].repeat(n)
+    int[] def_k := [-1].repeat(n)
+    for b in order {
+        for k, i in f.blocks[b].insts {
+            i.defs_into(db8)
+            for d in db8 {
+                def_b[d] = b
+                def_k[d] = k
+            }
+        }
+    }
+    // (the dominators: worked out when the first candidate needs them)
+    int[] idom := []
+    has_idom := false
+    alias := identity_alias(n)
+    any := false
+    for b in order {
+        for i in f.blocks[b].insts {
+            if i.op != I_UN or i.sub != U_SX32 {
+                continue
+            }
+            a := i.a
+            if def_b[a] < 0 {
+                continue
+            }
+            di := f.blocks[def_b[a]].insts[def_k[a]]
+            if di.op != I_BIN or di.b.is_v {
+                continue
+            }
+            int.long c := 0
+            if di.sub == OP_ADD {
+                c = di.b.i
+            } else if di.sub == OP_SUB {
+                c = wrap_sub(0, di.b.i)
+            } else {
+                continue
+            }
+            x := di.a
+            if !ok[x] or c == -9223372036854775807 - 1 {
+                continue
+            }
+            if !has_idom {
+                idom = dominators(f, order)
+                has_idom = true
+            }
+            lo, hi := branch_bounds(f, idom, ok, b, x)
+            if sat_add(lo, c) >= I32_MIN and sat_add(hi, c) <= I32_MAX {
+                alias[i.d] = a
+                any = true
+                sx_flag(f, a)
+            }
+        }
+    }
+    if any {
+        for b in 0..f.blocks.len {
+            Inst[] keep := []
+            for i in f.blocks[b].insts {
+                if !(i.op == I_UN and i.d >= 0 and i.d < n and alias[i.d] != i.d) {
+                    keep.add(i)
+                }
+            }
+            f.blocks[b].insts = keep
+        }
+        apply_alias(f, alias)
+    }
+    return any
+}
+
+// A 32-bit extension inside a loop whose full 64 bits are only read
+// outside that loop: the loop carries the raw value, and a copy of the
+// extension goes right before each reader outside (opt.rs
+// sink_extensions). Gives back the extensions that are no longer needed.
+fn sink_extensions(mut LFunc f, int[] need, int[] order) -> bool[int] {
+    int[] ub10 := []
+    int[] ub9 := []
+    bool[int] sunk := {}
+    idom := dominators(f, order)
+    loops := natural_loops(f, order, idom)
+    if loops.len == 0 {
+        return sunk
+    }
+    // nothing to do without an extension in a loop that something reads whole
+    cand := false
+    for bd in order {
+        for i in f.blocks[bd].insts {
+            if i.op == I_UN and (i.sub == U_SX32 or i.sub == U_ZX32) and need[i.d] > 32 {
+                for l in loops {
+                    if bd in l.body {
+                        cand = true
+                    }
+                }
+            }
+        }
+    }
+    if !cand {
+        return sunk
+    }
+    n := f.nv
+    // where each value is read: (block, place; -1 for the block's end)
+    int[][] ub := [[]].repeat(n)
+    int[][] uk := [[]].repeat(n)
+    // (phi, its block, the edge's other end)
+    int[][] pu_p := [[]].repeat(n)
+    int[][] pu_b := [[]].repeat(n)
+    int[][] pu_q := [[]].repeat(n)
+    for b in order {
+        for ph in f.blocks[b].phis {
+            for j in 0..ph.from.len {
+                a := ph.vals[j]
+                pu_p[a].add(ph.d)
+                pu_b[a].add(b)
+                pu_q[a].add(ph.from[j])
+            }
+        }
+        for k, i in f.blocks[b].insts {
+            i.uses_into(ub9)
+            for u in ub9 {
+                dup := false
+                for x in 0..ub[u].len {
+                    if ub[u][x] == b and uk[u][x] == k {
+                        dup = true
+                    }
+                }
+                if !dup {
+                    ub[u].add(b)
+                    uk[u].add(k)
+                }
+            }
+        }
+        f.blocks[b].term.uses_into(ub10)
+        for u in ub10 {
+            dup := false
+            for x in 0..ub[u].len {
+                if ub[u][x] == b and uk[u][x] == -1 {
+                    dup = true
+                }
+            }
+            if !dup {
+                ub[u].add(b)
+                uk[u].add(-1)
+            }
+        }
+    }
+    // extensions to make before a reader: (block, place, old value, op, operand)
+    int[] mb := []
+    int[] mk := []
+    int[] md := []
+    int[] mop := []
+    int[] ma := []
+    // and on an edge out of a loop: (old value, op, operand, phi, its block, other end)
+    int[] ed := []
+    int[] eop := []
+    int[] ea := []
+    int[] ep := []
+    int[] ebp := []
+    int[] eq := []
+    for bd in order {
+        for i in f.blocks[bd].insts {
+            if !(i.op == I_UN and (i.sub == U_SX32 or i.sub == U_ZX32)) {
+                continue
+            }
+            d := i.d
+            op := i.sub
+            a := i.a
+            if need[d] <= 32 {
+                continue
+            }
+            int[] around := []
+            for li, l in loops {
+                if bd in l.body {
+                    around.add(li)
+                }
+            }
+            if around.len == 0 {
+                continue
+            }
+            // a phi that needs the whole value is fine if it's where the
+            // value leaves a loop: the extension goes on that edge
+            int[] xe := []
+            inside := false
+            for x in 0..pu_p[d].len {
+                p := pu_p[d][x]
+                bp := pu_b[d][x]
+                if need[p] > 32 {
+                    all := true
+                    for li in around {
+                        if !(bp in loops[li].body) {
+                            all = false
+                        }
+                    }
+                    if all {
+                        inside = true
+                    } else {
+                        xe.add(x)
+                    }
+                }
+            }
+            if inside {
+                continue
+            }
+            int[] wb := []
+            int[] wk := []
+            ok := true
+            for x in 0..ub[d].len {
+                bu := ub[d][x]
+                at := uk[d][x]
+                reads_all := true
+                if at >= 0 {
+                    r := f.blocks[bu].insts[at]
+                    s := r.sub
+                    if r.op == I_COPY or (r.op == I_UN and (s == U_NEG or s == U_NOT)) or (r.op == I_BIN and (s == OP_ADD or s == OP_SUB or s == OP_MUL or s == OP_AND or s == OP_OR or s == OP_XOR)) {
+                        if need[r.d] > 32 {
+                            ok = false
+                        }
+                        reads_all = false
+                    } else if r.op == I_BIN and s == OP_SHL {
+                        if !(r.a != d or need[r.d] <= 32) {
+                            ok = false
+                        }
+                        reads_all = r.b.is_v and r.b.v == d
+                    } else if r.op == I_UN {
+                        reads_all = s == U_I2F or s == U_F2I or s == U_FSQRT
+                    }
+                }
+                if reads_all {
+                    // only worth it if the reader runs less often
+                    all := true
+                    for li in around {
+                        if !(bu in loops[li].body) {
+                            all = false
+                        }
+                    }
+                    if all {
+                        ok = false
+                    }
+                    wb.add(bu)
+                    wk.add(at)
+                }
+            }
+            if !ok or (wb.len == 0 and xe.len == 0) {
+                continue
+            }
+            sunk[d] = true
+            for x in 0..wb.len {
+                mb.add(wb[x])
+                mk.add(wk[x])
+                md.add(d)
+                mop.add(op)
+                ma.add(a)
+            }
+            for x in xe {
+                ed.add(d)
+                eop.add(op)
+                ea.add(a)
+                ep.add(pu_p[d][x])
+                ebp.add(pu_b[d][x])
+                eq.add(pu_q[d][x])
+            }
+        }
+    }
+    // a block of its own on each such edge, for the extensions
+    int[string] edge_block := {}
+    for x in 0..ed.len {
+        d := ed[x]
+        p := ep[x]
+        bp := ebp[x]
+        q := eq[x]
+        key := "{q}:{bp}"
+        e := 0
+        if key in edge_block {
+            e = edge_block[key]
+        } else {
+            e = f.new_block()
+            f.blocks[e].term = t_jmp(bp)
+            f.blocks[e].preds = [q]
+            qt := f.blocks[q].term
+            qt.retarget(bp, e)
+            f.blocks[q].term = qt
+            for y in 0..f.blocks[bp].preds.len {
+                if f.blocks[bp].preds[y] == q {
+                    f.blocks[bp].preds[y] = e
+                }
+            }
+            for pk in 0..f.blocks[bp].phis.len {
+                for pj in 0..f.blocks[bp].phis[pk].from.len {
+                    if f.blocks[bp].phis[pk].from[pj] == q {
+                        f.blocks[bp].phis[pk].from[pj] = e
+                    }
+                }
+            }
+            edge_block[key] = e
+        }
+        v := f.new_v()
+        f.blocks[e].insts.add(i_un(v, eop[x], ea[x]))
+        for pk in 0..f.blocks[bp].phis.len {
+            if f.blocks[bp].phis[pk].d == p {
+                for pj in 0..f.blocks[bp].phis[pk].from.len {
+                    if f.blocks[bp].phis[pk].from[pj] == e and f.blocks[bp].phis[pk].vals[pj] == d {
+                        f.blocks[bp].phis[pk].vals[pj] = v
+                    }
+                }
+            }
+        }
+    }
+    if mb.len == 0 {
+        return sunk
+    }
+    for b in sorted_unique(mb) {
+        old := f.blocks[b].insts
+        Inst[] out := []
+        for k, i in old {
+            int[int] m := {}
+            found := false
+            for x in 0..mb.len {
+                if mb[x] == b and mk[x] == k {
+                    v := f.new_v()
+                    out.add(i_un(v, mop[x], ma[x]))
+                    if !(md[x] in m) {
+                        m[md[x]] = v
+                    }
+                    found = true
+                }
+            }
+            if found {
+                remap_by(i, m)
+            }
+            out.add(i)
+        }
+        int[int] m := {}
+        found := false
+        for x in 0..mb.len {
+            if mb[x] == b and mk[x] == -1 {
+                v := f.new_v()
+                out.add(i_un(v, mop[x], ma[x]))
+                if !(md[x] in m) {
+                    m[md[x]] = v
+                }
+                found = true
+            }
+        }
+        if found {
+            tm := f.blocks[b].term
+            term_remap_by(tm, m)
+            f.blocks[b].term = tm
+        }
+        f.blocks[b].insts = out
+    }
+    return sunk
+}
+
+// ---------- loops ----------
+
+// The way out of a one-block loop at h (-1: it isn't one).
+priv fn loop_exit(LFunc f, int h) -> int {
+    t := f.blocks[h].term
+    if t.kind != TM_BR {
+        return -1
+    }
+    if t.t == h and t.f != h {
+        return t.f
+    }
+    if t.f == h and t.t != h {
+        return t.t
+    }
+    return -1
+}
+
+// A one-block loop whose index checks the values before it can answer
+// gets a copy without them, taken when every length is big enough
+// (opt.rs version_loops).
+fn version_loops(mut LFunc f) -> bool {
+    int[] db14 := []
+    int[] ub13 := []
+    int[] ub12 := []
+    int[] db11 := []
+    // (the ranges: worked out when the first check of a loop asks; nothing
+    // has changed by then)
+    Rg[int] rg := {}
+    has_rg := false
+    any := false
+    nb := f.blocks.len
+    for h in 0..nb {
+        if f.blocks[h].preds.len != 2 or !(h in f.blocks[h].preds) or f.blocks[h].insts.len > 600 {
+            continue
+        }
+        pre := -1
+        for p in f.blocks[h].preds {
+            if p != h {
+                pre = p
+                break
+            }
+        }
+        if pre < 0 {
+            continue
+        }
+        out_b := loop_exit(f, h)
+        if out_b < 0 {
+            continue
+        }
+        bool[int] mine := {}
+        for ph in f.blocks[h].phis {
+            mine[ph.d] = true
+        }
+        for i in f.blocks[h].insts {
+            i.defs_into(db11)
+            for d in db11 {
+                mine[d] = true
+            }
+        }
+        // the checks that can go, and the most each length has to be over
+        int[] need_len := []
+        int.long[] need_hi := []
+        bool[int] gone := {}
+        for k, i in f.blocks[h].insts {
+            if i.op == I_TRAP and i.sub == CC_AE and i.b.is_v and !i.flag {
+                len := i.b.v
+                if len in mine {
+                    continue
+                }
+                if !has_rg {
+                    rg = ranges(f)
+                    has_rg = true
+                }
+                if !(i.a in rg) {
+                    continue
+                }
+                r := rg[i.a]
+                if r.lo < 0 or r.hi >= I32_MAX {
+                    continue
+                }
+                gone[k] = true
+                found := false
+                for x in 0..need_len.len {
+                    if need_len[x] == len {
+                        need_hi[x] = max(need_hi[x], r.hi)
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    need_len.add(len)
+                    need_hi.add(r.hi)
+                }
+            }
+        }
+        if gone.len == 0 {
+            continue
+        }
+        // what the loop makes, read after it
+        direct := false
+        for b in 0..f.blocks.len {
+            if b == h {
+                continue
+            }
+            read := false
+            for i in f.blocks[b].insts {
+                i.uses_into(ub12)
+                for u in ub12 {
+                    if u in mine {
+                        read = true
+                    }
+                }
+            }
+            f.blocks[b].term.uses_into(ub13)
+            for u in ub13 {
+                if u in mine {
+                    read = true
+                }
+            }
+            for ph in f.blocks[b].phis {
+                for j in 0..ph.from.len {
+                    if ph.vals[j] in mine and !(b == out_b and ph.from[j] == h) {
+                        read = true
+                    }
+                }
+            }
+            if read {
+                direct = true
+            }
+        }
+        if direct and !(f.blocks[out_b].preds.len == 1 and f.blocks[out_b].preds[0] == h) {
+            continue
+        }
+        // the way in: compare each length, then the copy without checks
+        g := f.new_block()
+        h2 := f.new_block()
+        all := -1
+        Inst[] ginsts := []
+        for x in 0..need_len.len {
+            c := f.new_v()
+            ginsts.add(i_cmp(c, CC_G, need_len[x], opd_i(need_hi[x])))
+            if all < 0 {
+                all = c
+            } else {
+                both := f.new_v()
+                ginsts.add(i_bin(both, OP_AND, all, opd_v(c)))
+                all = both
+            }
+        }
+        f.blocks[g].insts = ginsts
+        f.blocks[g].term = t_br(CC_NE, all, opd_i(0), h2, h)
+        f.blocks[g].preds = [pre]
+        pt := f.blocks[pre].term
+        pt.retarget(h, g)
+        f.blocks[pre].term = pt
+        // the copy: every value it makes is a new one
+        int[int] m := {}
+        phis := f.blocks[h].phis
+        for p in phis {
+            m[p.d] = f.new_v()
+        }
+        Inst[] insts := []
+        hinsts := f.blocks[h].insts
+        for k, i in hinsts {
+            if k in gone {
+                continue
+            }
+            c := i
+            remap_by(c, m)
+            int[] fresh := []
+            i.defs_into(db14)
+            for d in db14 {
+                nd := f.new_v()
+                m[d] = nd
+                fresh.add(nd)
+            }
+            set_defs(c, fresh)
+            insts.add(c)
+        }
+        term := f.blocks[h].term
+        term_remap_by(term, m)
+        term.retarget(h, h2)
+        Phi[] h2phis := []
+        for p in phis {
+            int[] from := []
+            int[] vals := []
+            for j in 0..p.from.len {
+                if p.from[j] == h {
+                    from.add(h2)
+                    vals.add(m.get(p.vals[j], p.vals[j]))
+                } else {
+                    from.add(g)
+                    vals.add(p.vals[j])
+                }
+            }
+            h2phis.add(Phi(d = m[p.d], from = from, vals = vals))
+        }
+        f.blocks[h2].phis = h2phis
+        f.blocks[h2].insts = insts
+        f.blocks[h2].term = term
+        f.blocks[h2].preds = [g, h2]
+        // the loop as it was now comes in from the comparisons
+        for x in 0..f.blocks[h].preds.len {
+            if f.blocks[h].preds[x] == pre {
+                f.blocks[h].preds[x] = g
+            }
+        }
+        for pk in 0..f.blocks[h].phis.len {
+            for pj in 0..f.blocks[h].phis[pk].from.len {
+                if f.blocks[h].phis[pk].from[pj] == pre {
+                    f.blocks[h].phis[pk].from[pj] = g
+                }
+            }
+        }
+        // the way out: from either loop
+        f.blocks[out_b].preds.add(h2)
+        for pk in 0..f.blocks[out_b].phis.len {
+            v := phi_from(f.blocks[out_b].phis[pk], h)
+            if v >= 0 {
+                f.blocks[out_b].phis[pk].from.add(h2)
+                f.blocks[out_b].phis[pk].vals.add(m.get(v, v))
+            }
+        }
+        if direct {
+            // each value read after the loop becomes the one from the loop
+            // that ran
+            int[int] joined := {}
+            bool[int] joined_d := {}
+            int[] list := []
+            for v, yes in mine {
+                list.add(v)
+            }
+            list.sort()
+            for v in list {
+                d := f.new_v()
+                f.blocks[out_b].phis.add(Phi(d = d, from = [h, h2], vals = [v, m.get(v, v)]))
+                joined[v] = d
+                joined_d[d] = true
+            }
+            for b in 0..f.blocks.len {
+                if b == h or b == h2 {
+                    continue
+                }
+                for k in 0..f.blocks[b].insts.len {
+                    ins := f.blocks[b].insts[k]
+                    remap_by(ins, joined)
+                    f.blocks[b].insts[k] = ins
+                }
+                tm := f.blocks[b].term
+                term_remap_by(tm, joined)
+                f.blocks[b].term = tm
+                for pk in 0..f.blocks[b].phis.len {
+                    if b == out_b and f.blocks[b].phis[pk].d in joined_d {
+                        continue
+                    }
+                    for pj in 0..f.blocks[b].phis[pk].from.len {
+                        q := f.blocks[b].phis[pk].from[pj]
+                        if !(b == out_b and (q == h or q == h2)) {
+                            v := f.blocks[b].phis[pk].vals[pj]
+                            f.blocks[b].phis[pk].vals[pj] = joined.get(v, v)
+                        }
+                    }
+                }
+            }
+        }
+        any = true
+    }
+    if any {
+        dce(f)
+    }
+    return any
+}
+
+// A small one-block loop whose values go round in a ring runs two rounds a
+// time (opt.rs unroll_rotations).
+fn unroll_rotations(mut LFunc f) -> bool {
+    int[] ub17 := []
+    int[] ub16 := []
+    int[] db15 := []
+    any := false
+    nb := f.blocks.len
+    for h in 0..nb {
+        if f.blocks[h].preds.len != 2 or !(h in f.blocks[h].preds) or f.blocks[h].phis.len == 0 or f.blocks[h].insts.len == 0 or f.blocks[h].insts.len > 8 {
+            continue
+        }
+        out_b := loop_exit(f, h)
+        if out_b < 0 {
+            continue
+        }
+        simple := true
+        for i in f.blocks[h].insts {
+            o := i.op
+            if !(o == I_CONST or o == I_COPY or o == I_BIN or o == I_UN or o == I_CMP or o == I_FCMP or o == I_LOAD or o == I_LOADN or o == I_LEA) {
+                simple = false
+            }
+        }
+        if !simple {
+            continue
+        }
+        int[] phis := []
+        for p in f.blocks[h].phis {
+            phis.add(p.d)
+        }
+        // a ring: some value's next one is another of the loop's values
+        ring := false
+        for p in f.blocks[h].phis {
+            v := phi_from(p, h)
+            if v >= 0 and v != p.d and v in phis {
+                ring = true
+            }
+        }
+        if !ring {
+            continue
+        }
+        // what the block makes is read outside it only by the exit's phis
+        bool[int] mine := {}
+        for v in phis {
+            mine[v] = true
+        }
+        for i in f.blocks[h].insts {
+            i.defs_into(db15)
+            for d in db15 {
+                mine[d] = true
+            }
+        }
+        outside_ok := true
+        for b in 0..f.blocks.len {
+            if b == h {
+                continue
+            }
+            for i in f.blocks[b].insts {
+                i.uses_into(ub16)
+                for u in ub16 {
+                    if u in mine {
+                        outside_ok = false
+                    }
+                }
+            }
+            f.blocks[b].term.uses_into(ub17)
+            for u in ub17 {
+                if u in mine {
+                    outside_ok = false
+                }
+            }
+            for ph in f.blocks[b].phis {
+                for j in 0..ph.from.len {
+                    if ph.vals[j] in mine and !(b == out_b and ph.from[j] == h) {
+                        outside_ok = false
+                    }
+                }
+            }
+            if !outside_ok {
+                break
+            }
+        }
+        if !outside_ok {
+            continue
+        }
+        // the second copy: a phi there is what it would be next round
+        int[int] m := {}
+        for p in f.blocks[h].phis {
+            v := phi_from(p, h)
+            if v >= 0 {
+                m[p.d] = v
+            }
+        }
+        h2 := f.new_block()
+        Inst[] insts := []
+        hinsts := f.blocks[h].insts
+        for i in hinsts {
+            c := i
+            remap_by(c, m)
+            nd := f.new_v()
+            m[c.d] = nd
+            c.d = nd
+            insts.add(c)
+        }
+        term := f.blocks[h].term
+        term_remap_by(term, m)
+        f.blocks[h2].insts = insts
+        f.blocks[h2].term = term
+        f.blocks[h2].preds = [h]
+        // round one goes on to round two, which goes back
+        ht := f.blocks[h].term
+        ht.retarget(h, h2)
+        f.blocks[h].term = ht
+        for x in 0..f.blocks[h].preds.len {
+            if f.blocks[h].preds[x] == h {
+                f.blocks[h].preds[x] = h2
+            }
+        }
+        for pk in 0..f.blocks[h].phis.len {
+            for pj in 0..f.blocks[h].phis[pk].from.len {
+                if f.blocks[h].phis[pk].from[pj] == h {
+                    f.blocks[h].phis[pk].from[pj] = h2
+                    v := f.blocks[h].phis[pk].vals[pj]
+                    f.blocks[h].phis[pk].vals[pj] = m.get(v, v)
+                }
+            }
+        }
+        f.blocks[out_b].preds.add(h2)
+        for pk in 0..f.blocks[out_b].phis.len {
+            v := phi_from(f.blocks[out_b].phis[pk], h)
+            if v >= 0 {
+                f.blocks[out_b].phis[pk].from.add(h2)
+                f.blocks[out_b].phis[pk].vals.add(m.get(v, v))
+            }
+        }
+        any = true
+    }
+    return any
+}
+
+// What phi v of block h brings in from block p (-1: none).
+priv fn phi_arg(LFunc f, int h, int v, int p) -> int {
+    for ph in f.blocks[h].phis {
+        if ph.d == v {
+            return phi_from(ph, p)
+        }
+    }
+    return -1
+}
+
+// Euclid's loop: when 0 < x < y the first round only swaps them, so it
+// starts at round two with (y, x) (opt.rs skip_first_rem).
+fn skip_first_rem(mut LFunc f) -> bool {
+    // (worked out when the first loop of that shape asks)
+    bool[] nonneg := []
+    has_nonneg := false
+    any := false
+    nb := f.blocks.len
+    for h in 0..nb {
+        if f.blocks[h].preds.len != 2 or !(h in f.blocks[h].preds) or f.blocks[h].phis.len != 2 or f.blocks[h].insts.len != 1 {
+            continue
+        }
+        i0 := f.blocks[h].insts[0]
+        if i0.op != I_BIN or i0.sub != OP_SREM32 or !i0.b.is_v {
+            continue
+        }
+        t := i0.d
+        x := i0.a
+        y := i0.b.v
+        tm := f.blocks[h].term
+        going := false
+        if tm.kind == TM_BR and !tm.b.is_v and tm.b.i == 0 {
+            if tm.cc == CC_NE {
+                going = tm.a == t and tm.t == h
+            } else if tm.cc == CC_E {
+                going = tm.a == t and tm.f == h
+            }
+        }
+        pre := -1
+        for p in f.blocks[h].preds {
+            if p != h {
+                pre = p
+                break
+            }
+        }
+        if !going or x == y or phi_arg(f, h, x, h) != y or phi_arg(f, h, y, h) != t {
+            continue
+        }
+        x0 := phi_arg(f, h, x, pre)
+        y0 := phi_arg(f, h, y, pre)
+        if x0 < 0 or y0 < 0 {
+            continue
+        }
+        if !has_nonneg {
+            nonneg = nonneg_values(f)
+            has_nonneg = true
+        }
+        if !(y0 < nonneg.len and nonneg[y0]) {
+            continue
+        }
+        a := f.new_block()
+        s := f.new_block()
+        m := f.new_block()
+        xm := f.new_v()
+        ym := f.new_v()
+        xs := f.new_v()
+        ys := f.new_v()
+        pt := f.blocks[pre].term
+        pt.retarget(h, a)
+        f.blocks[pre].term = pt
+        f.blocks[a].preds = [pre]
+        f.blocks[a].insts = [i_bin(xm, OP_ADD, x0, opd_i(-1)), i_bin(ym, OP_ADD, y0, opd_i(-1))]
+        at := t_br(CC_B, xm, opd_v(ym), s, m)
+        at.w32 = true
+        f.blocks[a].term = at
+        f.blocks[s].preds = [a]
+        f.blocks[s].term = t_jmp(m)
+        f.blocks[m].preds = [a, s]
+        f.blocks[m].phis = [Phi(d = xs, from = [a, s], vals = [x0, y0]), Phi(d = ys, from = [a, s], vals = [y0, x0])]
+        f.blocks[m].term = t_jmp(h)
+        for k in 0..f.blocks[h].preds.len {
+            if f.blocks[h].preds[k] == pre {
+                f.blocks[h].preds[k] = m
+            }
+        }
+        for pk in 0..f.blocks[h].phis.len {
+            start := ys
+            if f.blocks[h].phis[pk].d == x {
+                start = xs
+            }
+            for pj in 0..f.blocks[h].phis[pk].from.len {
+                if f.blocks[h].phis[pk].from[pj] == pre {
+                    f.blocks[h].phis[pk].from[pj] = m
+                    f.blocks[h].phis[pk].vals[pj] = start
+                }
+            }
+        }
+        any = true
+    }
+    return any
+}
+
+// ---------- sums ----------
+
+priv fn is_add_of(LFunc f, int[] def_b, int[] def_k, int v) -> bool {
+    if def_b[v] < 0 {
+        return false
+    }
+    i := f.blocks[def_b[v]].insts[def_k[v]]
+    return i.op == I_BIN and i.sub == OP_ADD
+}
+
+// Nested loops that each sum into their own total, added up at the end,
+// sum into one (opt.rs forward_sums).
+fn forward_sums(mut LFunc f) -> bool {
+    int[] ub20 := []
+    int[] ub19 := []
+    int[] ub18 := []
+    int[] ds := []
+    // nothing to do without a phi of two that could be such a total
+    two := false
+    for blk in f.blocks {
+        for ph in blk.phis {
+            if ph.from.len == 2 {
+                two = true
+                break
+            }
+        }
+        if two {
+            break
+        }
+    }
+    if !two {
+        return false
+    }
+    order := rpo(f)
+    n := f.nv
+    int[] def_b := [-1].repeat(n)
+    int[] def_k := [-1].repeat(n)
+    for b in order {
+        for k, i in f.blocks[b].insts {
+            i.defs_into(ds)
+            for d in ds {
+                def_b[d] = b
+                def_k[d] = k
+            }
+        }
+    }
+    // ... one that starts at a 0 and comes back round as an add
+    cand := false
+    for h in order {
+        for ph in f.blocks[h].phis {
+            if ph.from.len != 2 {
+                continue
+            }
+            zero := -1
+            for a in ph.vals {
+                if def_b[a] >= 0 {
+                    di := f.blocks[def_b[a]].insts[def_k[a]]
+                    if di.op == I_CONST and di.imm == 0 {
+                        zero = a
+                        break
+                    }
+                }
+            }
+            if zero < 0 {
+                continue
+            }
+            for a in ph.vals {
+                if a != zero {
+                    if is_add_of(f, def_b, def_k, a) {
+                        cand = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if !cand {
+        return false
+    }
+    idom := dominators(f, order)
+    int[] def_block := [-1].repeat(n)
+    int[][] uses_of := [[]].repeat(n)
+    int[] phi_uses := [0].repeat(n)
+    bool[] term_use := [false].repeat(n)
+    for b in order {
+        for ph in f.blocks[b].phis {
+            def_block[ph.d] = b
+            for a in ph.vals {
+                phi_uses[a] += 1
+            }
+        }
+        for k, i in f.blocks[b].insts {
+            i.defs_into(ds)
+            for d in ds {
+                def_block[d] = b
+            }
+            if ds.len > 0 {
+                i.uses_into(ub18)
+                for u in ub18 {
+                    uses_of[u].add(ds[0])
+                }
+            } else {
+                // read by a store or a call that gives nothing back
+                i.uses_into(ub19)
+                for u in ub19 {
+                    term_use[u] = true
+                }
+            }
+        }
+        f.blocks[b].term.uses_into(ub20)
+        for u in ub20 {
+            term_use[u] = true
+        }
+    }
+    // (phi block, phi, its 0, the outer total, the add that goes)
+    int[] ch_h := []
+    int[] ch_p := []
+    int[] ch_zero := []
+    int[] ch_x := []
+    int[] ch_t := []
+    for h in order {
+        for ph in f.blocks[h].phis {
+            p := ph.d
+            if ph.from.len != 2 {
+                continue
+            }
+            // starts at 0 from outside the loop; inside it only grows by adds
+            pre := -1
+            zero := -1
+            for j in 0..ph.from.len {
+                a := ph.vals[j]
+                if def_b[a] >= 0 {
+                    di := f.blocks[def_b[a]].insts[def_k[a]]
+                    if di.op == I_CONST and di.imm == 0 {
+                        pre = ph.from[j]
+                        zero = a
+                        break
+                    }
+                }
+            }
+            if zero < 0 {
+                continue
+            }
+            upd := -1
+            for a in ph.vals {
+                if a != zero {
+                    upd = a
+                    break
+                }
+            }
+            if upd < 0 {
+                continue
+            }
+            if phi_uses[p] != 0 or term_use[p] or uses_of[p].len != 2 {
+                continue
+            }
+            if !is_add_of(f, def_b, def_k, upd) {
+                continue
+            }
+            ui := f.blocks[def_b[upd]].insts[def_k[upd]]
+            if !ui.b.is_v or (ui.a == p) == (ui.b.v == p) {
+                continue
+            }
+            if !(upd in uses_of[p]) or phi_uses[upd] != 1 or uses_of[upd].len != 0 or term_use[upd] {
+                continue
+            }
+            // read once more, after the loop: e = p + q, and e only goes
+            // into t = x + e
+            e := -1
+            for u in uses_of[p] {
+                if u != upd {
+                    e = u
+                    break
+                }
+            }
+            if e < 0 or !is_add_of(f, def_b, def_k, e) {
+                continue
+            }
+            ei := f.blocks[def_b[e]].insts[def_k[e]]
+            if !ei.b.is_v or (ei.a == p) == (ei.b.v == p) {
+                continue
+            }
+            if !(phi_uses[e] == 0 and !term_use[e] and uses_of[e].len == 1) {
+                continue
+            }
+            t := uses_of[e][0]
+            if !is_add_of(f, def_b, def_k, t) {
+                continue
+            }
+            ti := f.blocks[def_b[t]].insts[def_k[t]]
+            if !ti.b.is_v {
+                continue
+            }
+            ta := ti.a
+            tb := ti.b.v
+            x := -1
+            if tb == e and ta != e {
+                x = ta
+            } else if ta == e and tb != e {
+                x = tb
+            } else {
+                continue
+            }
+            // x has to exist where the loop starts
+            xb := def_block[x]
+            if xb < 0 or !dominates(idom, xb, pre) {
+                continue
+            }
+            ch_h.add(h)
+            ch_p.add(p)
+            ch_zero.add(zero)
+            ch_x.add(x)
+            ch_t.add(t)
+        }
+    }
+    for c in 0..ch_h.len {
+        h := ch_h[c]
+        for pk in 0..f.blocks[h].phis.len {
+            if f.blocks[h].phis[pk].d == ch_p[c] {
+                for pj in 0..f.blocks[h].phis[pk].vals.len {
+                    if f.blocks[h].phis[pk].vals[pj] == ch_zero[c] {
+                        f.blocks[h].phis[pk].vals[pj] = ch_x[c]
+                    }
+                }
+            }
+        }
+        t := ch_t[c]
+        ti := f.blocks[def_b[t]].insts[def_k[t]]
+        e := ti.a
+        if ti.a == ch_x[c] {
+            e = ti.b.v
+        }
+        f.blocks[def_b[t]].insts[def_k[t]] = i_copy(t, e)
+    }
+    return ch_h.len > 0
+}
+
+// Sums put together again with the terms that are ready first going first
+// (opt.rs shorten_chains).
+fn shorten_chains(mut LFunc f) -> bool {
+    int[] ub22 := []
+    int[] ub21 := []
+    int[] reads := [0].repeat(f.nv)
+    // the block each add or subtract's value is made in
+    int[] sum_in := [-1].repeat(f.nv)
+    for bi, blk in f.blocks {
+        for i in blk.insts {
+            if i.op == I_BIN and (i.sub == OP_ADD or i.sub == OP_SUB) {
+                sum_in[i.d] = bi
+            }
+            i.uses_into(ub21)
+            for u in ub21 {
+                reads[u] += 1
+            }
+        }
+        blk.term.uses_into(ub22)
+        for u in ub22 {
+            reads[u] += 1
+        }
+        for ph in blk.phis {
+            for a in ph.vals {
+                reads[a] += 1
+            }
+        }
+    }
+    any := false
+    for b in 0..f.blocks.len {
+        // a block changes only if one of its sums reads another one of its
+        // sums that nothing else reads (a sum on its own stays as it is)
+        chain := false
+        for i in f.blocks[b].insts {
+            if i.op == I_BIN and (i.sub == OP_ADD or i.sub == OP_SUB) {
+                if reads[i.a] == 1 and sum_in[i.a] == b {
+                    chain = true
+                    break
+                }
+                if i.b.is_v and reads[i.b.v] == 1 and sum_in[i.b.v] == b {
+                    chain = true
+                    break
+                }
+            }
+        }
+        if chain and shorten_block(f, b, reads) {
+            any = true
+        }
+    }
+    return any
+}
+
+// The terms of a sum: subtracted or not, the value, when it's ready.
+struct Terms {
+    bool[] neg
+    int[] v
+    int[] r
+}
+
+// Stable, by when each is ready.
+fn Terms.sort(mut self) {
+    for x in 1..self.r.len {
+        j := x
+        while j > 0 and self.r[j - 1] > self.r[j] {
+            a := self.neg[j - 1]
+            self.neg[j - 1] = self.neg[j]
+            self.neg[j] = a
+            b := self.v[j - 1]
+            self.v[j - 1] = self.v[j]
+            self.v[j] = b
+            c := self.r[j - 1]
+            self.r[j - 1] = self.r[j]
+            self.r[j] = c
+            j -= 1
+        }
+    }
+}
+
+fn Terms.add(mut self, bool neg, int v, int r) {
+    self.neg.add(neg)
+    self.v.add(v)
+    self.r.add(r)
+}
+
+fn Terms.drop_first(mut self) {
+    self.neg.remove(0)
+    self.v.remove(0)
+    self.r.remove(0)
+}
+
+fn shorten_block(mut LFunc f, int b, int[] reads) -> bool {
+    int[] db24 := []
+    int[] ub23 := []
+    insts := f.blocks[b].insts
+    int[int] at := {}
+    int[int] ready := {}
+    for k, i in insts {
+        late := 0
+        i.uses_into(ub23)
+        for u in ub23 {
+            late = max(late, ready.get(u, 0))
+        }
+        cost := 1
+        if i.op == I_BIN and (i.sub == OP_MUL or i.sub == OP_MULHIS or i.sub == OP_MULHIU) {
+            cost = 3
+        } else if i.op == I_BIN and is_divide(i.sub) {
+            cost = 12
+        } else if i.op == I_LOAD or i.op == I_LOADN {
+            cost = 4
+        }
+        i.defs_into(db24)
+        for d in db24 {
+            at[d] = k
+            ready[d] = late + cost
+        }
+    }
+    // a sum read only by a later sum of the block is part of that one
+    bool[int] inner := {}
+    for i in insts {
+        if i.op == I_BIN and (i.sub == OP_ADD or i.sub == OP_SUB) {
+            int[] vs := [i.a]
+            if i.b.is_v {
+                vs.add(i.b.v)
+            }
+            for v in vs {
+                if reads[v] == 1 and sum_place(insts, at, v) >= 0 {
+                    inner[v] = true
+                }
+            }
+        }
+    }
+    // root's place -> what goes there; places that go
+    Inst[][int] plans := {}
+    bool[int] gone := {}
+    fresh := f.nv
+    for k, i in insts {
+        if !(i.op == I_BIN and (i.sub == OP_ADD or i.sub == OP_SUB)) {
+            continue
+        }
+        root := i.d
+        if root in inner {
+            continue
+        }
+        // the terms
+        terms := Terms()
+        int.long konst := 0
+        int[] parts := []
+        bool[] tneg := [false]
+        int[] tv := [root]
+        while tv.len > 0 {
+            neg := tneg.pop()
+            v := tv.pop()
+            j := -1
+            if v == root or v in inner {
+                j = sum_place(insts, at, v)
+            }
+            if j < 0 {
+                terms.add(neg, v, ready.get(v, 0))
+                continue
+            }
+            parts.add(j)
+            ij := insts[j]
+            tneg.add(neg)
+            tv.add(ij.a)
+            nb := neg != (ij.sub == OP_SUB)
+            if ij.b.is_v {
+                tneg.add(nb)
+                tv.add(ij.b.v)
+            } else if nb {
+                konst = wrap_sub(konst, ij.b.i)
+            } else {
+                konst = wrap_add(konst, ij.b.i)
+            }
+        }
+        any_pos := false
+        for x in terms.neg {
+            if !x {
+                any_pos = true
+            }
+        }
+        if terms.v.len < 2 or terms.v.len > 16 or !any_pos or konst < I32_MIN or konst > I32_MAX {
+            continue
+        }
+        // put together: the constant into the earliest term, then the two
+        // earliest each time
+        terms.sort()
+        Inst[] seq := []
+        if konst != 0 {
+            neg := terms.neg[0]
+            v := terms.v[0]
+            r := terms.r[0]
+            d := fresh
+            fresh += 1
+            op := OP_ADD
+            if neg {
+                op = OP_SUB
+            }
+            seq.add(i_bin(d, op, v, opd_i(konst)))
+            terms.v[0] = d
+            terms.r[0] = r + 1
+        }
+        while terms.v.len > 1 {
+            terms.sort()
+            n1 := terms.neg[0]
+            x := terms.v[0]
+            r1 := terms.r[0]
+            terms.drop_first()
+            n2 := terms.neg[0]
+            y := terms.v[0]
+            r2 := terms.r[0]
+            terms.drop_first()
+            d := fresh
+            fresh += 1
+            neg := false
+            if !n1 and !n2 {
+                seq.add(i_bin(d, OP_ADD, x, opd_v(y)))
+            } else if !n1 and n2 {
+                seq.add(i_bin(d, OP_SUB, x, opd_v(y)))
+            } else if n1 and !n2 {
+                seq.add(i_bin(d, OP_SUB, y, opd_v(x)))
+            } else {
+                seq.add(i_bin(d, OP_ADD, x, opd_v(y)))
+                neg = true
+            }
+            terms.add(neg, d, max(r1, r2) + 1)
+        }
+        if terms.neg[0] or terms.r[0] >= ready[root] {
+            fresh -= seq.len
+            continue
+        }
+        // the last one makes the root's own value
+        seq[seq.len - 1].d = root
+        fresh -= 1
+        for j in parts {
+            if j != k {
+                gone[j] = true
+            }
+        }
+        plans[k] = seq
+    }
+    if plans.len == 0 {
+        return false
+    }
+    f.nv = fresh
+    Inst[] out := []
+    for k, i in insts {
+        if k in plans {
+            out.extend(plans[k])
+        } else if !(k in gone) {
+            out.add(i)
+        }
+    }
+    f.blocks[b].insts = out
+    return true
+}
+
+// Where v is made by an add or subtract in this block (-1: it isn't).
+priv fn sum_place(Inst[] insts, int[int] at, int v) -> int {
+    if !(v in at) {
+        return -1
+    }
+    k := at[v]
+    i := insts[k]
+    if i.op == I_BIN and (i.sub == OP_ADD or i.sub == OP_SUB) {
+        return k
+    }
+    return -1
+}
+
+// `n % d` in a loop whose result doesn't go round it uses the double
+// divider (opt.rs float_divides).
+fn float_divides(mut LFunc f) -> bool {
+    int[] ub25 := []
+    // nothing to do without a 32-bit divide by a value
+    found := false
+    for blk in f.blocks {
+        for i in blk.insts {
+            if i.op == I_BIN and i.b.is_v and (i.sub == OP_SDIV32 or i.sub == OP_SREM32 or i.sub == OP_UDIV32 or i.sub == OP_UREM32) {
+                found = true
+                break
+            }
+        }
+        if found {
+            break
+        }
+    }
+    if !found {
+        return false
+    }
+    order := rpo(f)
+    if !has_cycle(f, order) {
+        return false
+    }
+    idom := dominators(f, order)
+    loops := natural_loops(f, order, idom)
+    // who reads each value
+    int[][int] readers := {}
+    bool[int] to_phi := {}
+    for blk in f.blocks {
+        for i in blk.insts {
+            ds := i.defs()
+            if ds.len == 0 {
+                continue
+            }
+            i.uses_into(ub25)
+            for u in ub25 {
+                r := readers.get(u, [])
+                r.extend(ds)
+                readers[u] = r
+            }
+        }
+        for ph in blk.phis {
+            for a in ph.vals {
+                to_phi[a] = true
+            }
+        }
+    }
+    int[] tb := []
+    int[] tk := []
+    for lp in loops {
+        for b, yes in lp.body {
+            for k, i in f.blocks[b].insts {
+                if !(i.op == I_BIN and i.b.is_v and (i.sub == OP_SDIV32 or i.sub == OP_SREM32 or i.sub == OP_UDIV32 or i.sub == OP_UREM32)) {
+                    continue
+                }
+                // everything worked out from d, and whether any of it goes
+                // into a phi
+                bool[int] seen := {}
+                seen[i.d] = true
+                int[] stack := [i.d]
+                carried := false
+                while stack.len > 0 {
+                    v := stack.pop()
+                    if v in to_phi {
+                        carried = true
+                        break
+                    }
+                    if v in readers {
+                        for r in readers[v] {
+                            if !(r in seen) {
+                                seen[r] = true
+                                stack.add(r)
+                            }
+                        }
+                    }
+                }
+                dup := false
+                for x in 0..tb.len {
+                    if tb[x] == b and tk[x] == k {
+                        dup = true
+                    }
+                }
+                if !carried and !dup {
+                    tb.add(b)
+                    tk.add(k)
+                }
+            }
+        }
+    }
+    // later places in a block first, so earlier ones keep their place
+    for x in 1..tb.len {
+        j := x
+        while j > 0 and (tb[j - 1] < tb[j] or (tb[j - 1] == tb[j] and tk[j - 1] < tk[j])) {
+            a := tb[j - 1]
+            tb[j - 1] = tb[j]
+            tb[j] = a
+            c := tk[j - 1]
+            tk[j - 1] = tk[j]
+            tk[j] = c
+            j -= 1
+        }
+    }
+    for x in 0..tb.len {
+        b := tb[x]
+        k := tk[x]
+        i := f.blocks[b].insts[k]
+        d := i.d
+        op := i.sub
+        a := i.a
+        y := i.b.v
+        wide := U_ZX32
+        if op == OP_SDIV32 or op == OP_SREM32 {
+            wide = U_SX32
+        }
+        a64 := f.new_v()
+        y64 := f.new_v()
+        fa := f.new_v()
+        fy := f.new_v()
+        fq := f.new_v()
+        Inst[] seq := [i_un(a64, wide, a), i_un(y64, wide, y), i_un(fa, U_I2F, a64), i_un(fy, U_I2F, y64), i_bin(fq, OP_FDIV, fa, opd_v(fy))]
+        if op == OP_SDIV32 or op == OP_UDIV32 {
+            seq.add(i_un(d, U_F2I, fq))
+        } else {
+            q := f.new_v()
+            qy := f.new_v()
+            seq.add(i_un(q, U_F2I, fq))
+            seq.add(i_bin(qy, OP_MUL, q, opd_v(y64)))
+            seq.add(i_bin(d, OP_SUB, a64, opd_v(qy)))
+        }
+        old := f.blocks[b].insts
+        Inst[] out := []
+        for j in 0..k {
+            out.add(old[j])
+        }
+        out.extend(seq)
+        for j in k + 1..old.len {
+            out.add(old[j])
+        }
+        f.blocks[b].insts = out
+    }
+    return tb.len > 0
+}

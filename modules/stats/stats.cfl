@@ -1,0 +1,95 @@
+// stats: averages and spread of lists of numbers.
+//
+//     total(xs)              the sum of an int[] (as an int.long)
+//     average(xs)            the mean of an int[] (as a double)
+//     mean(ds), median(ds)   of a double[]
+//     stdev(ds)              how far the values lie from the mean
+//     smallest(ds), largest(ds)
+//     doubles(xs)            an int[] as a double[], for the ones above
+//
+// An empty list gives 0. This copy is yours: change it however you like.
+
+fn total(int[] xs) -> int.long {
+    s := int.long(0)
+    for x in xs {
+        s += x
+    }
+    return s
+}
+
+fn average(int[] xs) -> double {
+    if xs.len == 0 {
+        return 0.0
+    }
+    return double(total(xs)) / xs.len
+}
+
+fn mean(double[] ds) -> double {
+    if ds.len == 0 {
+        return 0.0
+    }
+    s := 0.0
+    for d in ds {
+        s += d
+    }
+    return s / ds.len
+}
+
+fn median(double[] ds) -> double {
+    if ds.len == 0 {
+        return 0.0
+    }
+    sorted := ds
+    sorted.sort()
+    mid := sorted.len / 2
+    if sorted.len % 2 == 1 {
+        return sorted[mid]
+    }
+    return (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+fn stdev(double[] ds) -> double {
+    if ds.len == 0 {
+        return 0.0
+    }
+    m := mean(ds)
+    s := 0.0
+    for d in ds {
+        s += (d - m) * (d - m)
+    }
+    return sqrt(s / ds.len)
+}
+
+fn smallest(double[] ds) -> double {
+    if ds.len == 0 {
+        return 0.0
+    }
+    best := ds[0]
+    for d in ds {
+        if d < best {
+            best = d
+        }
+    }
+    return best
+}
+
+fn largest(double[] ds) -> double {
+    if ds.len == 0 {
+        return 0.0
+    }
+    best := ds[0]
+    for d in ds {
+        if d > best {
+            best = d
+        }
+    }
+    return best
+}
+
+fn doubles(int[] xs) -> double[] {
+    double[] ds := []
+    for x in xs {
+        ds.add(double(x))
+    }
+    return ds
+}

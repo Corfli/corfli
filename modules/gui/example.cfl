@@ -1,0 +1,36 @@
+include modules/gui
+
+// A small shop: your name, how many, with ice or not, and a button to buy.
+// Run it with: corfli run modules/gui/example.cfl
+
+ui := Gui(title = "Shop", width = 400, height = 300)
+box := ui.frame("box", x = 12, y = 12, layout = Layout.column, spacing = 8, padding = 14, fill = true)
+title := ui.label("title", "Lemonade stand", parent = "box", style = Style.big)
+name := ui.textbox("name", hint = "Your name", w = 240, parent = "box")
+how := ui.label("how", "How many: 1", parent = "box")
+many := ui.slider("many", low = 1, high = 20, value = 1, parent = "box")
+ice := ui.checkbox("ice", "With ice", parent = "box")
+row := ui.group("row", layout = Layout.row, parent = "box")
+buy := ui.button("buy", "Buy", parent = "row")
+total := ui.label("total", "", parent = "row")
+sold := 0
+while ui.next() {
+    if ui.changed(many) {
+        ui.text(how, "How many: {ui.value(many)}")
+    }
+    if ui.clicked(buy) or ui.submitted(name) {
+        sold += ui.value(many)
+        who := ui.text_of(name)
+        if who == "" {
+            who = "you"
+        }
+        extra := ""
+        if ui.checked(ice) {
+            extra = ", with ice"
+        }
+        ui.text(total, "{sold} sold, the last to {who}{extra}")
+    }
+    if ui.key == "escape" {
+        break
+    }
+}

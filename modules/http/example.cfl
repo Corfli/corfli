@@ -1,0 +1,52 @@
+include modules/http
+
+// A small web server and a client that talks to it, both in this program
+// (the server runs on another core). Nothing leaves the computer.
+fn serve(Socket listening, int visits) -> int {
+    listener := listening
+    count := 0
+    for k in 0..visits {
+        v := http_accept(listener, 5000)
+        if !v.ok {
+            break
+        }
+        count += 1
+        if v.path == "/" {
+            v.reply("<h1>hello, {v.param("name")}</h1>")
+        } else if v.path == "/old" {
+            v.redirect("/?name=moved")
+        } else if v.path == "/form" and v.method == "POST" {
+            v.reply("{v.param("who")} is {v.param("age")} ({v.header("content-type")})", 201, "text/plain")
+        } else {
+            v.reply("no {v.path} here", 404, "text/plain")
+        }
+    }
+    listener.close()
+    return count
+}
+
+server := http_listen(0, "127.0.0.1")
+print("listening:", server.open)
+site := "http://127.0.0.1:{server.port}"
+worker := thread serve(server, 6)
+
+r := http_get("{site}/?name={url_encode("Noa Levi")}")
+print(r.status, r.reason, r.header("content-type"), r.body)
+
+r = http_get("{site}/old")
+print(r.status, r.body, r.url == "{site}/?name=moved")
+
+r = http_post("{site}/form", "who=dan&age=16")
+print(r.ok, r.status, r.body)
+
+r = http_get("{site}/missing")
+print(r.ok, r.status, r.error, "|", r.body)
+
+q := Request(url = "{site}/form", method = "POST", body = "who=tal&age=9")
+q.set("Content-Type", "text/x-demo")
+print(http_send(q).body)
+
+print("served:", await worker)
+
+// to the real web: http_get("https://example.com/") works the same way
+print(url_encode("a b&c"), url_decode("a%20b%26c"), url_parse("https://example.com:8443/x?y=1").port)

@@ -1,0 +1,73 @@
+struct P {
+    int k
+    int.long w
+}
+
+fn small(int x) -> bool {
+    return x == 3 or x == 5 or x == 9 or x == 0
+}
+
+fn neg(int x) -> bool {
+    return x == -2 or -7 == x or x == 30 or x == -33
+}
+
+fn mixed(int x, int y) -> bool {
+    return y > 100 or x == 1 or x == 2 or x == 4 or y == 3 or x == 8 or x == 16 or x == 32 or x == 61
+}
+
+fn wide(int.long x) -> bool {
+    return x == 1000000000000 or x == 1000000000063 or x == 1000000000001 or x == 5 or x == 6 or x == 7
+}
+
+fn edge64(int x) -> bool {
+    return x == 10 or x == 73 or x == 40 or x == 11
+}
+
+fn uns(unsigned int x) -> bool {
+    return x == 4294967295 or x == 4294967290 or x == 4294967293
+}
+
+fn sh(int.short x) -> bool {
+    return x == -32768 or x == -32767 or x == -32760
+}
+
+fn fld(P p) -> bool {
+    return p.k == 7 or p.k == 8 or p.k == 12 or p.w == 3 or p.w == 4 or p.w == 5
+}
+
+fn big(int.long x) -> bool {
+    return x == 9223372036854775807 or x == 9223372036854775806 or x == 9223372036854775805
+}
+
+fn notted(int x) -> bool {
+    return !(x == 1 or x == 2 or x == 3)
+}
+
+n := 0
+for x in -80..140 {
+    s := ""
+    if small(x) { s += "a" }
+    if neg(x) { s += "b" }
+    for y in [0, 3, 200] {
+        if mixed(x, y) { s += "c" }
+    }
+    if edge64(x) { s += "e" }
+    if notted(x) { n += 1 }
+    if fld(P(k = x, w = int.long(x))) { s += "f" }
+    if s != "" {
+        print(x, s)
+    }
+}
+for x in [int.long(5), 6, 7, 8, 4, 1000000000000, 1000000000001, 1000000000002, 1000000000063, 1000000000064, 999999999999] {
+    print(x, wide(x))
+}
+for x in [unsigned int(4294967295), 4294967290, 4294967293, 4294967294, 0, 3, 4294967289] {
+    print(x, uns(x))
+}
+for x in [int.short(-32768), -32767, -32760, -32766, 32767, 0, -32759] {
+    print(x, sh(x))
+}
+for x in [int.long(9223372036854775807), 9223372036854775806, 9223372036854775805, 9223372036854775804, -9223372036854775807 - 1, 0] {
+    print(x, big(x))
+}
+print(n)

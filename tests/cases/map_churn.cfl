@@ -1,0 +1,61 @@
+// maps through 20,000 random inserts and removes, checked against lists kept
+// by hand; and a missing key after many add-then-remove rounds (once hung)
+// random inserts and removes against a list of pairs kept by hand
+int[int] m := {}
+int[string] ms := {}
+int[] ks := []
+int[] vs := []
+seed(7)
+for step in 0..20000 {
+    k := random(0, 300)
+    if random(0, 2) == 0 {
+        m.remove(k)
+        ms.remove("k{k}")
+        at := -1
+        for i, x in ks {
+            if x == k {
+                at = i
+            }
+        }
+        if at >= 0 {
+            ks.remove(at)
+            vs.remove(at)
+        }
+    } else {
+        m[k] = step
+        ms["k{k}"] = step
+        found := false
+        for i, x in ks {
+            if x == k {
+                vs[i] = step
+                found = true
+                break
+            }
+        }
+        if !found {
+            ks.add(k)
+            vs.add(step)
+        }
+    }
+    if step % 997 == 0 {
+        ok := m.len == ks.len and ms.len == ks.len
+        for i, x in ks {
+            if !(x in m) or m[x] != vs[i] or ms["k{x}"] != vs[i] {
+                ok = false
+            }
+        }
+        for probe in 301..320 {
+            if probe in m {
+                ok = false
+            }
+        }
+        print(step, ok, m.len)
+    }
+}
+print(m.keys == ks, m.values == vs)
+int[int] churn := {}
+for i in 0..100 {
+    churn[i] = 1
+    churn.remove(i)
+}
+print(5 in churn, churn.len)

@@ -1,0 +1,9 @@
+s := "abcdefghijklmnopqrstuvwxyz".repeat(4000)
+int.long total := 0
+for r in 0..200 {
+    b := to_bytes(s)
+    total += b.len + b[7]
+    t := from_bytes(b)
+    total += t.len
+}
+print(total)

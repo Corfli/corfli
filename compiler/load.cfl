@@ -1,0 +1,453 @@
+// Reads the file a program starts in and everything it includes, and
+// adds the Corfli that comes built in: `term`, `timer`, the bytes
+// helpers, and the list and map helpers.
+include files.cfl
+include parser.cfl
+
+const TERM_PRELUDE := embed_file("prelude/term.cfl")
+const TIMER_PRELUDE := embed_file("prelude/timer.cfl")
+const BYTES_PRELUDE := embed_file("prelude/bytes.cfl")
+// (the list helpers and the map helpers: each is made for the types a
+// program uses it with)
+const LIST_TEMPLATES := embed_file("prelude/lists.cfl")
+
+// A program as read: its files (the one it starts in first), each as
+// text and as a tree, and which files each one includes.
+struct Loaded {
+    SourceFile[] srcs
+    FileAst[] files
+    int[][] includes
+    int entry
+    Diag[] diags
+    // for the checker (see prepare): which files each file sees, and the
+    // blocks of code, each in a list of its own so it can be taken out
+    // and put back: the functions' bodies (file f's are from
+    // slot_base[f]) and each file's code outside functions (top_slot[f])
+    bool[][] visible
+    // the `<lists>` file, and whether it's been parsed yet
+    int lists_file
+    bool lists_parsed
+    Block[][] slots
+    int[] slot_base
+    int[] top_slot
+}
+
+// Gets a loaded program ready for checking.
+fn prepare(mut Loaded l) {
+    n := l.files.len
+    for f in 0..n {
+        row := [false].repeat(n)
+        stack := [f]
+        while stack.len > 0 {
+            g := stack.pop()
+            if row[g] {
+                continue
+            }
+            row[g] = true
+            for h in l.includes[g] {
+                stack.add(h)
+            }
+        }
+        l.visible.add(row)
+    }
+    for f in 0..n {
+        base := l.slots.len
+        l.slot_base.add(base)
+        count := l.files[f].bodies.len
+        for k in 0..count {
+            Block[] empty := []
+            l.slots.add(empty)
+        }
+        k := count - 1
+        while k >= 0 {
+            b := l.files[f].bodies.pop()
+            l.slots[base + k].add(b)
+            k -= 1
+        }
+        Stmt[] top := []
+        while l.files[f].top.len > 0 {
+            s := l.files[f].top.pop()
+            top.add(s)
+        }
+        top.reverse()
+        int.long span := 0
+        l.top_slot.add(l.slots.len)
+        l.slots.add([Block(stmts = top, span = span)])
+    }
+}
+
+// Does the program have its own struct, function or enum by this name?
+fn own_name(FileAst[] files, string word) -> bool {
+    for f in files {
+        for it in f.items {
+            switch it {
+                case Struct(d):
+                    if d.name == word {
+                        return true
+                    }
+                case Fn(d):
+                    if d.name == word and d.recv == none {
+                        return true
+                    }
+                case Enum(d):
+                    if d.name == word {
+                        return true
+                    }
+                default:
+            }
+        }
+    }
+    return false
+}
+
+fn own_fn(FileAst[] files, string name) -> bool {
+    for f in files {
+        for it in f.items {
+            switch it {
+                case Fn(d):
+                    if d.name == name and d.recv == none {
+                        return true
+                    }
+                default:
+            }
+        }
+    }
+    return false
+}
+
+fn any_has_word(SourceFile[] srcs, string word) -> bool {
+    for s in srcs {
+        if has_word(s.text, word) {
+            return true
+        }
+    }
+    return false
+}
+
+// The names of the bytes helpers a program can call, read off the
+// prelude's text (its lines that start with `fn `) without parsing it;
+// ok is false when a line isn't a plain `fn name(`.
+fn bytes_names() -> (string[], bool) {
+    string[] names := []
+    parts := BYTES_PRELUDE.split("\nfn ")
+    for k in 1..parts.len {
+        at := parts[k].find("(")
+        if at <= 0 {
+            return names, false
+        }
+        name := parts[k].slice(0, at)
+        for c in name {
+            if !(is_letter(c) or is_digit(c) or c == '_') {
+                return names, false
+            }
+        }
+        names.add(name)
+    }
+    return names, !BYTES_PRELUDE.starts_with("fn ")
+}
+
+fn load(string entry, string root_dir) -> Loaded {
+    return load_program(entry, root_dir, true)
+}
+
+// Files parsed on a thread: each one's text (given back), tree and
+// mistakes.
+struct ParsedPart {
+    byte[][] texts
+    FileAst[] asts
+    Diag[][] errs
+}
+
+// Parses files (texts[k] is file ids[k]), on a thread of its own: they
+// come back in the same order.
+fn parse_part(byte[][] texts, int[] ids) -> ParsedPart {
+    done := ParsedPart()
+    for k in 0..texts.len {
+        ast, e := parse_file(texts[k], ids[k])
+        done.asts.add(ast)
+        done.errs.add(e)
+    }
+    done.texts = texts
+    return done
+}
+
+// Parses the texts of files from, from + 1...: on up to `jobs` threads
+// when there are enough bytes to be worth it. Each text comes back with
+// its tree and mistakes, the last file first (so pop takes them in order).
+fn parse_wave(mut byte[][] texts, int from, int jobs) -> ParsedPart {
+    n := texts.len
+    total := 0
+    for t in texts {
+        total += t.len
+    }
+    out := ParsedPart()
+    parts := min(jobs, n)
+    if parts < 2 or total < 65536 {
+        k := n - 1
+        while k >= 0 {
+            ast, e := parse_file(texts[k], from + k)
+            out.asts.add(ast)
+            out.errs.add(e)
+            out.texts.add(texts.pop())
+            k -= 1
+        }
+        return out
+    }
+    // each file to the part with the fewest bytes so far, the biggest
+    // first; each part's files go in the order they're in the queue
+    int.long[] by_size := []
+    for k in 0..n {
+        by_size.add(int.long(texts[k].len) << 32 | int.long(k))
+    }
+    by_size.sort()
+    by_size.reverse()
+    load := [0].repeat(parts)
+    part_of := [0].repeat(n)
+    for key in by_size {
+        k := int(key & 0xFFFFFFFF)
+        best := 0
+        for q in 1..parts {
+            if load[q] < load[best] {
+                best = q
+            }
+        }
+        part_of[k] = best
+        load[best] += texts[k].len
+    }
+    byte[][][] ptexts := []
+    int[][] pids := []
+    for q in 0..parts {
+        byte[][] none_yet := []
+        ptexts.add(none_yet)
+        int[] no_ids := []
+        pids.add(no_ids)
+    }
+    // (each text handed over to its part)
+    texts.reverse()
+    for k in 0..n {
+        ptexts[part_of[k]].add(texts.pop())
+        pids[part_of[k]].add(from + k)
+    }
+    // (started last part first: done[j] is part parts - 1 - j)
+    thread ParsedPart[] jobs_ := []
+    while ptexts.len > 0 {
+        jobs_.add(thread parse_part(ptexts.pop(), pids.pop()))
+    }
+    done := await jobs_
+    // the files last first: each is the next pop of its part
+    k := n - 1
+    while k >= 0 {
+        j := parts - 1 - part_of[k]
+        out.texts.add(done[j].texts.pop())
+        out.asts.add(done[j].asts.pop())
+        out.errs.add(done[j].errs.pop())
+        k -= 1
+    }
+    return out
+}
+
+// The same; `lists_now` false leaves the `<lists>` file's text for the
+// checker to fill in when a program needs it (see Checker.template).
+fn load_program(string entry, string root_dir, bool lists_now) -> Loaded {
+    return load_program_jobs(entry, root_dir, lists_now, 1)
+}
+
+// The same, parsing the files on up to `jobs` threads.
+fn load_program_jobs(string entry, string root_dir, bool lists_now, int jobs) -> Loaded {
+    out := Loaded()
+    root := canonical(root_dir)
+    if root == "" {
+        root = root_dir
+    }
+    first := canonical(entry)
+    if first == "" {
+        print("error: can't read {entry}: there's no such file")
+        exit(1)
+    }
+    queue := [first]
+    int[string] ids := {}
+    ids[first] = 0
+    i := 0
+    while i < queue.len {
+        // the files found so far and not read yet: read here, in order,
+        // then parsed together (on threads when there are several)
+        end := queue.len
+        byte[][] texts := []
+        for w in i..end {
+            text := try read_source(queue[w])
+            if text == none {
+                print("error: can't read {queue[w]}")
+                exit(1)
+            }
+            texts.add(text.value)
+        }
+        wave := parse_wave(texts, i, jobs)
+        while i < end {
+            path := queue[i]
+            text := wave.texts.pop()
+            ast := wave.asts.pop()
+            errs := wave.errs.pop()
+            src := source_new(display_path(path, root), text)
+            dir := path_parent(path)
+            if dir == "" {
+                dir = "."
+            }
+            src.dir = dir
+            out.srcs.add(src)
+            for e in errs {
+                out.diags.add(e)
+            }
+            int[] inc := []
+            for it in ast.items {
+                switch it {
+                    case Include(p, span):
+                        found, ok := resolve_include(dir, p)
+                        target := ""
+                        if ok {
+                            target = canonical(found)
+                        }
+                        if target != "" and is_file(target) {
+                            id := queue.len
+                            if target in ids {
+                                id = ids[target]
+                            } else {
+                                ids[target] = id
+                                queue.add(target)
+                            }
+                            if id != i and !(id in inc) {
+                                inc.add(id)
+                            }
+                        } else {
+                            looked := "looked for {found}"
+                            if p.replace("\\", "/").starts_with("modules/") {
+                                looked = "looked in the modules/ folder of {display_path(dir, root)} and of the folders above it"
+                            }
+                            d := Diag(msg = "can't find {p}", has_span = true, span = span, notes = [looked])
+                            hint := missing_hint(p)
+                            if hint != "" {
+                                d.notes.add(hint)
+                            }
+                            out.diags.add(d)
+                        }
+                    default:
+                }
+            }
+            out.files.add(ast)
+            out.includes.add(inc)
+            i += 1
+        }
+    }
+    // `term` and `timer` come from a few lines of Corfli each, there for
+    // every file (unless the program has its own)
+    for word in ["term", "timer"] {
+        if own_name(out.files, word) or !any_has_word(out.srcs, word) {
+            continue
+        }
+        prelude := TERM_PRELUDE
+        if word == "timer" {
+            prelude = TIMER_PRELUDE
+        }
+        fid := out.srcs.len
+        text := to_bytes(prelude)
+        ast, errs := parse_file(text, fid)
+        for e in errs {
+            out.diags.add(e)
+        }
+        out.srcs.add(source_new("<{word}>", text))
+        out.files.add(ast)
+        for k in 0..out.includes.len {
+            out.includes[k].add(fid)
+        }
+        int[] nothing := []
+        out.includes.add(nothing)
+    }
+    // bytes, and a few more helpers: Corfli as well, there when a file
+    // uses one of their names (and the program hasn't its own)
+    bytes_id := out.srcs.len
+    // (first by the names alone: most small programs use none of them,
+    // and then the helpers needn't be parsed)
+    quick, sure := bytes_names()
+    wanted := !sure
+    for n in quick {
+        if wanted {
+            break
+        }
+        if !own_fn(out.files, n) and any_has_word(out.srcs, n) {
+            wanted = true
+        }
+    }
+    if !wanted {
+        add_lists(out, lists_now)
+        return out
+    }
+    bytes_text := to_bytes(BYTES_PRELUDE)
+    bytes_ast, bytes_errs := parse_file(bytes_text, bytes_id)
+    string[] names := []
+    for it in bytes_ast.items {
+        switch it {
+            case Fn(d):
+                if d.vis != Vis.Priv and !own_fn(out.files, d.name) {
+                    names.add(d.name)
+                }
+            default:
+        }
+    }
+    // (found above already, when the names read off the text are sure)
+    used := sure
+    for n in names {
+        if used {
+            break
+        }
+        if any_has_word(out.srcs, n) {
+            used = true
+            break
+        }
+    }
+    if used {
+        kept := FileAst(top = bytes_ast.top, bodies = bytes_ast.bodies)
+        for it in bytes_ast.items {
+            switch it {
+                case Fn(d):
+                    if d.vis == Vis.Priv or d.name in names {
+                        kept.items.add(it)
+                    }
+                default:
+                    kept.items.add(it)
+            }
+        }
+        for e in bytes_errs {
+            out.diags.add(e)
+        }
+        out.srcs.add(source_new("<bytes>", bytes_text))
+        out.files.add(kept)
+        for k in 0..out.includes.len {
+            out.includes[k].add(bytes_id)
+        }
+        int[] nothing := []
+        out.includes.add(nothing)
+    }
+    add_lists(out, lists_now)
+    return out
+}
+
+// The list helpers' file goes after a loaded program's own.
+fn add_lists(mut Loaded out, bool lists_now) {
+    // the list helpers (xs.sum(), xs + ys...): Corfli too, each made for
+    // the list types a program uses it with
+    lists_id := out.srcs.len
+    // (its text only: the checker parses it the first time a program
+    // needs one of them, and most small programs never do)
+    out.lists_file = lists_id
+    if lists_now {
+        out.srcs.add(lists_source())
+    } else {
+        out.srcs.add(SourceFile(display = "<lists>"))
+    }
+    out.files.add(FileAst())
+    int[] none_included := []
+    out.includes.add(none_included)
+}
+
+fn lists_source() -> SourceFile {
+    return source_new("<lists>", to_bytes(LIST_TEMPLATES))
+}

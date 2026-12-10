@@ -1,0 +1,20 @@
+in 5
+after touch 105
+106 1010 1.75 true sT [1, 7] new 50 Blue
+in 5
+206 1006 2 false sTT [1, 7, 7] new 50 Blue
+in 2.5
+306 2006 3.75 true sTTT [1, 7, 7, 7] new 50 Blue
+in true
+406 3006 4 true sTTTT [1, 7, 7, 7, 7] new 50 Blue
+in sTTTTa
+506 4006 4.25 false sTTTTaTb [1, 7, 7, 7, 7, 7] new 50 Blue
+in [1, 7, 7, 7, 7, 7, 2]
+606 5006 4.5 true sTTTTaTbT [1, 7, 7, 7, 7, 7, 2, 7, 3] new 50 Blue
+in 51
+706 6006 4.75 false sTTTTaTbTT [1, 7, 7, 7, 7, 7, 2, 7, 3, 7] new! 51 Blue
+in whole
+806 7006 5 true sTTTTaTbTTT [1, 7, 7, 7, 7, 7, 2, 7, 3, 7, 7] new 51 Blue
+in Green
+after Blue
+906 8006 5.25 false sTTTTaTbTTTT [1, 7, 7, 7, 7, 7, 2, 7, 3, 7, 7, 7] new 50 Blue

@@ -1,0 +1,38 @@
+// math functions on edge inputs (inf, nan, -0, subnormals, overflow,
+// halves): the same on every target; matches C except that min/max
+// treat nan as Python does and floor/ceil/round give +0, not -0
+double big := 1e300
+double inf := big * big
+double nan := inf - inf
+double[] vs := [0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 2.5, -2.5, 3.5, -3.5, 0.49999999999999994, 4503599627370497.0, -4503599627370497.0, 1e-310, -1e-310, 1e22, -1e22, 709.0, 710.0, -745.0, -746.0, big, -big, inf, -inf, nan]
+fn p(string name, double x, double r) {
+    if r == 0.0 {
+        print(name, x, r, 1.0 / r)
+    } else if abs(r) > 0.000001 and abs(r) < 1e15 {
+        print(name, x, "{r:.6}")
+    } else {
+        print(name, x, r)
+    }
+}
+for x in vs {
+    p("sqrt", x, sqrt(x))
+    p("floor", x, floor(x))
+    p("ceil", x, ceil(x))
+    p("round", x, round(x))
+    p("abs", x, abs(x))
+    p("sin", x, sin(x))
+    p("cos", x, cos(x))
+    p("tan", x, tan(x))
+    p("atan", x, atan(x))
+    p("exp", x, exp(x))
+    p("log", x, log(x))
+    p("log2", x, log2(x))
+    p("log10", x, log10(x))
+    p("atan2a", x, atan2(x, -1.0))
+    p("atan2b", x, atan2(1.0, x))
+    p("atan2c", x, atan2(x, x))
+    p("min", x, min(x, -0.0))
+    p("max", x, max(x, 0.0))
+    p("minn", x, min(x, nan))
+    p("maxn", x, max(nan, x))
+}

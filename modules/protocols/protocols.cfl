@@ -1,0 +1,563 @@
+// protocols: WebSocket, mail (SMTP), time (NTP), WHOIS, FTP and port checks.
+//
+// More ways programs talk over the network, on top of the sockets and
+// http modules.
+//
+//   WebSocket (two-way messages, as web pages use):
+//     ws := ws_connect("wss://echo.websocket.org/")     ws.open, ws.error
+//     ws.send("hello")          ws.send_bytes(bytes)
+//     text := ws.read()         the next message ("" once it's closed)
+//     data := ws.receive()      the same as bytes; ws.binary says which kind it was
+//     ws.close()
+//     ws := ws_accept(visit)    server side: a Visit from http_accept that asked for one
+//
+//   Mail (SMTP):
+//     m := Mail(server = "smtp.example.com", user = "me@example.com", password = "...")
+//     m.sender = "me@example.com"; m.send_to = ["you@example.com"]
+//     m.subject = "hi"; m.body = "sent from Corfli"
+//     why := smtp_send(m)       "" if it went out, else what the server said
+//
+//   Time (NTP):   ntp_time()             seconds since 1970, from pool.ntp.org (0: no answer)
+//                 time_text(seconds)     "2026-03-01 14:05:09" (UTC)
+//   WHOIS:        whois("example.com")   who registered a domain, as text
+//   FTP:          ftp_get("ftp.gnu.org", "/README")      a file's bytes
+//                 ftp_list("ftp.gnu.org", "/gnu/")       a folder's lines
+//   Ports:        port_open("example.com", 443)          is something listening?
+//
+// DNS (dns_lookup, dns_records) is in sockets; SOCKS and HTTP proxies are
+// in sockets/socks.cfl. This copy is yours: change it however you like.
+
+include ../http/http.cfl
+
+// ---------- WebSocket (RFC 6455) ----------
+
+struct WebSocket {
+    Link link
+    bool open
+    string error
+    // the last message was bytes, not text
+    bool binary
+    // this side is the server (a client hides its bytes with a mask)
+    bool server
+}
+
+fn ws_accept_key(string key) -> string {
+    return base64_text(sha1(net_bytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+}
+
+// Connects to a ws:// or wss:// link.
+fn ws_connect(string url, int timeout := 15000, string proxy := "", bool verify := true) -> WebSocket {
+    ws := WebSocket()
+    u := url_parse(url)
+    secure := u.scheme == "wss" or u.scheme == "https"
+    if !u.ok or (!secure and u.scheme != "ws" and u.scheme != "http") {
+        ws.error = "this isn't a WebSocket link (ws:// or wss://): {url}"
+        return ws
+    }
+    ws.link = link_open(u.host, u.port, secure, timeout, proxy, verify, "http/1.1")
+    if !ws.link.open() {
+        ws.error = ws.link.error()
+        return ws
+    }
+    key := base64_text(tls_random(16))
+    host := u.host
+    if (secure and u.port != 443) or (!secure and u.port != 80) {
+        host = "{u.host}:{u.port}"
+    }
+    ask := "GET {u.path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ws.link.send_bytes(net_bytes(ask))
+    status := ws.link.read_line().words()
+    accept := ""
+    while ws.link.open() {
+        line := ws.link.read_line()
+        if line == "" {
+            break
+        }
+        colon := line.find(":")
+        if colon > 0 and line.slice(0, colon).trim().lower() == "sec-websocket-accept" {
+            accept = line.slice(colon + 1, line.len).trim()
+        }
+    }
+    if status.len < 2 or status[1] != "101" {
+        ws.error = "the server didn't switch to WebSocket"
+        if status.len >= 2 {
+            ws.error += " (it answered {status[1]})"
+        }
+        ws.link.close()
+        return ws
+    }
+    if accept != ws_accept_key(key) {
+        ws.error = "the server's WebSocket answer doesn't match the request"
+        ws.link.close()
+        return ws
+    }
+    ws.open = true
+    return ws
+}
+
+// Server side: answers a request that asked to become a WebSocket (it has
+// an "Upgrade: websocket" header). ws.open is false if it didn't ask.
+fn ws_accept(Visit v) -> WebSocket {
+    ws := WebSocket(server = true)
+    key := v.header("sec-websocket-key")
+    if !v.ok or key == "" or v.header("upgrade").lower() != "websocket" {
+        ws.error = "this request didn't ask for a WebSocket"
+        return ws
+    }
+    ws.link = Link(sock = v.client)
+    ws.link.sock.timeout = -1
+    answer := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {ws_accept_key(key)}\r\n\r\n"
+    ws.open = ws.link.send_bytes(net_bytes(answer))
+    return ws
+}
+
+// One frame: kind 1 text, 2 bytes, 8 close, 9 ping, 10 pong.
+fn WebSocket.frame(mut self, int kind, byte[] data) -> bool {
+    byte[] out := [byte(0x80 | kind)]
+    mask := 0x80
+    if self.server {
+        mask = 0
+    }
+    if data.len < 126 {
+        out.add(byte(mask | data.len))
+    } else if data.len < 65536 {
+        out.extend([byte(mask | 126), byte(data.len >> 8), byte(data.len & 255)])
+    } else {
+        out.add(byte(mask | 127))
+        int.long n := data.len
+        for k in 0..8 {
+            out.add(byte(n >> (56 - 8 * k) & 255))
+        }
+    }
+    if self.server {
+        out.extend(data)
+    } else {
+        key := tls_random(4)
+        out.extend(key)
+        for i, b in data {
+            out.add(b ^ key[i & 3])
+        }
+    }
+    if !self.link.send_bytes(out) {
+        self.error = self.link.error()
+        self.open = false
+        return false
+    }
+    return true
+}
+
+fn WebSocket.send(mut self, string text) -> bool {
+    if !self.open {
+        return false
+    }
+    return self.frame(1, net_bytes(text))
+}
+
+fn WebSocket.send_bytes(mut self, byte[] data) -> bool {
+    if !self.open {
+        return false
+    }
+    return self.frame(2, data)
+}
+
+fn WebSocket.ping(mut self) -> bool {
+    byte[] nothing := []
+    return self.open and self.frame(9, nothing)
+}
+
+// The next message as bytes (self.binary: was it bytes or text). Empty
+// with self.open false once the other side closed or the link broke.
+// Pings are answered along the way.
+fn WebSocket.receive(mut self) -> byte[] {
+    byte[] message := []
+    while self.open {
+        head := self.link.read_exact(2)
+        if head.len < 2 {
+            self.error = self.link.error()
+            self.open = false
+            break
+        }
+        last := int(head[0]) & 0x80 != 0
+        kind := int(head[0]) & 15
+        masked := int(head[1]) & 0x80 != 0
+        int.long n := int(head[1]) & 127
+        if n == 126 {
+            more := self.link.read_exact(2)
+            if more.len < 2 {
+                self.open = false
+                break
+            }
+            n = int(more[0]) << 8 | int(more[1])
+        } else if n == 127 {
+            more := self.link.read_exact(8)
+            if more.len < 8 {
+                self.open = false
+                break
+            }
+            n = 0
+            for b in more {
+                n = n << 8 | int.long(b)
+            }
+        }
+        if n < 0 or n > 256 * 1024 * 1024 {
+            self.error = "a WebSocket message is too big"
+            self.open = false
+            break
+        }
+        byte[] key := []
+        if masked {
+            key = self.link.read_exact(4)
+        }
+        data := self.link.read_exact(int(n))
+        if data.len < n or (masked and key.len < 4) {
+            self.error = "the connection was cut in the middle of a message"
+            self.open = false
+            break
+        }
+        if masked {
+            for i in 0..data.len {
+                data[i] = data[i] ^ key[i & 3]
+            }
+        }
+        if kind == 8 {
+            // goodbye: said back, then closed
+            self.frame(8, data.slice(0, min(2, data.len)))
+            self.open = false
+            self.link.close()
+            break
+        }
+        if kind == 9 {
+            self.frame(10, data)
+            continue
+        }
+        if kind == 10 {
+            continue
+        }
+        if kind == 1 or kind == 2 {
+            self.binary = kind == 2
+            message.clear()
+        }
+        message.extend(data)
+        if last {
+            return message
+        }
+    }
+    byte[] none := []
+    return none
+}
+
+// The next message as text.
+fn WebSocket.read(mut self) -> string {
+    return net_text(self.receive())
+}
+
+fn WebSocket.close(mut self) {
+    if self.open {
+        self.frame(8, [3, 232])
+    }
+    self.open = false
+    self.link.close()
+}
+
+// ---------- mail (SMTP) ----------
+
+struct Mail {
+    string server
+    // 587: starts plain and switches to TLS; 465: TLS from the start; 25
+    int port := 587
+    string user
+    string password
+    string sender
+    string[] send_to
+    string subject
+    string body
+    // false: stay unencrypted (only for a test server of your own)
+    bool secure := true
+    int timeout := 30000
+}
+
+// The server's answer: every line of it, with the code of the last.
+struct SmtpAnswer {
+    int code
+    string text
+}
+
+fn smtp_answer(mut Link l) -> SmtpAnswer {
+    a := SmtpAnswer()
+    while true {
+        line := l.read_line()
+        if line.len < 3 or !line.slice(0, 3).is_int() {
+            if a.text == "" {
+                a.text = l.error()
+            }
+            return a
+        }
+        a.code = int(line.slice(0, 3))
+        a.text += line.slice(min(4, line.len), line.len) + "\n"
+        if line.len == 3 or line[3] != '-' {
+            return a
+        }
+    }
+}
+
+fn smtp_say(mut Link l, string line) -> SmtpAnswer {
+    l.send_bytes(net_bytes(line + "\r\n"))
+    return smtp_answer(l)
+}
+
+// A header's text: as it is if it's plain, else wrapped the MIME way.
+fn smtp_header_text(string s) -> string {
+    for c in s {
+        if int(c) > 126 or int(c) < 32 {
+            return "=?utf-8?B?{base64_text(net_bytes(s))}?="
+        }
+    }
+    return s
+}
+
+// Sends a mail. "" if the server took it, else why not.
+fn smtp_send(Mail m) -> string {
+    if m.server == "" or m.sender == "" or m.send_to.len == 0 {
+        return "a mail needs a server, a sender and someone to send to"
+    }
+    direct := m.port == 465 and m.secure
+    l := link_open(m.server, m.port, direct, m.timeout, "", true, "")
+    if !l.open() {
+        return "can't reach the mail server: {l.error()}"
+    }
+    hi := smtp_answer(l)
+    if hi.code != 220 {
+        l.close()
+        return "the mail server didn't greet ({hi.code} {hi.text.trim()})"
+    }
+    a := smtp_say(l, "EHLO corfli")
+    if a.code != 250 {
+        a = smtp_say(l, "HELO corfli")
+    }
+    if m.secure and !direct {
+        if !a.text.upper().contains("STARTTLS") {
+            l.close()
+            return "the mail server has no encryption on port {m.port} (try port 465, or secure = false for a test server)"
+        }
+        go := smtp_say(l, "STARTTLS")
+        if go.code != 220 {
+            l.close()
+            return "the mail server refused to encrypt ({go.code})"
+        }
+        l.tls = tls_wrap(l.sock, m.server)
+        l.secure = true
+        if !l.open() {
+            return "the mail server's encryption failed: {l.error()}"
+        }
+        a = smtp_say(l, "EHLO corfli")
+    }
+    if m.user != "" {
+        a = smtp_say(l, "AUTH LOGIN")
+        if a.code == 334 {
+            a = smtp_say(l, base64_text(net_bytes(m.user)))
+        }
+        if a.code == 334 {
+            a = smtp_say(l, base64_text(net_bytes(m.password)))
+        }
+        if a.code != 235 {
+            l.close()
+            return "the mail server didn't accept the user name and password ({a.code} {a.text.trim()})"
+        }
+    }
+    a = smtp_say(l, "MAIL FROM:<{m.sender}>")
+    if a.code != 250 {
+        l.close()
+        return "the mail server refused the sender ({a.code} {a.text.trim()})"
+    }
+    for who in m.send_to {
+        a = smtp_say(l, "RCPT TO:<{who}>")
+        if a.code != 250 and a.code != 251 {
+            l.close()
+            return "the mail server refused {who} ({a.code} {a.text.trim()})"
+        }
+    }
+    a = smtp_say(l, "DATA")
+    if a.code != 354 {
+        l.close()
+        return "the mail server refused the message ({a.code} {a.text.trim()})"
+    }
+    text := "From: <{m.sender}>\r\nTo: <{m.send_to.join(">, <")}>\r\nSubject: {smtp_header_text(m.subject)}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+    for line in m.body.lines() {
+        // a line that starts with a dot gets one more: a lone dot ends the mail
+        if line.starts_with(".") {
+            text += "."
+        }
+        text += line + "\r\n"
+    }
+    a = smtp_say(l, text + ".")
+    smtp_say(l, "QUIT")
+    l.close()
+    if a.code != 250 {
+        return "the mail server didn't take the message ({a.code} {a.text.trim()})"
+    }
+    return ""
+}
+
+// ---------- time (NTP) ----------
+
+// The time from a time server: seconds since the start of 1970 (UTC). 0 if
+// no answer came.
+fn ntp_time(string server := "pool.ntp.org", int timeout := 3000) -> int.long {
+    u := udp_open()
+    if !u.open {
+        return 0
+    }
+    u.timeout = timeout
+    byte[] ask := [0].repeat(48)
+    ask[0] = 0x1b
+    int.long seconds := 0
+    if u.send_to(server, 123, ask) {
+        answer := u.receive(128)
+        if answer.len >= 48 {
+            for k in 40..44 {
+                seconds = seconds << 8 | int.long(answer[k])
+            }
+            // NTP counts from 1900
+            seconds -= 2208988800
+        }
+    }
+    u.close()
+    return seconds
+}
+
+// Seconds since 1970 as a date and time (UTC): "2026-03-01 14:05:09".
+fn time_text(int.long seconds) -> string {
+    days := seconds / 86400
+    rest := seconds % 86400
+    z := days + 719468
+    era := z / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    year := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    day := doy - (153 * mp + 2) / 5 + 1
+    month := mp + 3
+    if mp >= 10 {
+        month = mp - 9
+    }
+    if month <= 2 {
+        year += 1
+    }
+    return "{year:04}-{month:02}-{day:02} {rest / 3600:02}:{rest % 3600 / 60:02}:{rest % 60:02}"
+}
+
+// ---------- WHOIS ----------
+
+// What the registry says about a domain. Asks IANA which server knows the
+// domain's ending, then that server. "" if nothing answered.
+fn whois(string domain) -> string {
+    name := domain.trim().lower()
+    first := tcp_request("whois.iana.org", 43, "{name}\r\n")
+    server := ""
+    for line in first.lines() {
+        if line.lower().starts_with("refer:") or line.lower().starts_with("whois:") {
+            server = line.slice(line.find(":") + 1, line.len).trim()
+            break
+        }
+    }
+    if server == "" {
+        return first
+    }
+    answer := tcp_request(server, 43, "{name}\r\n")
+    if answer == "" {
+        return first
+    }
+    return answer
+}
+
+// ---------- FTP ----------
+
+// One FTP answer: its code, and its last line.
+fn ftp_answer(mut Socket s) -> string {
+    while true {
+        line := s.read_line()
+        if line.len < 4 or line[3] != '-' {
+            return line
+        }
+    }
+}
+
+fn ftp_say(mut Socket s, string line) -> string {
+    s.send(line + "\r\n")
+    return ftp_answer(s)
+}
+
+// Logs in and runs one command that sends data back (RETR a file, LIST a
+// folder) over a second connection the server opens for it.
+fn ftp_fetch(string host, string command, string user, string password, int port) -> byte[] {
+    byte[] none := []
+    s := tcp_connect(host, port)
+    if !s.open {
+        return none
+    }
+    if !ftp_answer(s).starts_with("220") {
+        s.close()
+        return none
+    }
+    a := ftp_say(s, "USER {user}")
+    if a.starts_with("331") {
+        a = ftp_say(s, "PASS {password}")
+    }
+    if !a.starts_with("230") {
+        s.close()
+        return none
+    }
+    ftp_say(s, "TYPE I")
+    // "227 Entering Passive Mode (h1,h2,h3,h4,p1,p2)"
+    a = ftp_say(s, "PASV")
+    open := a.find("(")
+    shut := a.find(")")
+    if !a.starts_with("227") or open < 0 or shut < open {
+        s.close()
+        return none
+    }
+    nums := a.slice(open + 1, shut).split(",")
+    if nums.len != 6 {
+        s.close()
+        return none
+    }
+    data := tcp_connect("{nums[0].trim()}.{nums[1].trim()}.{nums[2].trim()}.{nums[3].trim()}", int(nums[4].trim()) * 256 + int(nums[5].trim()))
+    if !data.open {
+        s.close()
+        return none
+    }
+    a = ftp_say(s, command)
+    if !a.starts_with("1") {
+        data.close()
+        s.close()
+        return none
+    }
+    got := data.read_all()
+    data.close()
+    ftp_answer(s)
+    ftp_say(s, "QUIT")
+    s.close()
+    return got
+}
+
+// A file from an FTP server, as bytes (empty if it can't be fetched).
+// Without a user name it logs in as a guest.
+fn ftp_get(string host, string path, string user := "anonymous", string password := "guest@example.com", int port := 21) -> byte[] {
+    return ftp_fetch(host, "RETR {path}", user, password, port)
+}
+
+// What's in a folder on an FTP server: a line per file.
+fn ftp_list(string host, string path := "/", string user := "anonymous", string password := "guest@example.com", int port := 21) -> string[] {
+    return net_text(ftp_fetch(host, "LIST {path}", user, password, port)).lines()
+}
+
+// ---------- ports ----------
+
+// Is something listening on that port? (Waits up to ms for an answer.)
+fn port_open(string host, int port, int ms := 2000) -> bool {
+    s := tcp_connect(host, port, ms)
+    was := s.open
+    s.close()
+    return was
+}

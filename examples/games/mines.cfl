@@ -1,0 +1,156 @@
+// Mines: uncover every square that has no mine. Click a square to open
+// it; its number says how many mines touch it. F puts a flag on the
+// square under the mouse. Space starts a new field.
+include modules/corgame
+
+const COLS := 14
+const ROWS := 10
+const SIZE := 16
+const MINES := 22
+
+g := game_open(COLS * SIZE, ROWS * SIZE + 14, "Mines", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+bool[] mine := []
+bool[] open := []
+bool[] flag := []
+int[] near := []
+// 0 playing, 1 won, 2 lost; placed: the mines are laid at the first click
+state := 0
+placed := false
+closed := 0
+time := 0.0
+tints := [0, rgb(90, 150, 255), rgb(90, 200, 110), rgb(250, 110, 100), rgb(180, 130, 250), rgb(250, 180, 80), rgb(90, 210, 210), rgb(230, 230, 230), rgb(160, 160, 160)]
+
+fn reset() {
+    mine := [false].repeat(COLS * ROWS)
+    open := [false].repeat(COLS * ROWS)
+    flag := [false].repeat(COLS * ROWS)
+    near := [0].repeat(COLS * ROWS)
+    state = 0
+    placed = false
+    closed = COLS * ROWS
+    time = 0.0
+}
+reset()
+
+// Lays the mines, none on or next to the first square opened.
+fn lay(int keep) {
+    left := MINES
+    while left > 0 {
+        at := random(0, COLS * ROWS - 1)
+        if !mine[at] and (abs(at % COLS - keep % COLS) > 1 or abs(at / COLS - keep / COLS) > 1) {
+            mine[at] = true
+            left--
+            for dy in -1..2 {
+                for dx in -1..2 {
+                    cx := at % COLS + dx
+                    cy := at / COLS + dy
+                    if cx >= 0 and cy >= 0 and cx < COLS and cy < ROWS {
+                        near[cy * COLS + cx]++
+                    }
+                }
+            }
+        }
+    }
+    placed = true
+}
+
+// Opens a square, and from an empty one everything around it.
+fn dig(int first) {
+    todo := [first]
+    while todo.len > 0 {
+        at := todo.pop()
+        if open[at] or flag[at] {
+            continue
+        }
+        open[at] = true
+        closed--
+        if mine[at] {
+            state = 2
+            return
+        }
+        if near[at] == 0 {
+            for dy in -1..2 {
+                for dx in -1..2 {
+                    cx := at % COLS + dx
+                    cy := at / COLS + dy
+                    if cx >= 0 and cy >= 0 and cx < COLS and cy < ROWS {
+                        todo.add(cy * COLS + cx)
+                    }
+                }
+            }
+        }
+    }
+    if closed == MINES {
+        state = 1
+    }
+}
+
+while g.running() {
+    if g.pressed("space") {
+        reset()
+    }
+    over := -1
+    if g.mouse_y >= 14 and g.mouse_x >= 0 and g.mouse_x < COLS * SIZE and g.mouse_y < ROWS * SIZE + 14 {
+        over = (g.mouse_y - 14) / SIZE * COLS + g.mouse_x / SIZE
+    }
+    if state == 0 and over >= 0 {
+        if g.pressed("f") and !open[over] {
+            flag[over] = !flag[over]
+        }
+        if g.clicked and !flag[over] {
+            if !placed {
+                lay(over)
+            }
+            dig(over)
+        }
+    }
+    if state == 0 and placed {
+        time += g.dt
+    }
+
+    g.fill(rgb(24, 26, 34))
+    flags := 0
+    for at in 0..COLS * ROWS {
+        x := at % COLS * SIZE
+        y := at / COLS * SIZE + 14
+        if flag[at] {
+            flags++
+        }
+        if open[at] {
+            g.rect(x, y, SIZE - 1, SIZE - 1, rgb(40, 43, 56))
+            if mine[at] {
+                g.circle(x + 7, y + 7, 4, rgb(250, 110, 100))
+            } else if near[at] > 0 {
+                g.text("{near[at]}", x + 5, y + 2, tints[near[at]])
+            }
+        } else {
+            c := rgb(84, 92, 124)
+            if at == over and state == 0 {
+                c = rgb(108, 118, 156)
+            }
+            g.rect(x, y, SIZE - 1, SIZE - 1, c)
+            g.rect(x, y, SIZE - 1, 1, rgb(126, 136, 172))
+            if flag[at] {
+                g.rect(x + 6, y + 3, 1, 10, rgb(230, 230, 240))
+                g.triangle(x + 7, y + 3, x + 12, y + 5, x + 7, y + 8, rgb(250, 110, 100))
+            } else if state == 2 and mine[at] {
+                g.circle(x + 7, y + 7, 3, rgb(30, 30, 40))
+            }
+        }
+    }
+    g.text("mines {MINES - flags}", 4, 1, rgb(230, 230, 240))
+    g.text("{int(time)} s", COLS * SIZE - 40, 1, rgb(150, 155, 185))
+    if state == 1 {
+        g.text("clear!", 86, 1, rgb(120, 240, 150))
+    }
+    if state == 2 {
+        g.text("boom", 92, 1, rgb(250, 110, 100))
+    }
+    g.show()
+    g.tick(60)
+}

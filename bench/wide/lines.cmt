@@ -1,0 +1,11 @@
+use basic
+fun main() {
+    string text = "alpha beta gamma\ndelta epsilon\nzeta eta theta iota\n" * 50000
+    total = 0
+    for (r in 0 to 10) {
+        ls = text.lines()
+        ws = text.replace("\n", " ").split(" ")
+        total += ls.len() + ws.len()
+    }
+    printl(total)
+}

@@ -1,0 +1,12 @@
+use basic
+fun main() {
+    total = 0
+    for (r in 0 to 20000) {
+        xs = []
+        for (i in 0 to 100) {
+            xs.insert(0, i)
+        }
+        total += xs[0] + xs[99]
+    }
+    printl(total)
+}

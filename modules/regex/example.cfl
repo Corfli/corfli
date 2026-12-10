@@ -1,0 +1,27 @@
+include modules/regex
+
+// does it match, and where
+re := regex(r"(\d{3})-(\d{4})")
+print(re.ok, re.matches("call 555-1234 now"), re.full("555-1234"), re.full("call 555-1234"))
+m := re.find("call 555-1234 now")
+print(m.found, m.text, m.start, m.end, m.group(1), m.group(2))
+print(matches(r"^\d[1-9]", "42 apples"), matches(r"^\d[1-9]", "40 apples"))
+
+// every match, and replacing them
+words := regex(r"\w+")
+print(words.all("one, two  three"), words.count("a b c d"))
+print(re.replace("555-1234 and 666-9876", "$2/$1"))
+date := regex(r"(?<y>\d{4})-(?<m>\d\d)-(?<d>\d\d)")
+d := date.find("due 2026-11-29.")
+print(d.named("d"), d.named("m"), d.named("y"))
+print(date.replace("2026-11-29", "$<d>.$<m>.$<y>"))
+print(regex(r"\s*,\s*").split("a , b,c ,  d"))
+
+// any case, lines, and letters of every alphabet
+print(regex(r"(?i)hello").all("Hello HELLO hello"))
+print(regex(r"(?m)^\w+").all("first line\nsecond line"))
+print(regex(r"\w+").all("שלום world"), regex(r"[א-ת]+").find("abc שלום").text)
+
+// a pattern that's wrong says why
+bad := regex(r"(\d+")
+print(bad.ok, bad.error)

@@ -1,0 +1,502 @@
+// Leaves out what a program can't reach because of which enum values it
+// can make: a `case` whose values the program never makes can't run, so
+// neither can what only it calls. (prune.rs)
+//
+// The values a program makes are worked out from what main can reach,
+// skipping such cases; what they make may wake other cases up, so it goes
+// round until nothing changes. An enum value counts as made wherever it's
+// written, except as a case's value or in a comparison.
+include ir.cfl
+
+// an enum's value, as a key
+priv fn made_key(int id, int.long hi, unsigned int.long lo) -> string {
+    return "{id} {hi} {lo}"
+}
+
+// (the usual ones, a small number of a small enum, have a number as their
+// key instead: no string to make)
+priv fn small_key(int id, int.long hi, unsigned int.long lo) -> int {
+    if hi == 0 and lo < 65536 and id >= 0 and id < 32768 {
+        return id * 65536 + int(lo)
+    }
+    return -1
+}
+
+struct Pruner {
+    // the values made, and the enums whose values also come from numbers
+    bool[int] made_small
+    bool[string] made
+    bool[int] any
+}
+
+priv fn Pruner.has(self, int id, int.long hi, unsigned int.long lo) -> bool {
+    k := small_key(id, hi, lo)
+    if k >= 0 {
+        return k in self.made_small
+    }
+    return made_key(id, hi, lo) in self.made
+}
+
+priv fn Pruner.live(self, TCase c, int id) -> bool {
+    if id < 0 or id in self.any or c.pats.len == 0 {
+        return true
+    }
+    for p in c.pats {
+        switch p {
+            case IntPat(hi, lo):
+                if self.has(id, hi, lo) {
+                    return true
+                }
+            default: return true
+        }
+    }
+    return false
+}
+
+priv fn subject_enum(TExpr? subject) -> int {
+    if subject == none {
+        return -1
+    }
+    t := subject.value.ty
+    if ty_is_enum(t) {
+        return ty_num(t)
+    }
+    return -1
+}
+
+// the cases kept: the ones that can run, and the ones a kept case falls into
+priv fn Pruner.kept(self, TCase[] cases, int id) -> bool[] {
+    bool[] keep := []
+    for i, c in cases {
+        k := self.live(c, id) or (i > 0 and keep[i - 1] and cases[i - 1].falls)
+        keep.add(k)
+    }
+    return keep
+}
+
+struct Scan {
+    Pruner p
+    int[] calls
+    // found in this round, and not in p yet
+    int[] new_small
+    string[] new_made
+    int[] new_any
+    // a case was left out of the function being read
+    bool left_out
+}
+
+fn prune_enum_cases(mut Program prog) {
+    sc := Scan()
+    // the round each function was last read in (0: not yet), and the ones
+    // read with a case left out. Only those are read again in the next
+    // round: what the others make and call doesn't depend on what's made.
+    int[] read_in := [0].repeat(prog.funcs.len)
+    bool[] partial := [false].repeat(prog.funcs.len)
+    int[] stack := []
+    round := 0
+    any_partial := false
+    while true {
+        round += 1
+        if round == 1 {
+            stack.add(prog.main)
+        } else {
+            for f in 0..partial.len {
+                if partial[f] {
+                    stack.add(f)
+                }
+            }
+        }
+        while stack.len > 0 {
+            f := stack.pop()
+            if read_in[f] == round {
+                continue
+            }
+            read_in[f] = round
+            sc.left_out = false
+            sc.stmts(prog.funcs[f].body)
+            partial[f] = sc.left_out
+            for c in sc.calls {
+                if read_in[c] == 0 {
+                    stack.add(c)
+                }
+            }
+            sc.calls.clear()
+        }
+        if sc.new_small.len == 0 and sc.new_made.len == 0 and sc.new_any.len == 0 {
+            break
+        }
+        for k in sc.new_small {
+            sc.p.made_small[k] = true
+        }
+        for k in sc.new_made {
+            sc.p.made[k] = true
+        }
+        for k in sc.new_any {
+            sc.p.any[k] = true
+        }
+        sc.new_small.clear()
+        sc.new_made.clear()
+        sc.new_any.clear()
+    }
+    // (a function that was never read, or read with nothing left out, can
+    // still hold a switch main can't reach: every function is looked at)
+    for i in 0..prog.funcs.len {
+        if sc.p.drops(prog.funcs[i].body) {
+            prog.funcs[i].prune_in(sc.p)
+            prog.pruned = true
+        }
+    }
+}
+
+priv fn Scan.stmts(mut self, TStmt[] ss) {
+    for s in ss {
+        self.stmt(s)
+    }
+}
+
+priv fn Scan.stmt(mut self, TStmt s) {
+    switch s {
+        case Decl(r, e): self.expr(e)
+        case Replace(r, e): self.expr(e)
+        case Assign(p, e, sp): self.expr(e)
+        case OpAssign(p, op, e, sp): self.expr(e)
+        case Do(e): self.expr(e)
+        case ReturnStmt(e):
+            if e != none {
+                self.expr(e.value)
+            }
+        case IfStmt(arms, els):
+            for a in arms {
+                self.expr(a.cond)
+                self.stmts(a.body)
+            }
+            if els.present {
+                self.stmts(els.stmts)
+            }
+        case WhileStmt(c, b):
+            self.expr(c)
+            self.stmts(b)
+        case ForStmt(fl):
+            self.expr(fl.start)
+            self.expr(fl.end)
+            self.stmts(fl.body)
+        case SwitchStmt(subject, cases, dflt):
+            if subject != none {
+                self.expr(subject.value)
+            }
+            keep := self.p.kept(cases, subject_enum(subject))
+            for i, c in cases {
+                if !keep[i] {
+                    self.left_out = true
+                    continue
+                }
+                for pt in c.pats {
+                    switch pt {
+                        case CondPat(e): self.expr(e)
+                        default:
+                    }
+                }
+                self.stmts(c.body)
+            }
+            if dflt.present {
+                self.stmts(dflt.stmts)
+            }
+        case Print(ps): self.pieces(ps)
+        case Assert(c, ps):
+            self.expr(c)
+            self.pieces(ps)
+        case ListAdd(sl, v):
+            self.slot(sl)
+            self.expr(v)
+        case SetField(sl, op, v, sp):
+            self.slot(sl)
+            self.expr(v)
+        case ListClear(sl): self.slot(sl)
+        case ListInsert(sl, index, value, sp):
+            self.slot(sl)
+            self.expr(index)
+            self.expr(value)
+        default:
+    }
+}
+
+priv fn Scan.slot(mut self, Slot sl) {
+    for step in sl.path {
+        switch step {
+            case ItemStep(i): self.expr(i)
+            default:
+        }
+    }
+}
+
+priv fn Scan.pieces(mut self, Piece[] ps) {
+    for p in ps {
+        switch p {
+            case Value(e): self.expr(e)
+            default:
+        }
+    }
+}
+
+priv fn Scan.args(mut self, TArg[] args) {
+    for a in args {
+        switch a {
+            case Val(v): self.expr(v)
+            default:
+        }
+    }
+}
+
+priv fn Scan.exprs(mut self, TExpr[] xs) {
+    for x in xs {
+        self.expr(x)
+    }
+}
+
+// A comparison's enum values aren't made by it.
+priv fn Scan.operand(mut self, TExpr e) {
+    switch e.kind {
+        case Int(hi, lo):
+            if ty_is_enum(e.ty) {
+                return
+            }
+        default:
+    }
+    self.expr(e)
+}
+
+priv fn Scan.expr(mut self, TExpr e) {
+    switch e.kind {
+        case Int(hi, lo):
+            if ty_is_enum(e.ty) {
+                self.made(ty_num(e.ty), hi, lo)
+            }
+        case Call(f, args):
+            self.calls.add(f)
+            self.args(args)
+        case Spawn(f, args):
+            self.calls.add(f)
+            self.args(args)
+        case Thread(f, args):
+            self.calls.add(f)
+            self.args(args)
+        case Cast(a):
+            // an enum from a number could be any of its values
+            if ty_is_enum(e.ty) {
+                self.any(ty_num(e.ty))
+            }
+            self.expr(a)
+        case Parse(a):
+            if ty_is_enum(e.ty) {
+                self.any(ty_num(e.ty))
+            }
+            self.expr(a)
+        case Binary(op, a, b):
+            if op == BinOp.Eq or op == BinOp.Ne {
+                self.operand(a)
+                self.operand(b)
+            } else {
+                self.expr(a)
+                self.expr(b)
+            }
+        case Unary(op, a): self.expr(a)
+        case StrLen(a): self.expr(a)
+        case OptValue(a): self.expr(a)
+        case Exit(a): self.expr(a)
+        case Wait(a, how): self.expr(a)
+        case Key(a): self.expr(a)
+        case ListLen(a): self.expr(a)
+        case Field(a, i): self.expr(a)
+        case StrEq(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrAt(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrDecode(a, b):
+            self.expr(a)
+            self.expr(b)
+        case StrNext(a, b):
+            self.expr(a)
+            self.expr(b)
+        case OptOr(a, b):
+            self.expr(a)
+            self.expr(b)
+        case RandRange(a, b):
+            self.expr(a)
+            self.expr(b)
+        case Index(a, b):
+            self.expr(a)
+            self.expr(b)
+        case Method(m, xs): self.exprs(xs)
+        case ListLit(xs): self.exprs(xs)
+        case StructNew(id, xs): self.exprs(xs)
+        case File(op, xs): self.exprs(xs)
+        case Concat(ps): self.pieces(ps)
+        case Input(prompt, has_place, place, hidden): self.pieces(prompt)
+        case ListPop(sl): self.slot(sl)
+        case ListRemove(sl, a):
+            self.slot(sl)
+            self.expr(a)
+        default:
+    }
+}
+
+priv fn Scan.made(mut self, int id, int.long hi, unsigned int.long lo) {
+    k := small_key(id, hi, lo)
+    if k >= 0 {
+        if !(k in self.p.made_small) {
+            self.new_small.add(k)
+        }
+        return
+    }
+    key := made_key(id, hi, lo)
+    if !(key in self.p.made) {
+        self.new_made.add(key)
+    }
+}
+
+priv fn Scan.any(mut self, int id) {
+    if !(id in self.p.any) {
+        self.new_any.add(id)
+    }
+}
+
+// Is there a case to leave out in these statements?
+priv fn Pruner.drops(self, TStmt[] ss) -> bool {
+    for s in ss {
+        if self.stmt_drops(s) {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn Pruner.stmt_drops(self, TStmt s) -> bool {
+    switch s {
+        case IfStmt(arms, els):
+            for a in arms {
+                if self.drops(a.body) {
+                    return true
+                }
+            }
+            return els.present and self.drops(els.stmts)
+        case WhileStmt(c, b): return self.drops(b)
+        case ForStmt(fl): return self.drops(fl.body)
+        case SwitchStmt(subject, cases, dflt):
+            keep := self.kept(cases, subject_enum(subject))
+            for k, c in cases {
+                if !keep[k] or self.drops(c.body) {
+                    return true
+                }
+            }
+            return dflt.present and self.drops(dflt.stmts)
+        default: return false
+    }
+}
+
+// A block is changed where it is: a statement with a case to leave out
+// is taken out and put back, the others aren't touched. The same for
+// everything that holds a block.
+fn Func.prune_in(mut self, Pruner p) {
+    for i in 0..self.body.len {
+        if p.stmt_drops(self.body[i]) {
+            one := [self.body.remove(i)]
+            prune_at(p, one, 0)
+            self.body.insert(i, one.pop())
+        }
+    }
+}
+
+fn ForLoop.prune_in(mut self, Pruner p) {
+    for i in 0..self.body.len {
+        if p.stmt_drops(self.body[i]) {
+            one := [self.body.remove(i)]
+            prune_at(p, one, 0)
+            self.body.insert(i, one.pop())
+        }
+    }
+}
+
+fn TArm.prune_in(mut self, Pruner p) {
+    for i in 0..self.body.len {
+        if p.stmt_drops(self.body[i]) {
+            one := [self.body.remove(i)]
+            prune_at(p, one, 0)
+            self.body.insert(i, one.pop())
+        }
+    }
+}
+
+fn TCase.prune_in(mut self, Pruner p) {
+    for i in 0..self.body.len {
+        if p.stmt_drops(self.body[i]) {
+            one := [self.body.remove(i)]
+            prune_at(p, one, 0)
+            self.body.insert(i, one.pop())
+        }
+    }
+}
+
+fn Body.prune_in(mut self, Pruner p) {
+    for i in 0..self.stmts.len {
+        if p.stmt_drops(self.stmts[i]) {
+            one := [self.stmts.remove(i)]
+            prune_at(p, one, 0)
+            self.stmts.insert(i, one.pop())
+        }
+    }
+}
+
+priv fn prune_block(Pruner p, mut TStmt[] ss) {
+    for i in 0..ss.len {
+        if p.stmt_drops(ss[i]) {
+            prune_at(p, ss, i)
+        }
+    }
+}
+
+priv fn prune_at(Pruner p, mut TStmt[] ss, int i) {
+    // Only the last thing a statement carries can be taken out of it
+    // without a copy (the block: the big one). What comes before is
+    // copied here, or by being changed (an if's arms, a switch's cases).
+    TExpr? first := none
+    switch ss[i] {
+        case WhileStmt(c, b): first = c
+        case SwitchStmt(subject, cases, dflt): first = subject
+        default:
+    }
+    st := ss.remove(i)
+    switch st {
+        case IfStmt(arms, els):
+            for k in 0..arms.len {
+                arms[k].prune_in(p)
+            }
+            if els.present {
+                els.prune_in(p)
+            }
+            ss.insert(i, TStmt.IfStmt(arms, els))
+        case WhileStmt(c, b):
+            prune_block(p, b)
+            ss.insert(i, TStmt.WhileStmt(first.value, b))
+        case ForStmt(fl):
+            fl.prune_in(p)
+            ss.insert(i, TStmt.ForStmt(fl))
+        case SwitchStmt(subject, cases, dflt):
+            keep := p.kept(cases, subject_enum(first))
+            k := cases.len - 1
+            while k >= 0 {
+                if keep[k] {
+                    cases[k].prune_in(p)
+                } else {
+                    cases.remove(k)
+                }
+                k -= 1
+            }
+            if dflt.present {
+                dflt.prune_in(p)
+            }
+            ss.insert(i, TStmt.SwitchStmt(first, cases, dflt))
+        default: ss.insert(i, st)
+    }
+}

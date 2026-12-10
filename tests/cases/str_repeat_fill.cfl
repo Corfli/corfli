@@ -1,0 +1,11 @@
+int.long h := 0
+for u in ["", "x", "ab", "abc", "שלו", "0123456789abcdefXYZ"] {
+    for k in -1..70 {
+        r := u.repeat(k)
+        e := ""
+        for j in 0..k { e += u }
+        if r != e { print("BAD", u, k) }
+        h = (h * 31 + r.len) % 1000000007
+    }
+}
+print(h, "ab".repeat(3), "-".repeat(5), "é".repeat(2))

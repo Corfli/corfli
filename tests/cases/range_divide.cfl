@@ -1,0 +1,26 @@
+// division and remainder of sums of counters, some starting below zero:
+// the optimizer works out their ranges to pick a quicker division, so the
+// answers have to stay the same as the plain ones
+fn plain_mod(int a, int b) -> int {
+    q := a / b
+    return a - q * b
+}
+total := 0
+bad := 0
+for y in 0..50 {
+    for dy in -3 to 3 {
+        for dx in -2 to 2 {
+            v := y + dy + dx
+            w := (v + 50) % 50
+            u := v % 7
+            z := (v * 3 - 20) / 4
+            if w != plain_mod(v + 50, 50) or u != plain_mod(v, 7) { bad++ }
+            total += w + u + z
+        }
+    }
+}
+int.long big := 0
+for i in -1000 to 1000 {
+    big += (i * i - 7) % 13 + (i - 3) / 6
+}
+print(total, big, bad)

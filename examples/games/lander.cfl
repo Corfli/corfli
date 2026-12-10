@@ -1,0 +1,164 @@
+// Lander: set the ship down on the bright pad, slowly. Up (or W) fires
+// the engine, left and right (or A and D) push sideways; fuel runs out.
+// Space goes on to the next land, or starts over after a crash.
+include modules/corgame
+
+g := game_open(320, 220, "Lander", zoom = 3)
+if !g.open {
+    print(g.error)
+    exit(1)
+}
+
+// the ground's height every 8 pixels, and where the pad starts
+int[] ground := []
+pad := 0
+int[] stars := []
+for i in 0..50 {
+    stars.add(random(0, 319))
+    stars.add(random(0, 150))
+}
+x := 20.0
+y := 20.0
+vx := 30.0
+vy := 0.0
+fuel := 100.0
+// 0 flying, 1 landed, 2 crashed
+state := 0
+level := 1
+score := 0
+best := 0
+
+fn new_land() {
+    ground.clear()
+    h := random(150, 190)
+    for i in 0..41 {
+        h = max(120, min(205, h + random(0, 24) - 12))
+        ground.add(h)
+    }
+    pad = random(6, 33)
+    for i in pad..pad + 5 {
+        ground[i] = ground[pad]
+    }
+    x = 20.0
+    y = 20.0
+    vx = 30.0
+    vy = 0.0
+    fuel = max(40.0, 108.0 - level * 8)
+    state = 0
+}
+new_land()
+
+// How high the ground is under a place.
+fn ground_at(double at) -> double {
+    i := max(0, min(39, int(at) / 8))
+    t := (at - i * 8) / 8.0
+    return ground[i] + (ground[i + 1] - ground[i]) * t
+}
+
+while g.running() {
+    up := false
+    side := 0
+    if state == 0 {
+        if fuel > 0 {
+            if g.key("up") or g.key("w") {
+                up = true
+                vy -= 95 * g.dt
+                fuel -= 12 * g.dt
+            }
+            if g.key("left") or g.key("a") {
+                side = -1
+                vx -= 45 * g.dt
+                fuel -= 5 * g.dt
+            }
+            if g.key("right") or g.key("d") {
+                side = 1
+                vx += 45 * g.dt
+                fuel -= 5 * g.dt
+            }
+        }
+        vy += 40 * g.dt
+        x += vx * g.dt
+        y += vy * g.dt
+        if x < 6 or x > 314 {
+            x = max(6.0, min(x, 314.0))
+            vx = 0.0
+        }
+        if y < 4 {
+            y = 4.0
+            vy = max(vy, 0.0)
+        }
+        floor_y := min(ground_at(x - 5), min(ground_at(x), ground_at(x + 5)))
+        if y + 7 >= floor_y {
+            y = floor_y - 7
+            on_pad := x - 6 >= pad * 8 and x + 6 <= (pad + 4) * 8
+            if on_pad and abs(vy) < 38 and abs(vx) < 22 {
+                state = 1
+                score += 50 + int(fuel)
+                best = max(best, score)
+            } else {
+                state = 2
+            }
+        }
+    } else if g.pressed("space") {
+        if state == 1 {
+            level++
+        } else {
+            level = 1
+            score = 0
+        }
+        new_land()
+    }
+
+    g.fill(rgb(9, 10, 24))
+    for i in 0..50 {
+        g.pixel(stars[2 * i], stars[2 * i + 1], rgb(120 + i * 2, 120 + i * 2, 150 + i * 2))
+    }
+    for i in 0..40 {
+        g.triangle(i * 8, ground[i], i * 8 + 8, ground[i + 1], i * 8, 220, rgb(74, 70, 84))
+        g.triangle(i * 8 + 8, ground[i + 1], i * 8 + 8, 220, i * 8, 220, rgb(74, 70, 84))
+        g.line(i * 8, ground[i], i * 8 + 8, ground[i + 1], rgb(150, 145, 165))
+    }
+    g.rect(pad * 8, ground[pad], 32, 3, rgb(120, 240, 150))
+
+    sx := int(x)
+    sy := int(y)
+    if state == 2 {
+        for k in 0..8 {
+            g.line(sx, sy + 4, sx + int(cos(k * 0.8) * 12), sy + 4 + int(sin(k * 0.8) * 9), rgb(255, 150, 70))
+        }
+    } else {
+        g.rect(sx - 4, sy - 4, 9, 7, rgb(215, 220, 235))
+        g.rect(sx - 2, sy - 2, 5, 3, rgb(90, 170, 255))
+        g.line(sx - 4, sy + 3, sx - 6, sy + 6, rgb(215, 220, 235))
+        g.line(sx + 4, sy + 3, sx + 6, sy + 6, rgb(215, 220, 235))
+        if up and g.frame % 4 < 3 {
+            g.triangle(sx - 2, sy + 3, sx + 2, sy + 3, sx, sy + 10, rgb(255, 180, 70))
+        }
+        if side < 0 {
+            g.rect(sx + 5, sy - 1, 4, 2, rgb(255, 180, 70))
+        }
+        if side > 0 {
+            g.rect(sx - 8, sy - 1, 4, 2, rgb(255, 180, 70))
+        }
+    }
+
+    g.text("fuel", 4, 2, rgb(150, 155, 180))
+    g.box(32, 3, 62, 8, rgb(90, 95, 120))
+    g.rect(33, 4, int(max(fuel, 0.0) * 0.6), 6, rgb(255, 190, 80))
+    safe := rgb(120, 240, 150)
+    if abs(vy) >= 38 or abs(vx) >= 22 {
+        safe = rgb(255, 120, 100)
+    }
+    g.text("down {int(vy)}  side {int(abs(vx))}", 104, 2, safe)
+    g.text("land {level}  score {score}  best {best}", 104, 13, rgb(130, 135, 165))
+    if state == 1 {
+        g.text("landed!", 160 - text_width("landed!", 3) / 2, 60, rgb(120, 240, 150), 3)
+        g.text("space: next land", 112, 100, rgb(150, 155, 180))
+    }
+    if state == 2 {
+        g.text("crashed", 160 - text_width("crashed", 3) / 2, 60, rgb(255, 120, 100), 3)
+        g.text("space: again", 124, 100, rgb(150, 155, 180))
+    }
+    g.show()
+    g.tick(60)
+}

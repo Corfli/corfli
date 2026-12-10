@@ -1,0 +1,5179 @@
+// The 32-bit x86 target (i386): every Asm method keeps its x86-64 meaning,
+// carried out with i386 instructions.
+//
+// The sixteen 64-bit registers the rest of the compiler uses live in memory,
+// in a block per thread that ebp points at (rsp is the real esp, so calls,
+// pushes and stack frames work as they are). Values are still 64 bits and
+// pointers still take 8 bytes (the top half is 0), so data layouts, the
+// runtime and the optimizer don't change at all. eax ecx edx ebx esi edi and
+// xmm0-xmm7 are scratch for each instruction.
+//
+// A call pushes 8 bytes (0, then the return address) and ret pops both, so
+// every stack offset is what it is on x86-64.
+//
+// Flags: x86-64 code compares 64-bit values and then branches. A compare
+// emits nothing here; the branch (setcc, cmov) after it emits a 64-bit
+// compare made for its condition. Adds and subtracts leave the CPU's carry,
+// overflow and sign right (ZF comes from the result); 32-bit and byte
+// compares and SSE ones are the CPU's own flags. A condition that can't be
+// known from what came before (after a label, say) stops the build with an
+// error instead of giving wrong code.
+include x86.cfl
+
+// the real registers
+const N_EAX := 0
+const N_ECX := 1
+const N_EDX := 2
+const N_EBX := 3
+const N_ESP := 4
+const N_EBP := 5
+const N_ESI := 6
+const N_EDI := 7
+
+// the register block (offsets from ebp)
+const RF_GPR := -128
+const RF_XMM := 0
+const RF_FS := 256
+const RF_SA := 264
+const RF_SB := 272
+const RF_SC := 280
+const RF_T0 := 288
+const RF_T1 := 296
+const RF_FL := 304
+const RF_OV := 308
+const RF_SG := 309
+const RF_T2 := 312
+// the block's size and where ebp points in it
+const RF_BYTES := 512
+// ARM32's block is bigger: it also holds the software x87's state
+// (soft87.cfl) at RF_X87
+const RF_BYTES_A32 := 1024
+const RF_X87 := 384
+const RF_BIAS := 128
+
+// what's known about the flags
+const FK_NONE := 0
+// the flags of fa - fb (64-bit)
+const FK_CMP := 1
+// the CPU's flags are right
+const FK_NATIVE := 2
+// the CPU's flags are saved at RF_FL
+const FK_SAVED := 3
+// C, O and S are the CPU's (or saved, fsaved); Z is fa == 0
+const FK_HI := 4
+// only Z and S are known: from fa
+const FK_ZS := 5
+// after imul: Z and S from fa; O and C need the product of SA and fb
+const FK_MUL := 6
+// O and C are the byte at RF_OV; Z and S from fa
+const FK_OVB := 7
+
+// flag operands: a register (0-15), a kept copy, or fimm
+const LOC_SA := 16
+const LOC_SB := 17
+const LOC_SC := 18
+const LOC_IMM := 19
+
+const FX_ABS32 := 2
+
+// helper routines (native code, emitted once at the end)
+const H_UMUL := 0
+const H_SMUL := 1
+const H_UDIV := 2
+const H_SDIV := 3
+
+const ALU_ADC := 2
+const ALU_SBB := 3
+// not an x86 ALU op: a plain load
+const ALU_MOV := 8
+
+// A real memory operand: [base + idx*scale + disp], absolute when base is
+// -1; tk >= 0 adds a target's address.
+struct NM {
+    int base
+    int idx
+    int scale
+    int disp
+    int tk
+    int.long tv
+    int seg
+}
+
+fn nm(int base, int disp) -> NM {
+    return NM(base = base, idx = -1, scale = 1, disp = disp, tk = -1)
+}
+
+fn nm_plus(NM m, int d) -> NM {
+    x := m
+    x.disp += d
+    return x
+}
+
+// where register r's low (part 0) or high (part 1) half is
+fn g_part(int r, int part) -> NM {
+    return nm(N_EBP, RF_GPR + 8 * r + 4 * part)
+}
+
+// Emulated xmm0..xmm4 live in the real xmm2..xmm6 (the program's hot
+// doubles and vectors, kept out of memory) and xmm15, emit.cfl's scratch
+// for instructions, in xmm7; the others in the block. Real xmm0 and xmm1
+// are the scratch ones. (In Win64 xmm0..5 aren't kept across calls, and
+// xmm15 never holds a value across one, so calls to Windows and callbacks
+// from it need nothing either.)
+const NB_XREG := -7
+const XPIN := 5
+
+fn xm(int x) -> NM {
+    if x < XPIN {
+        return NM(base = NB_XREG, idx = -1, scale = 1, disp = x + 2, tk = -1)
+    }
+    if x == 15 {
+        return NM(base = NB_XREG, idx = -1, scale = 1, disp = 7, tk = -1)
+    }
+    return nm(N_EBP, RF_XMM + 16 * x)
+}
+
+// the real xmm register an operand is (-1: memory)
+fn nm_xr(NM m) -> int {
+    if m.base == NB_XREG {
+        return m.disp
+    }
+    return -1
+}
+
+fn loc_nm(int l, int part) -> NM {
+    if l < 16 {
+        return g_part(l, part)
+    }
+    if l == LOC_SA {
+        return nm(N_EBP, RF_SA + 4 * part)
+    }
+    if l == LOC_SB {
+        return nm(N_EBP, RF_SB + 4 * part)
+    }
+    return nm(N_EBP, RF_SC + 4 * part)
+}
+
+fn lo32(int.long v) -> int.long {
+    return v & 0xFFFFFFFF
+}
+
+fn hi32(int.long v) -> int.long {
+    return (v >> 32) & 0xFFFFFFFF
+}
+
+// an immediate as the CPU reads 32 bits: -2^31 .. 2^31-1
+fn s32(int.long v) -> int.long {
+    return ((v & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
+}
+
+fn Asm.e_bad(mut self, string what) {
+    eprintln("error: the 32-bit x86 backend can't do this yet: " + what)
+    exit(70)
+}
+
+// ---------- the i386 encoder ----------
+
+fn n_ss(int scale) -> int {
+    if scale == 2 {
+        return 1
+    } else if scale == 4 {
+        return 2
+    } else if scale == 8 {
+        return 3
+    }
+    return 0
+}
+
+fn Asm.n_disp32(mut self, NM m) {
+    at := self.pos()
+    if m.tk >= 0 {
+        self.d32(0)
+        self.fixup(at, at, m.tk, m.tv, m.disp, FX_ABS32, 0)
+    } else {
+        self.d32(m.disp)
+    }
+}
+
+fn Asm.n_modrm(mut self, int reg, NM m) {
+    r := (reg & 7) << 3
+    if m.base == NB_XREG {
+        self.b(0xC0 | r | (m.disp & 7))
+        return
+    }
+    if m.base < 0 {
+        if m.idx < 0 {
+            self.b(r | 5)
+        } else {
+            self.b(r | 4)
+            self.b((n_ss(m.scale) << 6) | ((m.idx & 7) << 3) | 5)
+        }
+        self.n_disp32(m)
+        return
+    }
+    b3 := m.base & 7
+    need_sib := m.idx >= 0 or b3 == 4
+    md := 2
+    if m.tk < 0 {
+        if m.disp == 0 and b3 != 5 {
+            md = 0
+        } else if m.disp >= -128 and m.disp <= 127 {
+            md = 1
+        }
+    }
+    if need_sib {
+        self.b((md << 6) | r | 4)
+        ix := 4
+        sc := 0
+        if m.idx >= 0 {
+            ix = m.idx & 7
+            sc = n_ss(m.scale)
+        }
+        self.b((sc << 6) | (ix << 3) | b3)
+    } else {
+        self.b((md << 6) | r | b3)
+    }
+    if md == 1 {
+        self.b(m.disp)
+    } else if md == 2 {
+        self.n_disp32(m)
+    }
+}
+
+fn Asm.n_rm(mut self, int[] op, int reg, NM m) {
+    if self.hs_on and !self.hs_rec and m.base == N_EBP {
+        self.hs_touch(op, reg, m)
+    }
+    if m.seg != 0 {
+        self.b(m.seg)
+    }
+    self.bs(op)
+    self.n_modrm(reg, m)
+}
+
+fn Asm.n_rr(mut self, int[] op, int reg, int rm) {
+    self.bs(op)
+    self.b(0xC0 | ((reg & 7) << 3) | (rm & 7))
+}
+
+// What the real registers hold: entry k says real register kr[k] equals
+// the 32 bits of the block slot at ebp + kc[k]. Kept across the code as
+// it's emitted: before it's used, every instruction emitted since kpos is
+// decoded (k_scan) and what it wrote is forgotten. Anything it doesn't
+// know, a label, a call or a jump, and ebp changing, forget everything.
+// So a value that was just stored is read from its register, not from
+// memory (a store-to-load forward costs ~5 cycles on the critical path).
+const K_NONE := 1000000
+
+fn nm_slot(NM m) -> bool {
+    return m.base == N_EBP and m.idx < 0 and m.tk < 0 and m.seg == 0
+}
+
+fn Asm.k_reset(mut self) {
+    self.kc.clear()
+    self.kr.clear()
+    self.kb.clear()
+    self.ks_clear()
+}
+
+// ---- stores nothing reads ----
+//
+// A register's slot is often stored two or three times in a row (a move,
+// then the op on it; a flag operand kept aside that the next op replaces).
+// k_one notes every plain store to a slot (mov [ebp + d], r32 / imm32);
+// any other use of the slot's memory, a jump, a label or code that isn't
+// followed drops the note. A second store to a slot still noted makes the
+// first one dead: it's overwritten with a nop of its length.
+fn Asm.ks_clear(mut self) {
+    if self.ks_at.len > 0 {
+        self.ks_at.clear()
+        self.ks_d.clear()
+    }
+}
+
+// the block's bytes [d, d + n) are read or written
+fn Asm.ks_touch(mut self, int d, int n) {
+    k := 0
+    while k < self.ks_d.len {
+        if self.ks_d[k] + 4 > d and self.ks_d[k] < d + n {
+            self.ks_at.remove(k)
+            self.ks_d.remove(k)
+        } else {
+            k += 1
+        }
+    }
+}
+
+// The instruction at [at, at + n) is a plain store to the slot at d; prev:
+// the store to d noted before it (-1: none).
+fn Asm.ks_store(mut self, int at, int n, int d, int prev) {
+    if prev >= 0 {
+        self.ks_dead.add(prev)
+    }
+    // (an immediate that is an address is filled in later: left alone)
+    f := self.fx_at.len - 1
+    while f >= 0 and self.fx_at[f] >= at {
+        if self.fx_at[f] < at + n {
+            return
+        }
+        f -= 1
+    }
+    if self.ks_at.len >= 16 {
+        self.ks_at.remove(0)
+        self.ks_d.remove(0)
+    }
+    self.ks_at.add(at)
+    self.ks_d.add(d)
+}
+
+// the store at `at` (89 or C7, [ebp + disp8 or disp32]) becomes a nop
+fn Asm.ks_nop(mut self, int at) {
+    long := (int(self.code[at + 1]) >> 6) == 2
+    int[] nop := [0x0F, 0x1F, 0x00]
+    if int(self.code[at]) == 0xC7 {
+        nop = [0x0F, 0x1F, 0x80, 0, 0, 0, 0]
+        if long {
+            nop = [0x66, 0x2E, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0]
+        }
+    } else if long {
+        nop = [0x66, 0x0F, 0x1F, 0x44, 0, 0]
+    }
+    for k, x in nop {
+        self.code[at + k] = byte(x)
+    }
+}
+
+// ---- stores nothing reads, across jumps ----
+//
+// ks only sees a store overwritten further down the same straight code.
+// Once a function is made, m32_dse drops a plain store to a slot when every
+// way on from it stores to that slot again before anything reads it (the
+// value is used from a register, or not at all: a loop's counter, a
+// temporary dead at the block's end). The ways on are the instructions
+// k_one decoded and the jumps n_jcc / n_jmp noted with their labels; a ret
+// reads only what the calling convention gives back. Code it didn't decode
+// (calls, syscalls, string ops, what came after a reset), a jump out of
+// the function and anything that may read the block by its address count
+// as reading every register.
+const DK_NONE := 0
+const DK_STORE := 1
+const DK_READ := 2
+const DK_ALL := 3
+const DK_JCC := 4
+const DK_JMP := 5
+const DK_JCC8 := 6
+// a function's ret: the caller reads the results (rax rdx rcx) and the
+// registers calls keep (rbx rsp rbp r12-r15), nothing else
+const DK_RET := 7
+
+// the instruction being decoded reads or writes the block's [d, d + n)
+fn Asm.dr_touch(mut self, int d, int n) {
+    if self.dk == DK_NONE {
+        self.dk = DK_READ
+        self.dd = d
+        self.dn = n
+    } else if self.dk == DK_READ {
+        lo := min(self.dd, d)
+        hi := max(self.dd + self.dn, d + n)
+        self.dd = lo
+        self.dn = hi - lo
+    }
+}
+
+fn Asm.dr_note(mut self, int at, int n, int k, int d, int sz) {
+    last := self.dr_at.len - 1
+    if at < self.dr_fs or (last >= 0 and self.dr_at[last] >= at) {
+        return
+    }
+    self.dr_at.add(at)
+    self.dr_len.add(n)
+    self.dr_k.add(k)
+    self.dr_d.add(d)
+    self.dr_n.add(sz)
+}
+
+// a jump to label l (k: DK_JCC / DK_JMP, n bytes) or a ret (DK_RET) is
+// about to be emitted
+fn Asm.dr_jump(mut self, int k, int l, int n) {
+    if !self.dr_on {
+        return
+    }
+    // (what came before it decoded first: the notes stay in order)
+    if self.kpos >= 0 {
+        self.k_begin()
+    }
+    self.dr_note(self.pos(), n, k, l, 0)
+}
+
+// the note made at `at` (-1: none)
+fn Asm.dr_find(self, int at) -> int {
+    lo := 0
+    hi := self.dr_at.len - 1
+    while lo <= hi {
+        mid := (lo + hi) / 2
+        x := self.dr_at[mid]
+        if x == at {
+            return mid
+        }
+        if x < at {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
+}
+
+// what = 1: a function starts; 2: it's done, its dead stores become nops
+fn Asm.m32_dse(mut self, int what) {
+    if what == 1 {
+        self.dr_on = true
+        self.dr_fs = self.pos()
+        self.dr_fx = self.fx_at.len
+        self.dr_at.clear()
+        self.dr_len.clear()
+        self.dr_k.clear()
+        self.dr_d.clear()
+        self.dr_n.clear()
+        self.dr_lb.clear()
+        return
+    }
+    if !self.dr_on {
+        return
+    }
+    if self.kpos >= 0 {
+        self.k_begin()
+    }
+    self.dr_on = false
+    live := self.dr_live()
+    n := self.dr_at.len
+    fx := self.dr_fx
+    for i in 0..n {
+        if self.dr_k[i] != DK_STORE {
+            continue
+        }
+        at := self.dr_at[i]
+        h := dr_half(self.dr_d[i])
+        op := int(self.code[at])
+        if h < 0 or (op != 0x89 and op != 0xC7) {
+            continue
+        }
+        // (an immediate filled in later is left alone)
+        while fx < self.fx_at.len and self.fx_at[fx] < at {
+            fx += 1
+        }
+        if fx < self.fx_at.len and self.fx_at[fx] < at + self.dr_len[i] {
+            continue
+        }
+        if (live[i] & (int.long(1) << h)) == 0 {
+            self.ks_nop(at)
+        }
+    }
+    self.dr_merge_nops()
+    self.dr_at.clear()
+    self.dr_len.clear()
+    self.dr_k.clear()
+    self.dr_d.clear()
+    self.dr_n.clear()
+}
+
+// Each run of nops (dead stores, padding) with nothing jumping into it
+// becomes as few nops as can be: they still take decode slots.
+fn Asm.dr_merge_nops(mut self) {
+    int[] stop := self.dr_lb
+    for j in 0..self.dr_at.len {
+        if self.dr_k[j] == DK_JCC8 {
+            ft := self.dr_at[j] + self.dr_len[j]
+            r := int(self.code[ft - 1])
+            if r >= 128 {
+                r -= 256
+            }
+            stop.add(ft + r)
+        }
+    }
+    stop.sort()
+    n := self.dr_at.len
+    i := 0
+    while i < n {
+        if !self.dr_is_nop(i) {
+            i += 1
+            continue
+        }
+        j := i
+        while j + 1 < n and self.dr_at[j + 1] == self.dr_at[j] + self.dr_len[j] and self.dr_is_nop(j + 1) and !sorted_has(stop, self.dr_at[j + 1]) {
+            j += 1
+        }
+        if j > i {
+            at := self.dr_at[i]
+            left := self.dr_at[j] + self.dr_len[j] - at
+            while left > 0 {
+                k := min(left, 10)
+                for x in nop_bytes(k) {
+                    self.code[at] = byte(x)
+                    at += 1
+                }
+                left -= k
+            }
+        }
+        i = j + 1
+    }
+}
+
+// the note j is a nop (0F 1F with 66 / 2E prefixes, or 90)
+fn Asm.dr_is_nop(self, int j) -> bool {
+    at := self.dr_at[j]
+    end := at + self.dr_len[j]
+    if self.dr_len[j] == 1 {
+        return int(self.code[at]) == 0x90
+    }
+    p := at
+    while p < end and (int(self.code[p]) == 0x66 or int(self.code[p]) == 0x2E) {
+        p += 1
+    }
+    if p + 1 < end and int(self.code[p]) == 0x0F and int(self.code[p + 1]) == 0x1F {
+        return true
+    }
+    return p + 1 == end and int(self.code[p]) == 0x90
+}
+
+fn sorted_has(int[] xs, int x) -> bool {
+    lo := 0
+    hi := xs.len - 1
+    while lo <= hi {
+        mid := (lo + hi) / 2
+        if xs[mid] == x {
+            return true
+        }
+        if xs[mid] < x {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return false
+}
+
+// one nop of k bytes (1..10)
+fn nop_bytes(int k) -> int[] {
+    switch k {
+        case 1:
+            return [0x90]
+        case 2:
+            return [0x66, 0x90]
+        case 3:
+            return [0x0F, 0x1F, 0x00]
+        case 4:
+            return [0x0F, 0x1F, 0x40, 0x00]
+        case 5:
+            return [0x0F, 0x1F, 0x44, 0x00, 0x00]
+        case 6:
+            return [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00]
+        case 7:
+            return [0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00]
+        case 8:
+            return [0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]
+        case 9:
+            return [0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]
+        default:
+    }
+    return [0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+// the half of the 16 registers (0..31) a store to the block at d sets
+// whole (-1: none)
+fn dr_half(int d) -> int {
+    if d < RF_GPR or d >= RF_GPR + 128 or (d - RF_GPR) % 4 != 0 {
+        return -1
+    }
+    return (d - RF_GPR) / 4
+}
+
+// the halves the block's bytes [a, b) overlap, as bits
+fn dr_halves(int a, int b) -> int.long {
+    lo := max(a, RF_GPR) - RF_GPR
+    hi := min(b, RF_GPR + 128) - RF_GPR
+    int.long m := 0
+    if lo >= hi {
+        return m
+    }
+    for h in lo / 4..(hi - 1) / 4 + 1 {
+        m = m | (int.long(1) << h)
+    }
+    return m
+}
+
+// Per note, the register halves something may read after it (bits),
+// worked out backwards until nothing changes. Where it can't follow
+// (code it didn't decode, a jump out, anything reading the block by
+// address) every half counts as read.
+fn Asm.dr_live(self) -> int.long[] {
+    n := self.dr_at.len
+    int.long all := 0xFFFFFFFF
+    end := self.pos()
+    int.long[] gen := [int.long(0)].repeat(n)
+    int.long[] kill := [int.long(0)].repeat(n)
+    // where each goes on to (-1: nowhere, -2: somewhere not followed)
+    int[] s1 := [-1].repeat(n)
+    int[] s2 := [-1].repeat(n)
+    for j in 0..n {
+        k := self.dr_k[j]
+        if k == DK_ALL {
+            gen[j] = all
+        } else if k == DK_RET {
+            for r in [R_RAX, R_RCX, R_RDX, R_RBX, R_RSP, R_RBP, R_R12, R_R13, R_R14, R_R15] {
+                gen[j] = gen[j] | (int.long(3) << (2 * r))
+            }
+        } else if k == DK_READ {
+            gen[j] = dr_halves(self.dr_d[j], self.dr_d[j] + self.dr_n[j])
+        } else if k == DK_STORE {
+            h := dr_half(self.dr_d[j])
+            if h >= 0 {
+                kill[j] = int.long(1) << h
+            } else {
+                gen[j] = dr_halves(self.dr_d[j], self.dr_d[j] + 4)
+            }
+        }
+        ft := self.dr_at[j] + self.dr_len[j]
+        int t1 := ft
+        int t2 := -1
+        if k == DK_JMP or k == DK_JCC {
+            t2 = self.labels[self.dr_d[j]]
+            if t2 < 0 {
+                t2 = -2
+            }
+            if k == DK_JMP {
+                t1 = t2
+                t2 = -1
+            }
+        } else if k == DK_JCC8 {
+            r := int(self.code[ft - 1])
+            if r >= 128 {
+                r -= 256
+            }
+            t2 = ft + r
+        } else if k == DK_RET {
+            t1 = -1
+        }
+        s1[j] = self.dr_to(j, t1, end)
+        s2[j] = self.dr_to(j, t2, end)
+    }
+    int.long[] lin := [int.long(0)].repeat(n)
+    int.long[] lout := [int.long(0)].repeat(n)
+    changed := true
+    while changed {
+        changed = false
+        j := n - 1
+        while j >= 0 {
+            int.long out := 0
+            if s1[j] == -2 or s2[j] == -2 {
+                out = all
+            } else {
+                if s1[j] >= 0 {
+                    out = lin[s1[j]]
+                }
+                if s2[j] >= 0 {
+                    out = out | lin[s2[j]]
+                }
+            }
+            lout[j] = out
+            x := (out & ~kill[j]) | gen[j]
+            if x != lin[j] {
+                lin[j] = x
+                changed = true
+            }
+            j -= 1
+        }
+    }
+    return lout
+}
+
+// the note at code position t, going on from note j (-1: t is -1; -2:
+// none there)
+fn Asm.dr_to(self, int j, int t, int end) -> int {
+    if t == -1 {
+        return -1
+    }
+    if j + 1 < self.dr_at.len and self.dr_at[j + 1] == t {
+        return j + 1
+    }
+    if t < self.dr_fs or t >= end {
+        return -2
+    }
+    q := self.dr_find(t)
+    if q < 0 {
+        return -2
+    }
+    return q
+}
+
+fn Asm.k_drop_reg(mut self, int r) {
+    k := 0
+    while k < self.kr.len {
+        if self.kr[k] == r {
+            self.kr.remove(k)
+            self.kc.remove(k)
+            self.kb.remove(k)
+        } else {
+            k += 1
+        }
+    }
+}
+
+// the bytes [d, d + n) of the block changed
+fn Asm.k_drop_slot(mut self, int d, int n) {
+    k := 0
+    while k < self.kc.len {
+        if self.kc[k] < d + n and self.kc[k] + 4 > d {
+            self.kr.remove(k)
+            self.kc.remove(k)
+            self.kb.remove(k)
+        } else {
+            k += 1
+        }
+    }
+}
+
+fn Asm.k_add(mut self, int r, int d) {
+    if r == N_ESP or r == N_EBP {
+        return
+    }
+    if self.kc.len >= 24 {
+        self.kr.remove(0)
+        self.kc.remove(0)
+        self.kb.remove(0)
+    }
+    self.kr.add(r)
+    self.kc.add(d)
+    self.kb.add(-1)
+}
+
+// Entry k is relied on: if a label's binding made it, every jump back to
+// that label has to make it hold.
+fn Asm.k_used(mut self, int k) {
+    l := self.kb[k]
+    if l < 0 {
+        return
+    }
+    x := (self.kr[k] << 16) | ((self.kc[k] + 32768) & 0xFFFF)
+    if !(x in self.kuse[l]) {
+        self.kuse[l].add(x)
+    }
+}
+
+// the real register holding the slot at d (-1: none)
+fn Asm.k_find(mut self, int d) -> int {
+    k := self.kc.len - 1
+    while k >= 0 {
+        if self.kc[k] == d {
+            self.k_used(k)
+            return self.kr[k]
+        }
+        k -= 1
+    }
+    return -1
+}
+
+// A scratch register for a value that starts as the slot at `slot`
+// (K_NONE: none): one already holding it, else one holding nothing, else
+// the one whose newest entry is oldest; never `avoid`. wide: esi and edi
+// may be picked too (not when they hold a memory operand's address).
+fn Asm.k_pick(mut self, int slot, bool wide, int[] avoid) -> int {
+    self.k_begin()
+    int[] cands := [N_EAX, N_ECX, N_EDX, N_EBX]
+    if wide {
+        cands = [N_EAX, N_ECX, N_EDX, N_EBX, N_ESI, N_EDI]
+    }
+    if slot != K_NONE {
+        q := self.k_find(slot)
+        if q >= 0 and !(q in avoid) and q in cands {
+            return q
+        }
+    }
+    best := -1
+    age := 1000000
+    for c in cands {
+        if c in avoid {
+            continue
+        }
+        newest := -1
+        for k in 0..self.kr.len {
+            if self.kr[k] == c {
+                newest = k
+            }
+        }
+        if newest < age {
+            age = newest
+            best = c
+        }
+    }
+    if best < 0 {
+        self.e_bad("no scratch register left")
+    }
+    return best
+}
+
+// k_pick for a value about to be changed in place: when the register
+// holding it also holds another slot (a copy just made: mov r8, rsi before
+// shl r8), a free register gets a copy and is changed instead, so the other
+// slot stays in a register.
+fn Asm.k_pick_mod(mut self, int slot, bool wide, int[] avoid) -> int {
+    q := self.k_pick(slot, wide, avoid)
+    if slot == K_NONE or self.k_find(slot) != q {
+        return q
+    }
+    other := false
+    for k in 0..self.kr.len {
+        if self.kr[k] == q and self.kc[k] != slot {
+            other = true
+        }
+    }
+    if !other {
+        return q
+    }
+    int[] cands := [N_EAX, N_ECX, N_EDX, N_EBX]
+    if wide {
+        cands = [N_EAX, N_ECX, N_EDX, N_EBX, N_ESI, N_EDI]
+    }
+    for c in cands {
+        if c != q and !(c in avoid) and !(c in self.kr) {
+            self.n_mov(c, q)
+            return c
+        }
+    }
+    return q
+}
+
+// Brings the cache up to the code's end.
+fn Asm.k_begin(mut self) {
+    at := self.kpos
+    end := self.pos()
+    if at < 0 or at > end {
+        self.k_reset()
+    } else if at < end {
+        if !self.k_scan(at, end) {
+            self.k_reset()
+        }
+    }
+    self.kpos = end
+}
+
+// ---- across labels ----
+
+// Every label keeps what the registers hold unless it's reached some
+// other way than by jumps (k_poison: a call, an address taken, a jump
+// table). emit.cfl: label l is a jump table's target.
+fn Asm.k_join(mut self, int l) {
+    self.k_room(l)
+    if self.kcnt[l] >= 0 {
+        self.kjoin[l] = true
+    }
+}
+
+fn Asm.k_nojoin(mut self, int l) {
+    self.k_room(l)
+    self.kjoin[l] = false
+    self.kcnt[l] = -1
+}
+
+fn Asm.k_room(mut self, int l) {
+    while self.kjoin.len <= l {
+        self.kjoin.add(false)
+        int[] none := []
+        self.kin.add(none)
+        self.kcnt.add(0)
+        int[] none2 := []
+        self.kctr.add(none2)
+        int[] none3 := []
+        self.kuse.add(none3)
+    }
+}
+
+fn Asm.k_poison(mut self, int l) {
+    self.k_room(l)
+    if !self.kjoin[l] {
+        return
+    }
+    if self.labels[l] >= 0 and self.kctr[l].len > 0 {
+        self.e_bad("a label that keeps registers is reached by more than jumps")
+    }
+    self.kcnt[l] = -1
+    self.kjoin[l] = false
+}
+
+// what the cache holds now, as (register << 16) | (slot + 32768)
+fn Asm.k_state(mut self) -> int[] {
+    self.k_begin()
+    int[] st := []
+    for k in 0..self.kr.len {
+        self.k_used(k)
+        st.add((self.kr[k] << 16) | ((self.kc[k] + 32768) & 0xFFFF))
+    }
+    return st
+}
+
+fn k_meet(int[] a, int[] b) -> int[] {
+    int[] out := []
+    for x in a {
+        if x in b and !(x in out) {
+            out.add(x)
+        }
+    }
+    return out
+}
+
+// A jump to l is about to be emitted: what holds is noted (l not bound
+// yet), or made to hold what l was bound with (a jump back).
+fn Asm.k_jump(mut self, int l) {
+    self.k_room(l)
+    if !self.kjoin[l] {
+        return
+    }
+    if self.labels[l] >= 0 {
+        // only what the code after l relied on: the rest of what held
+        // there is forgotten (it doesn't hold on this way in)
+        self.k_begin()
+        k := 0
+        while k < self.kr.len {
+            if self.kb[k] == l and !(((self.kr[k] << 16) | ((self.kc[k] + 32768) & 0xFFFF)) in self.kuse[l]) {
+                self.kr.remove(k)
+                self.kc.remove(k)
+                self.kb.remove(k)
+            } else {
+                k += 1
+            }
+        }
+        int[] want := []
+        for x in self.kctr[l] {
+            if x in self.kuse[l] {
+                want.add(x)
+            }
+        }
+        self.k_satisfy(want)
+        return
+    }
+    if self.kcnt[l] < 0 {
+        return
+    }
+    st := self.k_state()
+    if self.kcnt[l] == 0 {
+        self.kin[l] = st
+    } else {
+        self.kin[l] = k_meet(self.kin[l], st)
+    }
+    self.kcnt[l] += 1
+}
+
+// Moves (no flags change) so that every (register, slot) in want holds:
+// from another register that has it, else from the slot.
+fn Asm.k_satisfy(mut self, int[] want) {
+    if want.len == 0 {
+        return
+    }
+    self.k_begin()
+    int[] dst := []
+    int[] slot := []
+    for x in want {
+        r := x >> 16
+        d := (x & 0xFFFF) - 32768
+        have := false
+        for k in 0..self.kr.len {
+            if self.kr[k] == r and self.kc[k] == d {
+                have = true
+                // (relied on: a label's binding that made it must make it
+                // hold on its jumps back too)
+                self.k_used(k)
+            }
+        }
+        if !have {
+            dst.add(r)
+            slot.add(d)
+        }
+    }
+    // a move whose register no other pending move reads from goes first;
+    // a cycle is broken by a copy into a register nothing wants (else by
+    // a load from the slot, which waits for the store just before it)
+    int[] wr := []
+    for x in want {
+        wr.add(x >> 16)
+    }
+    spare := true
+    while dst.len > 0 {
+        int[] src := []
+        for k in 0..dst.len {
+            q := -1
+            for e in 0..self.kr.len {
+                if self.kc[e] == slot[k] and self.kr[e] != dst[k] {
+                    if q < 0 or !(self.kr[e] in dst) {
+                        q = self.kr[e]
+                    }
+                    self.k_used(e)
+                }
+            }
+            src.add(q)
+        }
+        pick := -1
+        for k in 0..dst.len {
+            free := true
+            for j in 0..dst.len {
+                if j != k and src[j] == dst[k] {
+                    free = false
+                }
+            }
+            if free and pick < 0 {
+                pick = k
+            }
+        }
+        if pick < 0 and spare {
+            spare = false
+            t := -1
+            for c in [N_EAX, N_EDX, N_ECX, N_EBX, N_ESI, N_EDI] {
+                if t < 0 and !(c in wr) {
+                    t = c
+                }
+            }
+            if t >= 0 {
+                self.n_mov(t, dst[0])
+                self.k_begin()
+                continue
+            }
+        }
+        if pick < 0 {
+            pick = 0
+            src[0] = -1
+        }
+        if src[pick] >= 0 {
+            self.n_mov(dst[pick], src[pick])
+        } else {
+            self.n_rm([0x8B], dst[pick], nm(N_EBP, slot[pick]))
+        }
+        self.k_begin()
+        dst.remove(pick)
+        slot.remove(pick)
+        spare = true
+    }
+}
+
+// emit.cfl: the loop starting at the next label reads these halves
+fn Asm.k_pre(mut self, int[] parts) {
+    self.kpre = parts
+}
+
+// The loop's values loaded into free registers on the way in (st: what
+// holds already), so that its jumps back keep them there.
+fn Asm.k_preload(mut self, int[] st0) -> int[] {
+    st := st0
+    int[] used := []
+    for x in st {
+        used.add(x >> 16)
+    }
+    for part in self.kpre {
+        slot := g_part(part / 2, part % 2).disp
+        have := false
+        for x in st {
+            if (x & 0xFFFF) - 32768 == slot {
+                have = true
+            }
+        }
+        if have {
+            continue
+        }
+        q := -1
+        for c in [N_EBX, N_ESI, N_EDI, N_ECX, N_EDX, N_EAX] {
+            if q < 0 and !(c in used) {
+                q = c
+            }
+        }
+        if q < 0 or used.len >= 5 {
+            break
+        }
+        self.n_rm([0x8B], q, nm(N_EBP, slot))
+        st.add((q << 16) | ((slot + 32768) & 0xFFFF))
+        used.add(q)
+    }
+    return st
+}
+
+// Label l is bound: what holds there is what held on every way in.
+fn Asm.k_bind(mut self, int l) {
+    if self.dr_on {
+        self.dr_lb.add(self.pos())
+    }
+    self.kjmp = false
+    self.ks_clear()
+    self.k_room(l)
+    if !self.kjoin[l] or self.kcnt[l] < 0 {
+        self.kpos = -1
+        self.kdead = false
+        self.kpre.clear()
+        return
+    }
+    int[] st := []
+    if self.kdead {
+        if self.kcnt[l] > 0 {
+            st = self.kin[l]
+        }
+    } else {
+        cur := self.k_state()
+        if self.kcnt[l] > 0 {
+            st = k_meet(cur, self.kin[l])
+        } else {
+            st = cur
+        }
+    }
+    if self.kpre.len > 0 and self.kcnt[l] == 0 and !self.kdead {
+        st = self.k_preload(st)
+    }
+    self.kpre.clear()
+    self.kdead = false
+    // one slot per register: a jump back can make a register equal one
+    // value, not two slots that may differ by then
+    int[] keep := []
+    k := st.len - 1
+    while k >= 0 {
+        r := st[k] >> 16
+        dup := false
+        for y in keep {
+            if (y >> 16) == r {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.add(st[k])
+        }
+        k -= 1
+    }
+    self.k_reset()
+    for x in keep {
+        self.kr.add(x >> 16)
+        self.kc.add((x & 0xFFFF) - 32768)
+        self.kb.add(l)
+    }
+    self.kctr[l] = keep
+    self.kuse[l].clear()
+    self.kpos = self.pos()
+}
+
+// After a label inside one emulated instruction (n_bind): the registers
+// hold what they did before it branched (st, from k_state), less the real
+// registers its ways changed and the 8 bytes of block register `wrote`
+// (-1: none).
+fn Asm.k_restore(mut self, int[] st, int[] regs, int wrote) {
+    self.k_reset()
+    for x in st {
+        r := x >> 16
+        d := (x & 0xFFFF) - 32768
+        if r in regs {
+            continue
+        }
+        if wrote >= 0 and d >= g_part(wrote, 0).disp and d < g_part(wrote, 0).disp + 8 {
+            continue
+        }
+        self.kr.add(r)
+        self.kc.add(d)
+        self.kb.add(-1)
+    }
+    self.kpos = self.pos()
+}
+
+// a general register written (r = 0..7)
+fn Asm.k_wreg(mut self, int r) -> bool {
+    if r == N_EBP {
+        return false
+    }
+    self.k_drop_reg(r)
+    return true
+}
+
+// Decodes the instructions in code[at, end) and forgets what they wrote;
+// false: something it can't follow.
+fn Asm.k_scan(mut self, int at0, int end) -> bool {
+    at := at0
+    ok := true
+    while at < end {
+        n := self.k_one(at, end)
+        if n <= 0 {
+            ok = false
+            break
+        }
+        at += n
+    }
+    if self.ks_dead.len > 0 {
+        for d in self.ks_dead {
+            self.ks_nop(d)
+        }
+        self.ks_dead.clear()
+    }
+    return ok
+}
+
+// One instruction at `at`: its length (0: not followed). Noted for
+// m32_dse while a function is being made.
+fn Asm.k_one(mut self, int at0, int end) -> int {
+    self.dk = DK_NONE
+    n := self.k_one1(at0, end)
+    if n > 0 and self.dr_on {
+        self.dr_note(at0, n, self.dk, self.dd, self.dn)
+    }
+    return n
+}
+
+fn Asm.k_one1(mut self, int at0, int end) -> int {
+    at := at0
+    o16 := false
+    rep := false
+    seg := false
+    while at < end {
+        p := int(self.code[at])
+        if p == 0x66 {
+            o16 = true
+        } else if p == 0xF2 or p == 0xF3 {
+            rep = true
+        } else if p == 0xF0 {
+        } else if p == 0x64 or p == 0x65 or p == 0x2E or p == 0x3E or p == 0x26 or p == 0x36 {
+            seg = true
+        } else {
+            break
+        }
+        at += 1
+    }
+    if at >= end {
+        return 0
+    }
+    op := int(self.code[at])
+    at += 1
+    // no ModRM
+    if op >= 0x50 and op <= 0x57 {
+        if op == 0x55 {
+            self.dk = DK_ALL
+        }
+        return at - at0
+    }
+    if op >= 0x58 and op <= 0x5F {
+        if !self.k_wreg(op - 0x58) {
+            return 0
+        }
+        return at - at0
+    }
+    if op >= 0x40 and op <= 0x4F {
+        if !self.k_wreg(op & 7) {
+            return 0
+        }
+        return at - at0
+    }
+    if op >= 0xB8 and op <= 0xBF {
+        if !self.k_wreg(op - 0xB8) {
+            return 0
+        }
+        if o16 {
+            return at + 2 - at0
+        }
+        return at + 4 - at0
+    }
+    if op >= 0xB0 and op <= 0xB7 {
+        self.k_drop_reg(op & 3)
+        return at + 1 - at0
+    }
+    if op >= 0x70 and op <= 0x7F {
+        self.ks_clear()
+        self.dk = DK_JCC8
+        return at + 1 - at0
+    }
+    if op == 0xE3 {
+        // jecxz
+        self.ks_clear()
+        self.dk = DK_JCC8
+        return at + 1 - at0
+    }
+    if op == 0x90 {
+        return at - at0
+    }
+    if op == 0x99 {
+        self.k_drop_reg(N_EDX)
+        return at - at0
+    }
+    if op == 0x98 or op == 0x9F {
+        self.k_drop_reg(N_EAX)
+        return at - at0
+    }
+    if op == 0x9E {
+        return at - at0
+    }
+    if op == 0x6A {
+        return at + 1 - at0
+    }
+    if op == 0x68 {
+        return at + 4 - at0
+    }
+    if op == 0xA8 {
+        return at + 1 - at0
+    }
+    if op == 0xA9 {
+        if o16 {
+            return at + 2 - at0
+        }
+        return at + 4 - at0
+    }
+    if op == 0xA1 {
+        self.k_drop_reg(N_EAX)
+        return at + 4 - at0
+    }
+    if op == 0xA3 {
+        return at + 4 - at0
+    }
+    if op >= 0x00 and op < 0x40 and (op & 7) == 4 {
+        if (op >> 3) != 7 {
+            self.k_drop_reg(N_EAX)
+        }
+        return at + 1 - at0
+    }
+    if op >= 0x00 and op < 0x40 and (op & 7) == 5 {
+        if (op >> 3) != 7 {
+            self.k_drop_reg(N_EAX)
+        }
+        if o16 {
+            return at + 2 - at0
+        }
+        return at + 4 - at0
+    }
+    // ModRM ones: what they write. w: 0 nothing, 1 the r/m operand, 2 the
+    // reg field, 3 both, 4 eax+edx, 5 eax+edx and r/m, -1 not followed
+    two := op == 0x0F
+    op2 := 0
+    imm := 0
+    w := -1
+    // the reg field / r/m is an xmm register (not a general one)
+    xreg := false
+    xrm := false
+    x87 := false
+    if two {
+        if at >= end {
+            return 0
+        }
+        op2 = int(self.code[at])
+        at += 1
+        if op2 >= 0x80 and op2 <= 0x8F {
+            self.ks_clear()
+            // (n_jcc noted it with its label already; else: unknown)
+            self.dk = DK_ALL
+            return at + 4 - at0
+        }
+        if op2 == 0x31 {
+            self.k_drop_reg(N_EAX)
+            self.k_drop_reg(N_EDX)
+            return at - at0
+        }
+        if op2 == 0xA2 {
+            for r in [N_EAX, N_ECX, N_EDX, N_EBX] {
+                self.k_drop_reg(r)
+            }
+            return at - at0
+        }
+        if op2 >= 0xC8 and op2 <= 0xCF {
+            if !self.k_wreg(op2 - 0xC8) {
+                return 0
+            }
+            return at - at0
+        }
+        if op2 == 0x38 or op2 == 0x3A {
+            // three bytes: SSSE3 / SSE4.1 on xmm registers
+            if at >= end {
+                return 0
+            }
+            op3 := int(self.code[at])
+            at += 1
+            if op2 == 0x38 {
+                if op3 >= 0xF0 {
+                    return 0
+                }
+                w = 2
+                xreg = true
+                xrm = true
+            } else {
+                imm = 1
+                if op3 == 0x16 or op3 == 0x14 or op3 == 0x15 or op3 == 0x17 {
+                    w = 1
+                    xreg = true
+                } else if op3 == 0x63 or op3 == 0x61 {
+                    w = 0
+                    self.k_drop_reg(N_ECX)
+                } else {
+                    w = 2
+                    xreg = true
+                    xrm = true
+                }
+            }
+            xop := self.k_modrm(at, end, w, xreg, xrm, false, 16)
+            if xop <= 0 {
+                return 0
+            }
+            return at + xop + imm - at0
+        }
+        tw, txr, txm, ti := k_two(op2, o16, rep)
+        w = tw
+        xreg = txr
+        xrm = txm
+        imm = ti
+        if w == -9 {
+            return 0
+        }
+    } else if op >= 0xD8 and op <= 0xDF {
+        x87 = true
+        w = 0
+    } else {
+        ow, oi := k_one_byte(op, o16)
+        w = ow
+        imm = oi
+        if w == -9 {
+            return 0
+        }
+        if w == -2 {
+            // F6 / F7: the reg field says
+            if at >= end {
+                return 0
+            }
+            sub := (int(self.code[at]) >> 3) & 7
+            if sub == 0 or sub == 1 {
+                w = 0
+                if op == 0xF6 {
+                    imm = 1
+                } else if o16 {
+                    imm = 2
+                } else {
+                    imm = 4
+                }
+            } else if sub == 2 or sub == 3 {
+                w = 1
+            } else {
+                w = 4
+            }
+        }
+        if w == -3 {
+            // 80 81 83 C0 C1 C6 C7 D0..D3 FE FF: the reg field says
+            if at >= end {
+                return 0
+            }
+            sub := (int(self.code[at]) >> 3) & 7
+            if (op == 0x80 or op == 0x81 or op == 0x83) and sub == 7 {
+                w = 0
+            } else if op == 0xFF {
+                if sub == 6 {
+                    w = 0
+                } else if sub <= 1 {
+                    w = 1
+                } else {
+                    return 0
+                }
+            } else if op == 0xFE and sub > 1 {
+                return 0
+            } else {
+                w = 1
+            }
+        }
+    }
+    size := 4
+    // 8-bit ops: registers 4..7 are ah ch dh bh (part of eax..ebx)
+    if (!two and op < 0x40 and (op & 1) == 0 and (op & 7) <= 3) or op == 0x86 or op == 0x88 or op == 0x8A or op == 0xC6 or op == 0xFE or op == 0x80 or op == 0xC0 or op == 0xD0 or op == 0xD2 or op == 0xF6 or (two and op2 >= 0x90 and op2 <= 0x9F) {
+        size = 1
+    }
+    if x87 {
+        // stores to memory: D9 /2 /3 /7 /6, DB /1 /2 /3 /7, DD /1 /2 /3 /6
+        // /7, DF /1 /2 /3 /6 /7; fnstsw ax (DF E0) writes eax
+        if at >= end {
+            return 0
+        }
+        mr := int(self.code[at])
+        sub := (mr >> 3) & 7
+        if mr >= 0xC0 {
+            if op == 0xDF and mr == 0xE0 {
+                self.k_drop_reg(N_EAX)
+            }
+            return at + 1 - at0
+        }
+        st := false
+        if op == 0xD9 and (sub == 2 or sub == 3 or sub >= 6) {
+            st = true
+        } else if (op == 0xDB or op == 0xDF) and (sub == 1 or sub == 2 or sub == 3 or sub >= 6) {
+            st = true
+        } else if op == 0xDD and (sub == 1 or sub == 2 or sub == 3 or sub >= 6) {
+            st = true
+        }
+        if st {
+            w = 1
+        }
+        size = 16
+    } else if xreg or xrm {
+        size = 16
+    }
+    if seg and w != 0 and w != 2 {
+        // (fs/gs memory: not the block)
+    }
+    // a plain store to a slot: the one before it to the same slot, if
+    // nothing read it, is dead
+    plain := false
+    sd := 0
+    prev := -1
+    if at == at0 + 1 and (op == 0x89 or op == 0xC7) and at < end {
+        mr0 := int(self.code[at])
+        if (mr0 & 7) == N_EBP and (mr0 >> 6) != 3 and (mr0 >> 6) != 0 and (op == 0x89 or ((mr0 >> 3) & 7) == 0) and at + 1 + 3 * ((mr0 >> 6) - 1) < end {
+            plain = true
+            sd = int(self.code[at + 1])
+            if (mr0 >> 6) == 1 {
+                if sd >= 128 {
+                    sd -= 256
+                }
+            } else {
+                sd = int(self.code[at + 1]) | int(self.code[at + 2]) << 8 | int(self.code[at + 3]) << 16 | int(self.code[at + 4]) << 24
+            }
+            for k in 0..self.ks_d.len {
+                if self.ks_d[k] == sd {
+                    prev = self.ks_at[k]
+                }
+            }
+        }
+    }
+    n := self.k_modrm(at, end, w, xreg, xrm, op == 0x8D, size)
+    if n <= 0 {
+        return 0
+    }
+    if plain and at + n + imm <= end {
+        self.ks_store(at0, n + imm + 1, sd, prev)
+    }
+    // (m32_dse) a plain store sets the slot; x87 operands may be wide
+    // (fnsave); ebp read as a value lets the block's address out
+    if plain {
+        self.dk = DK_STORE
+        self.dd = sd
+    } else if self.dk == DK_READ and x87 {
+        self.dn = 128
+    } else if self.dk == DK_READ and two and op2 == 0xAE {
+        self.dk = DK_ALL
+    }
+    dmr := int(self.code[at])
+    grp := x87 or (two and (op2 == 0x1F or op2 == 0x18 or op2 == 0x0D or op2 == 0xBA or op2 == 0xAE or op2 == 0xC7 or (op2 >= 0x71 and op2 <= 0x73))) or (!two and (op == 0x80 or op == 0x81 or op == 0x83 or op == 0x8F or op == 0xC0 or op == 0xC1 or op == 0xC6 or op == 0xC7 or (op >= 0xD0 and op <= 0xD3) or op == 0xF6 or op == 0xF7 or op == 0xFE or op == 0xFF))
+    if (dmr >> 6) == 3 and (dmr & 7) == N_EBP and !xrm and !x87 {
+        self.dk = DK_ALL
+    }
+    if ((dmr >> 3) & 7) == N_EBP and !xreg and !grp {
+        self.dk = DK_ALL
+    }
+    // mov r, r / mov slot, r / mov r, slot: what's equal is known
+    if !two and !o16 and !seg and (op == 0x89 or op == 0x8B) {
+        mr := int(self.code[at])
+        md := mr >> 6
+        reg := (mr >> 3) & 7
+        rm := mr & 7
+        if md == 3 {
+            d := rm
+            s := reg
+            if op == 0x8B {
+                d = reg
+                s = rm
+            }
+            // (k_modrm dropped d already)
+            for k in 0..self.kr.len {
+                if self.kr[k] == s {
+                    self.k_used(k)
+                    self.k_add(d, self.kc[k])
+                }
+            }
+        } else if rm != 4 and !(md == 0 and rm == 5) and rm == N_EBP {
+            disp := 0
+            if md == 1 {
+                disp = int(self.code[at + 1])
+                if disp >= 128 {
+                    disp -= 256
+                }
+            } else if md == 2 {
+                disp = int(self.code[at + 1]) | int(self.code[at + 2]) << 8 | int(self.code[at + 3]) << 16 | int(self.code[at + 4]) << 24
+            }
+            self.k_add(reg, disp)
+        }
+    }
+    return at + n + imm - at0
+}
+
+// A ModRM operand at `at` (its length, 0: not followed), forgetting what
+// the instruction writes: w 1 the r/m operand, 2 the reg field, 3 both,
+// 4 eax and edx, 5 eax edx and r/m; xreg/xrm: that field is an xmm
+// register; lea: the r/m is only an address.
+fn Asm.k_modrm(mut self, int at, int end, int w, bool xreg, bool xrm, bool lea, int size) -> int {
+    if at >= end {
+        return 0
+    }
+    mr := int(self.code[at])
+    md := mr >> 6
+    reg := (mr >> 3) & 7
+    rm := mr & 7
+    n := 1
+    base := rm
+    idx := -1
+    if md != 3 and rm == 4 {
+        if at + 1 >= end {
+            return 0
+        }
+        sib := int(self.code[at + 1])
+        n = 2
+        base = sib & 7
+        if ((sib >> 3) & 7) != 4 {
+            idx = (sib >> 3) & 7
+        }
+        if base == 5 and md == 0 {
+            base = -1
+            n += 4
+        }
+    } else if md == 0 and rm == 5 {
+        base = -1
+        n += 4
+    }
+    disp := 0
+    if md == 1 {
+        if at + n >= end {
+            return 0
+        }
+        disp = int(self.code[at + n])
+        if disp >= 128 {
+            disp -= 256
+        }
+        n += 1
+    } else if md == 2 {
+        if at + n + 3 >= end {
+            return 0
+        }
+        disp = int(self.code[at + n]) | int(self.code[at + n + 1]) << 8 | int(self.code[at + n + 2]) << 16 | int(self.code[at + n + 3]) << 24
+        n += 4
+    }
+    if md != 3 and base == N_EBP {
+        if idx >= 0 or lea {
+            self.ks_clear()
+            self.dk = DK_ALL
+        } else if w == 5 {
+            self.ks_touch(disp, 16)
+            self.dr_touch(disp, 16)
+        } else {
+            self.ks_touch(disp, size)
+            self.dr_touch(disp, size)
+        }
+    } else if md != 3 and idx == N_EBP {
+        self.ks_clear()
+        self.dk = DK_ALL
+    }
+    if w == 2 or w == 3 {
+        if size == 1 and !xreg {
+            self.k_drop_reg(reg & 3)
+        } else if !xreg and !self.k_wreg(reg) {
+            return 0
+        }
+    }
+    if w == 4 or w == 5 {
+        self.k_drop_reg(N_EAX)
+        self.k_drop_reg(N_EDX)
+    }
+    if w == 1 or w == 3 or w == 5 {
+        if md == 3 {
+            if !xrm {
+                if size == 1 {
+                    self.k_drop_reg(rm & 3)
+                } else if !self.k_wreg(rm) {
+                    return 0
+                }
+            }
+        } else if base == N_EBP and idx < 0 {
+            self.k_drop_slot(disp, size)
+        } else if base == N_EBP {
+            return 0
+        }
+        // (other memory isn't the block)
+    }
+    return n
+}
+
+// One-byte opcodes with a ModRM: (what they write, immediate bytes);
+// -9 not followed, -2 F6/F7, -3 a group whose reg field says.
+fn k_one_byte(int op, bool o16) -> (int, int) {
+    i32 := 4
+    if o16 {
+        i32 = 2
+    }
+    if op < 0x40 and (op & 7) <= 3 {
+        if (op >> 3) == 7 {
+            return 0, 0
+        }
+        if (op & 7) <= 1 {
+            return 1, 0
+        }
+        return 2, 0
+    }
+    switch op {
+        case 0x84, 0x85:
+            return 0, 0
+        case 0x86, 0x87:
+            return 3, 0
+        case 0x88, 0x89:
+            return 1, 0
+        case 0x8A, 0x8B, 0x8D:
+            return 2, 0
+        case 0x8F:
+            return 1, 0
+        case 0x69:
+            return 2, i32
+        case 0x6B:
+            return 2, 1
+        case 0x80, 0x83, 0xC0, 0xC1, 0xC6:
+            return -3, 1
+        case 0x81, 0xC7:
+            return -3, i32
+        case 0xD0, 0xD1, 0xD2, 0xD3, 0xFE, 0xFF:
+            return -3, 0
+        case 0xF6, 0xF7:
+            return -2, 0
+        default:
+    }
+    return -9, 0
+}
+
+// 0F xx (with its prefixes): (what it writes, xmm reg field, xmm r/m,
+// immediate bytes); -9 not followed.
+fn k_two(int op, bool o16, bool rep) -> (int, bool, bool, int) {
+    sse := o16 or rep
+    if op >= 0x40 and op <= 0x4F {
+        return 2, false, false, 0
+    }
+    if op >= 0x90 and op <= 0x9F {
+        return 1, false, false, 0
+    }
+    switch op {
+        case 0x1F, 0x18, 0x0D:
+            return 0, false, false, 0
+        case 0xAF, 0xB6, 0xB7, 0xBE, 0xBF, 0xBC, 0xBD, 0xB8:
+            return 2, false, false, 0
+        case 0xA3:
+            return 0, false, false, 0
+        case 0xA4, 0xAC:
+            return 1, false, false, 1
+        case 0xA5, 0xAD, 0xAB, 0xB3, 0xBB:
+            return 1, false, false, 0
+        case 0xBA:
+            return 1, false, false, 1
+        case 0xB1, 0xC1:
+            return 5, false, false, 0
+        case 0xC7:
+            return 5, false, false, 0
+        // SSE: loads and ops into an xmm register
+        case 0x10, 0x12, 0x14, 0x15, 0x16, 0x28, 0x2A, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x6E, 0x6F, 0x74, 0x75, 0x76:
+            return 2, true, true, 0
+        case 0x2E, 0x2F:
+            return 0, true, true, 0
+        case 0x70, 0xC2, 0xC6, 0xC4:
+            return 2, true, true, 1
+        case 0x71, 0x72, 0x73:
+            return 1, true, true, 1
+        // stores from an xmm register
+        case 0x11, 0x13, 0x17, 0x29, 0x2B, 0x7F, 0xE7:
+            return 1, true, true, 0
+        case 0x2C, 0x2D, 0x50, 0xD7:
+            return 2, false, true, 0
+        case 0xC5:
+            return 2, false, true, 1
+        case 0x7E:
+            if rep {
+                return 2, true, true, 0
+            }
+            // movd r/m32, xmm
+            return 1, true, false, 0
+        case 0xD6:
+            return 1, true, true, 0
+        case 0xAE:
+            return 1, false, false, 0
+        default:
+    }
+    if op >= 0x60 and op <= 0x6D {
+        return 2, true, true, 0
+    }
+    if o16 and op >= 0xD0 and op <= 0xFE and op != 0xF7 {
+        return 2, true, true, 0
+    }
+    return -9, false, false, 0
+}
+
+fn Asm.n_load(mut self, int reg, NM m) {
+    self.k_begin()
+    if reg != N_ESP and nm_slot(m) {
+        q := self.k_find(m.disp)
+        if q == reg {
+            return
+        }
+        if q >= 0 {
+            self.n_rr([0x89], q, reg)
+            return
+        }
+    }
+    self.n_rm([0x8B], reg, m)
+}
+
+fn Asm.n_store(mut self, NM m, int reg) {
+    self.k_begin()
+    self.n_rm([0x89], reg, m)
+}
+
+fn Asm.n_mov(mut self, int d, int s) {
+    if d != s {
+        self.n_rr([0x89], s, d)
+    }
+}
+
+fn Asm.n_movi(mut self, int reg, int.long v) {
+    self.b(0xB8 + reg)
+    self.d32(lo32(v))
+}
+
+fn Asm.n_storei(mut self, NM m, int.long v) {
+    self.n_rm([0xC7], 0, m)
+    self.d32(lo32(v))
+}
+
+// reg op= m
+fn Asm.n_alu_m(mut self, int op, int reg, NM m) {
+    if op == ALU_MOV {
+        self.n_load(reg, m)
+        return
+    }
+    if nm_slot(m) and reg != N_ESP {
+        self.k_begin()
+        q := self.k_find(m.disp)
+        if q >= 0 {
+            self.n_rr([op * 8 + 1], q, reg)
+            return
+        }
+    }
+    self.n_rm([op * 8 + 3], reg, m)
+}
+
+// m op= reg
+fn Asm.n_alu_mr(mut self, int op, NM m, int reg) {
+    if op == ALU_MOV {
+        self.n_store(m, reg)
+    } else {
+        self.n_rm([op * 8 + 1], reg, m)
+    }
+}
+
+// d op= s
+fn Asm.n_alu(mut self, int op, int d, int s) {
+    if op == ALU_MOV {
+        self.n_mov(d, s)
+    } else {
+        self.n_rr([op * 8 + 1], s, d)
+    }
+}
+
+fn Asm.n_alui(mut self, int op, int reg, int.long v0) {
+    v := s32(v0)
+    if op == ALU_MOV {
+        self.n_movi(reg, v)
+    } else if v >= -128 and v <= 127 {
+        self.n_rr([0x83], op, reg)
+        self.b(int(v & 255))
+    } else {
+        self.n_rr([0x81], op, reg)
+        self.d32(lo32(v))
+    }
+}
+
+fn Asm.n_alui_m(mut self, int op, NM m, int.long v0) {
+    v := s32(v0)
+    if op == ALU_MOV {
+        self.n_storei(m, v)
+    } else if v >= -128 and v <= 127 {
+        self.n_rm([0x83], op, m)
+        self.b(int(v & 255))
+    } else {
+        self.n_rm([0x81], op, m)
+        self.d32(lo32(v))
+    }
+}
+
+fn Asm.n_lea(mut self, int reg, NM m) {
+    self.n_rm([0x8D], reg, m)
+}
+
+fn Asm.n_push(mut self, int r) {
+    self.b(0x50 + r)
+}
+
+fn Asm.n_pop(mut self, int r) {
+    self.b(0x58 + r)
+}
+
+fn Asm.n_push_m(mut self, NM m) {
+    self.n_rm([0xFF], 6, m)
+}
+
+fn Asm.n_pop_m(mut self, NM m) {
+    self.n_rm([0x8F], 0, m)
+}
+
+fn Asm.n_push_i(mut self, int.long v0) {
+    v := s32(v0)
+    if v >= -128 and v <= 127 {
+        self.b(0x6A)
+        self.b(int(v & 255))
+    } else {
+        self.b(0x68)
+        self.d32(lo32(v))
+    }
+}
+
+fn Asm.n_jcc(mut self, int cc, int l) {
+    self.k_jump(l)
+    self.dr_jump(DK_JCC, l, 6)
+    self.bs([0x0F, 0x80 + cc])
+    self.kjmp = true
+    self.rel32(TG_LABEL, int.long(l))
+    self.kjmp = false
+}
+
+fn Asm.n_jmp(mut self, int l) {
+    self.k_jump(l)
+    self.dr_jump(DK_JMP, l, 5)
+    self.b(0xE9)
+    self.kjmp = true
+    self.rel32(TG_LABEL, int.long(l))
+    self.kjmp = false
+    self.kdead = true
+}
+
+fn Asm.n_call(mut self, int l) {
+    self.b(0xE8)
+    self.rel32(TG_LABEL, int.long(l))
+}
+
+// a label inside one emulated instruction (the flags stay as they are)
+fn Asm.n_bind(mut self, int l) {
+    if self.dr_on {
+        self.dr_lb.add(self.pos())
+    }
+    self.kpos = -1
+    self.kdead = false
+    self.labels[l] = self.pos()
+}
+
+fn Asm.n_setcc_m(mut self, int cc, NM m) {
+    self.n_rm([0x0F, 0x90 + cc], 0, m)
+}
+
+// cc into a byte register (al cl dl bl = 0-3)
+fn Asm.n_setcc(mut self, int cc, int r8) {
+    self.n_rr([0x0F, 0x90 + cc], 0, r8)
+}
+
+fn Asm.n_cmov_m(mut self, int cc, int reg, NM m) {
+    self.n_rm([0x0F, 0x40 + cc], reg, m)
+}
+
+// shifts: k = 0 rol, 1 ror, 4 shl, 5 shr, 7 sar
+fn Asm.n_shi(mut self, int k, int reg, int n) {
+    self.n_rr([0xC1], k, reg)
+    self.b(n)
+}
+
+fn Asm.n_shi_m(mut self, int k, NM m, int n) {
+    self.n_rm([0xC1], k, m)
+    self.b(n)
+}
+
+fn Asm.n_shcl(mut self, int k, int reg) {
+    self.n_rr([0xD3], k, reg)
+}
+
+// shld d, s, n / shrd d, s, n
+fn Asm.n_shld(mut self, int d, int s, int n) {
+    self.n_rr([0x0F, 0xA4], s, d)
+    self.b(n)
+}
+
+fn Asm.n_shrd(mut self, int d, int s, int n) {
+    self.n_rr([0x0F, 0xAC], s, d)
+    self.b(n)
+}
+
+fn Asm.n_shld_cl(mut self, int d, int s) {
+    self.n_rr([0x0F, 0xA5], s, d)
+}
+
+fn Asm.n_shrd_cl(mut self, int d, int s) {
+    self.n_rr([0x0F, 0xAD], s, d)
+}
+
+fn Asm.n_pushfd(mut self) {
+    self.b(0x9C)
+}
+
+fn Asm.n_popfd(mut self) {
+    self.b(0x9D)
+}
+
+fn Asm.n_int80(mut self) {
+    self.bs([0xCD, 0x80])
+}
+
+// SSE with a memory operand: the bytes before the ModRM, then it
+fn Asm.n_x(mut self, int[] op, int x, NM m) {
+    self.n_rm(op, x, m)
+}
+
+fn Asm.n_xx(mut self, int[] op, int d, int s) {
+    self.n_rr(op, d, s)
+}
+
+// xmm (scratch) = 16 bytes of an emulated xmm register, and back
+fn Asm.n_xload(mut self, int x, NM m) {
+    self.n_x([0x0F, 0x10], x, m)
+}
+
+fn Asm.n_xstore(mut self, NM m, int x) {
+    self.n_x([0x0F, 0x11], x, m)
+}
+
+fn Asm.n_sdload(mut self, int x, NM m) {
+    q := nm_xr(m)
+    if q >= 0 {
+        // movq: the low 8 bytes, the rest 0 (as the load from memory)
+        if q != x {
+            self.n_xx([0xF3, 0x0F, 0x7E], x, q)
+        }
+        return
+    }
+    self.n_x([0xF2, 0x0F, 0x10], x, m)
+}
+
+fn Asm.n_sdstore(mut self, NM m, int x) {
+    self.n_x([0xF2, 0x0F, 0x11], x, m)
+}
+
+// unsigned edx:eax = eax * m; signed reg = reg * m
+fn Asm.n_mul_m(mut self, NM m) {
+    if nm_slot(m) {
+        self.k_begin()
+        q := self.k_find(m.disp)
+        if q >= 0 {
+            self.n_rr([0xF7], 4, q)
+            return
+        }
+    }
+    self.n_rm([0xF7], 4, m)
+}
+
+fn Asm.n_imul_m(mut self, int reg, NM m) {
+    if nm_slot(m) {
+        self.k_begin()
+        q := self.k_find(m.disp)
+        if q >= 0 {
+            self.n_rr([0x0F, 0xAF], reg, q)
+            return
+        }
+    }
+    self.n_rm([0x0F, 0xAF], reg, m)
+}
+
+fn Asm.n_imul_mi(mut self, int reg, NM m, int.long v) {
+    if nm_slot(m) {
+        self.k_begin()
+        q := self.k_find(m.disp)
+        if q >= 0 {
+            self.n_rr([0x69], reg, q)
+            self.d32(lo32(v))
+            return
+        }
+    }
+    self.n_rm([0x69], reg, m)
+    self.d32(lo32(v))
+}
+
+fn Asm.n_div(mut self, int r) {
+    self.n_rr([0xF7], 6, r)
+}
+
+// ---------- the emulated registers ----------
+
+// a 64-bit source: a register's halves, memory, a number or esp
+const S_MEM := 0
+const S_IMM := 1
+const S_ESP := 2
+
+struct Src {
+    int kind
+    NM lo
+    NM hi
+    int.long imm
+}
+
+fn src_reg(int r) -> Src {
+    if r == R_RSP {
+        return Src(kind = S_ESP)
+    }
+    return Src(kind = S_MEM, lo = g_part(r, 0), hi = g_part(r, 1))
+}
+
+fn src_mem(NM m) -> Src {
+    return Src(kind = S_MEM, lo = m, hi = nm_plus(m, 4))
+}
+
+fn src_imm(int.long v) -> Src {
+    return Src(kind = S_IMM, imm = v)
+}
+
+fn src_loc(int l, int.long imm) -> Src {
+    if l == LOC_IMM {
+        return src_imm(imm)
+    }
+    if l == R_RSP {
+        return Src(kind = S_ESP)
+    }
+    return src_mem(loc_nm(l, 0))
+}
+
+// reg op= half `part` of s
+fn Asm.n_op_src(mut self, int op, int reg, Src s, int part) {
+    if s.kind == S_IMM {
+        v := lo32(s.imm)
+        if part == 1 {
+            v = hi32(s.imm)
+        }
+        self.n_alui(op, reg, v)
+    } else if s.kind == S_ESP {
+        if part == 0 {
+            self.n_alu(op, reg, N_ESP)
+        } else {
+            self.n_alui(op, reg, 0)
+        }
+    } else if part == 0 {
+        self.n_alu_m(op, reg, s.lo)
+    } else {
+        self.n_alu_m(op, reg, s.hi)
+    }
+}
+
+// m = half `part` of s (through eax)
+fn Asm.n_store_src(mut self, NM m, Src s, int part) {
+    if s.kind == S_IMM {
+        v := lo32(s.imm)
+        if part == 1 {
+            v = hi32(s.imm)
+        }
+        self.n_storei(m, v)
+    } else if s.kind == S_ESP and part == 0 {
+        self.n_store(m, N_ESP)
+    } else if s.kind == S_ESP {
+        self.n_storei(m, 0)
+    } else {
+        // (straight from the register the half is in, if it is in one)
+        sm := s.lo
+        if part == 1 {
+            sm = s.hi
+        }
+        if nm_slot(sm) {
+            self.k_begin()
+            q := self.k_find(sm.disp)
+            if q >= 0 {
+                self.n_store(m, q)
+                return
+            }
+        }
+        self.n_op_src(ALU_MOV, N_EAX, s, part)
+        self.n_store(m, N_EAX)
+    }
+}
+
+// x86-64 register r (both halves) = s
+fn Asm.e_set(mut self, int r, Src s) {
+    if r == R_RSP {
+        if s.kind == S_ESP {
+            return
+        }
+        self.n_op_src(ALU_MOV, N_ESP, s, 0)
+        return
+    }
+    self.n_store_src(g_part(r, 0), s, 0)
+    self.n_store_src(g_part(r, 1), s, 1)
+}
+
+// register r = real register lo, with the high half hi (or 0, or the sign)
+fn Asm.e_set32(mut self, int r, int reg) {
+    if r == R_RSP {
+        self.n_mov(N_ESP, reg)
+        return
+    }
+    self.n_store(g_part(r, 0), reg)
+    self.n_storei(g_part(r, 1), 0)
+}
+
+fn Asm.e_set64(mut self, int r, int lo, int hi) {
+    if r == R_RSP {
+        self.n_mov(N_ESP, lo)
+        return
+    }
+    self.n_store(g_part(r, 0), lo)
+    self.n_store(g_part(r, 1), hi)
+}
+
+// real register = the low half of r
+fn Asm.e_get(mut self, int reg, int r) {
+    if r == R_RSP {
+        self.n_mov(reg, N_ESP)
+    } else {
+        self.n_load(reg, g_part(r, 0))
+    }
+}
+
+// An x86-64 memory operand as a real one (its registers' low halves go in
+// esi and edi; the address is 32 bits, so their high halves don't matter).
+fn Asm.e_mem(mut self, Mem m) -> NM {
+    if m.base == MB_RIP {
+        return NM(base = -1, idx = -1, scale = 1, disp = m.disp, tk = m.tk, tv = m.tv)
+    }
+    b := N_ESP
+    if m.r != R_RSP {
+        self.n_load(N_ESI, g_part(m.r, 0))
+        b = N_ESI
+    }
+    x := NM(base = b, idx = -1, scale = 1, disp = m.disp, tk = -1)
+    if m.idx >= 0 {
+        self.n_load(N_EDI, g_part(m.idx, 0))
+        x.idx = N_EDI
+        x.scale = m.scale
+    }
+    return x
+}
+
+// a copy of 64 bits (through eax)
+fn Asm.n_copy64(mut self, NM d, Src s) {
+    self.n_store_src(d, s, 0)
+    self.n_store_src(nm_plus(d, 4), s, 1)
+}
+
+// ---------- flags ----------
+
+// Register r is about to change: a flag operand that is r is copied aside.
+fn Asm.e_wr(mut self, int r) {
+    k := self.fk
+    if k == FK_CMP {
+        if self.fa == r {
+            self.n_copy64(loc_nm(LOC_SA, 0), src_reg(r))
+            self.fa = LOC_SA
+            if self.fb == r {
+                self.fb = LOC_SA
+            }
+        } else if self.fb == r {
+            self.n_copy64(loc_nm(LOC_SB, 0), src_reg(r))
+            self.fb = LOC_SB
+        }
+    } else if k == FK_HI or k == FK_ZS or k == FK_MUL or k == FK_OVB {
+        if self.fa == r {
+            self.n_copy64(loc_nm(LOC_SC, 0), src_reg(r))
+            self.fa = LOC_SC
+        }
+        if k == FK_MUL and self.fb == r {
+            self.n_copy64(loc_nm(LOC_SB, 0), src_reg(r))
+            self.fb = LOC_SB
+        }
+    }
+}
+
+// The CPU's flags are about to change: if they're what's known, keep them.
+fn Asm.e_clob(mut self) {
+    if self.fk == FK_NATIVE {
+        self.n_pushfd()
+        self.n_pop_m(nm(N_EBP, RF_FL))
+        self.fk = FK_SAVED
+    } else if self.fk == FK_HI and !self.fsaved {
+        self.n_pushfd()
+        self.n_pop_m(nm(N_EBP, RF_FL))
+        self.fsaved = true
+    }
+}
+
+fn Asm.e_flags_cmp(mut self, int a, int b, int.long imm) {
+    self.fk = FK_CMP
+    self.fa = a
+    self.fb = b
+    self.fimm = imm
+    // esp changes on its own: compares with it use a copy
+    if a == R_RSP {
+        self.n_copy64(loc_nm(LOC_SA, 0), src_reg(R_RSP))
+        self.fa = LOC_SA
+    }
+    if b == R_RSP {
+        self.n_copy64(loc_nm(LOC_SB, 0), src_reg(R_RSP))
+        self.fb = LOC_SB
+    }
+}
+
+fn Asm.e_flags(mut self, int k, int a) {
+    self.fk = k
+    self.fa = a
+    self.fsaved = false
+}
+
+// ZF = (the 64 bits at l are 0)
+// cmp x's low half with y's (in x's register if it's in one, else ecx)
+fn Asm.e_cmp_lo(mut self, Src x, Src y) {
+    if x.kind == S_MEM and nm_slot(x.lo) {
+        self.k_begin()
+        q := self.k_find(x.lo.disp)
+        if q >= 0 {
+            self.n_op_src(ALU_CMP, q, y, 0)
+            return
+        }
+    }
+    self.n_op_src(ALU_MOV, N_ECX, x, 0)
+    self.n_op_src(ALU_CMP, N_ECX, y, 0)
+}
+
+fn Asm.e_zero_test(mut self, int l) {
+    s := src_loc(l, 0)
+    self.n_op_src(ALU_MOV, N_ECX, s, 0)
+    self.n_op_src(ALU_OR, N_ECX, s, 1)
+}
+
+fn Asm.e_restore_flags(mut self) {
+    self.n_push_m(nm(N_EBP, RF_FL))
+    self.n_popfd()
+}
+
+fn swap_cc(int cc) -> int {
+    if cc == CC_A {
+        return CC_B
+    } else if cc == CC_BE {
+        return CC_AE
+    } else if cc == CC_G {
+        return CC_L
+    }
+    return CC_GE
+}
+
+// Makes the CPU's flags tell condition cc (an x86-64 one, on what's known);
+// gives back the condition to test them with.
+fn Asm.e_cond(mut self, int cc) -> int {
+    k := self.fk
+    if k == FK_NATIVE {
+        return cc
+    }
+    if k == FK_SAVED {
+        self.e_restore_flags()
+        self.fk = FK_NATIVE
+        return cc
+    }
+    if k == FK_CMP {
+        a := src_loc(self.fa, self.fimm)
+        b := src_loc(self.fb, self.fimm)
+        if cc == CC_E or cc == CC_NE {
+            if self.fb == LOC_IMM and self.fimm == 0 {
+                self.e_zero_test(self.fa)
+            } else if self.fb == LOC_IMM and hi32(self.fimm) == 0 {
+                // (lo ^ c) | hi
+                self.n_op_src(ALU_MOV, N_ECX, a, 0)
+                self.n_alui(ALU_XOR, N_ECX, lo32(self.fimm))
+                self.n_op_src(ALU_OR, N_ECX, a, 1)
+            } else {
+                self.n_op_src(ALU_MOV, N_ECX, a, 0)
+                self.n_op_src(ALU_XOR, N_ECX, b, 0)
+                self.n_op_src(ALU_MOV, N_EDX, a, 1)
+                self.n_op_src(ALU_XOR, N_EDX, b, 1)
+                self.n_alu(ALU_OR, N_ECX, N_EDX)
+            }
+            return cc
+        }
+        if (cc == CC_L or cc == CC_GE) and self.fb == LOC_IMM and self.fimm == 0 {
+            // the sign of the high half
+            self.n_op_src(ALU_MOV, N_ECX, a, 1)
+            self.n_alui(ALU_CMP, N_ECX, 0)
+            return cc
+        }
+        // a > c is a >= c + 1 (when c + 1 doesn't wrap): a's low half
+        // is compared where it is
+        cc := cc
+        c := self.fimm
+        if self.fb == LOC_IMM and ((cc == CC_A or cc == CC_BE) and c != -1 or (cc == CC_G or cc == CC_LE) and c != int.long(0x7FFFFFFFFFFFFFFF)) {
+            b = src_imm(wrap_add(c, 1))
+            if cc == CC_A {
+                cc = CC_AE
+            } else if cc == CC_BE {
+                cc = CC_B
+            } else if cc == CC_G {
+                cc = CC_GE
+            } else {
+                cc = CC_L
+            }
+        }
+        if cc == CC_B or cc == CC_AE or cc == CC_L or cc == CC_GE {
+            self.e_cmp_lo(a, b)
+            self.n_op_src(ALU_MOV, N_ECX, a, 1)
+            self.n_op_src(ALU_SBB, N_ECX, b, 1)
+            return cc
+        }
+        if cc == CC_A or cc == CC_BE or cc == CC_G or cc == CC_LE {
+            self.e_cmp_lo(b, a)
+            self.n_op_src(ALU_MOV, N_ECX, b, 1)
+            self.n_op_src(ALU_SBB, N_ECX, a, 1)
+            return swap_cc(cc)
+        }
+        if cc == CC_S or cc == CC_NS or cc == CC_O or cc == CC_NO {
+            self.n_op_src(ALU_MOV, N_ECX, a, 0)
+            self.n_op_src(ALU_SUB, N_ECX, b, 0)
+            self.n_op_src(ALU_MOV, N_ECX, a, 1)
+            self.n_op_src(ALU_SBB, N_ECX, b, 1)
+            return cc
+        }
+        self.e_bad("the parity of a 64-bit compare")
+    }
+    if k == FK_HI {
+        if cc == CC_E or cc == CC_NE {
+            self.e_clob()
+            self.e_zero_test(self.fa)
+            return cc
+        }
+        if cc == CC_B or cc == CC_AE or cc == CC_O or cc == CC_NO or cc == CC_S or cc == CC_NS or cc == CC_L or cc == CC_GE {
+            if self.fsaved {
+                self.e_restore_flags()
+                self.fsaved = false
+            }
+            return cc
+        }
+        if cc == CC_P or cc == CC_NP {
+            self.e_bad("parity after an add")
+        }
+        // two conditions: one from the flags, and Z
+        self.e_clob()
+        self.e_restore_flags()
+        part := CC_B
+        if cc == CC_A {
+            part = CC_AE
+        } else if cc == CC_LE {
+            part = CC_L
+        } else if cc == CC_G {
+            part = CC_GE
+        }
+        self.n_setcc(part, N_EAX)
+        self.e_zero_test(self.fa)
+        if cc == CC_BE or cc == CC_LE {
+            self.n_setcc(CC_E, N_ECX)
+            self.bs([0x08, 0xC8])
+        } else {
+            self.n_setcc(CC_NE, N_ECX)
+            self.bs([0x20, 0xC8])
+        }
+        return CC_NE
+    }
+    if k == FK_MUL or k == FK_OVB {
+        if cc == CC_O or cc == CC_NO or cc == CC_B or cc == CC_AE {
+            if k == FK_MUL {
+                if self.fb != LOC_SB {
+                    self.n_copy64(loc_nm(LOC_SB, 0), src_loc(self.fb, self.fimm))
+                    self.fb = LOC_SB
+                }
+                self.n_call(self.e_helper(H_SMUL))
+                self.fk = FK_OVB
+            }
+            self.n_rm([0x80], 7, nm(N_EBP, RF_OV))
+            self.b(0)
+            if cc == CC_O or cc == CC_B {
+                return CC_NE
+            }
+            return CC_E
+        }
+    }
+    if k == FK_ZS or k == FK_MUL or k == FK_OVB {
+        if cc == CC_E or cc == CC_NE {
+            self.e_zero_test(self.fa)
+            return cc
+        }
+        if cc == CC_S or cc == CC_NS {
+            self.n_op_src(ALU_MOV, N_ECX, src_loc(self.fa, 0), 1)
+            self.n_alui(ALU_CMP, N_ECX, 0)
+            return cc
+        }
+        self.e_bad("condition {cc} after a shift or multiply")
+    }
+    self.e_bad("a condition ({cc}) on flags that aren't known here (at {self.pos()})")
+    return cc
+}
+
+// ---------- helper routines ----------
+
+fn Asm.e_helper(mut self, int k) -> int {
+    while self.helpers.len <= k {
+        self.helpers.add(-1)
+    }
+    if self.helpers[k] < 0 {
+        self.helpers[k] = self.label()
+    }
+    return self.helpers[k]
+}
+
+fn sl(int off) -> NM {
+    return nm(N_EBP, off)
+}
+
+// x86 #DE, as a 64-bit divide would raise it
+fn Asm.n_trap_div(mut self) {
+    self.n_alu(ALU_XOR, N_ECX, N_ECX)
+    self.n_div(N_ECX)
+}
+
+// not [m] ... 64 bits, then +1
+fn Asm.n_neg64_m(mut self, NM m) {
+    self.n_rm([0xF7], 2, m)
+    self.n_rm([0xF7], 2, nm_plus(m, 4))
+    self.n_alui_m(ALU_ADD, m, 1)
+    self.n_alui_m(ALU_ADC, nm_plus(m, 4), 0)
+}
+
+fn Asm.n_neg128_m(mut self, NM lo, NM hi) {
+    for m in [lo, nm_plus(lo, 4), hi, nm_plus(hi, 4)] {
+        self.n_rm([0xF7], 2, m)
+    }
+    self.n_alui_m(ALU_ADD, lo, 1)
+    self.n_alui_m(ALU_ADC, nm_plus(lo, 4), 0)
+    self.n_alui_m(ALU_ADC, hi, 0)
+    self.n_alui_m(ALU_ADC, nm_plus(hi, 4), 0)
+}
+
+// Windows: the address to give Windows for a function (label l) it calls
+// back with one argument (a thread's, a fiber's start, an exception or
+// Ctrl+C handler). 32-bit: a native stdcall thunk (emitted by e_helpers)
+// that makes a register block of its own on the stack, puts the argument
+// in rcx and calls l the x86-64 way; rax comes back in eax.
+fn Asm.win_callback(mut self, int l) -> int {
+    if !self.m32 and !self.arm64 {
+        return l
+    }
+    for k, x in self.cb_to {
+        if x == l {
+            return self.cb_from[k]
+        }
+    }
+    t := self.label()
+    self.cb_from.add(t)
+    self.cb_to.add(l)
+    return t
+}
+
+// where a callback thunk keeps the esp it came with (past RF_T2)
+const RF_CBSP := 376
+
+fn Asm.e_callback_thunk(mut self, int t, int l) {
+    self.n_bind(t)
+    for r in [N_EBP, N_EBX, N_ESI, N_EDI] {
+        self.n_push(r)
+    }
+    self.n_load(N_EAX, nm(N_ESP, 20))
+    self.n_mov(N_ESI, N_ESP)
+    self.n_alui(ALU_SUB, N_ESP, RF_BYTES)
+    self.n_alui(ALU_AND, N_ESP, -16)
+    self.n_lea(N_EBP, nm(N_ESP, RF_BIAS))
+    self.n_store(sl(RF_CBSP), N_ESI)
+    self.n_store(g_part(R_RCX, 0), N_EAX)
+    self.n_storei(g_part(R_RCX, 1), 0)
+    // shadow space, then the call (8 bytes pushed)
+    self.n_alui(ALU_SUB, N_ESP, 32)
+    self.fk = FK_NONE
+    self.e_call(l)
+    self.n_load(N_EAX, g_part(R_RAX, 0))
+    self.n_load(N_ESP, sl(RF_CBSP))
+    for r in [N_EDI, N_ESI, N_EBX, N_EBP] {
+        self.n_pop(r)
+    }
+    self.bs([0xC2, 4, 0])
+    self.fk = FK_NONE
+}
+
+// The helpers that were used, after everything else (one can use another).
+fn Asm.e_helpers(mut self) {
+    for k, t in self.cb_from {
+        if self.labels[t] < 0 {
+            self.e_callback_thunk(t, self.cb_to[k])
+        }
+    }
+    more := true
+    while more {
+        more = false
+        for k in 0..self.helpers.len {
+            l := self.helpers[k]
+            if l >= 0 and self.labels[l] < 0 {
+                more = true
+                self.n_bind(l)
+                if k == H_UMUL {
+                    self.h_umul()
+                } else if k == H_SMUL {
+                    self.h_smul()
+                } else if k == H_UDIV {
+                    self.h_udiv()
+                } else if k == H_SDIV {
+                    self.h_sdiv()
+                }
+            }
+        }
+    }
+}
+
+// T1:T0 = SA * SB (unsigned 128); RF_OV = T1 != 0
+fn Asm.h_umul(mut self) {
+    sa := sl(RF_SA)
+    sb := sl(RF_SB)
+    self.n_load(N_EAX, sa)
+    self.n_mul_m(sb)
+    self.n_store(sl(RF_T0), N_EAX)
+    self.n_mov(N_ECX, N_EDX)
+    self.n_alu(ALU_XOR, N_EBX, N_EBX)
+    self.n_alu(ALU_XOR, N_ESI, N_ESI)
+    self.n_load(N_EAX, sa)
+    self.n_mul_m(nm_plus(sb, 4))
+    self.n_alu(ALU_ADD, N_ECX, N_EAX)
+    self.n_alu(ALU_ADC, N_EBX, N_EDX)
+    self.n_alui(ALU_ADC, N_ESI, 0)
+    self.n_load(N_EAX, nm_plus(sa, 4))
+    self.n_mul_m(sb)
+    self.n_alu(ALU_ADD, N_ECX, N_EAX)
+    self.n_alu(ALU_ADC, N_EBX, N_EDX)
+    self.n_alui(ALU_ADC, N_ESI, 0)
+    self.n_load(N_EAX, nm_plus(sa, 4))
+    self.n_mul_m(nm_plus(sb, 4))
+    self.n_alu(ALU_ADD, N_EBX, N_EAX)
+    self.n_alu(ALU_ADC, N_ESI, N_EDX)
+    self.n_store(sl(RF_T0 + 4), N_ECX)
+    self.n_store(sl(RF_T1), N_EBX)
+    self.n_store(sl(RF_T1 + 4), N_ESI)
+    self.n_mov(N_EAX, N_EBX)
+    self.n_alu(ALU_OR, N_EAX, N_ESI)
+    self.n_setcc_m(CC_NE, sl(RF_OV))
+    self.b(0xC3)
+}
+
+// the same, signed; RF_OV = the product doesn't fit 64 bits
+fn Asm.h_smul(mut self) {
+    self.h_umul_call()
+    for pair in [[RF_SA, RF_SB], [RF_SB, RF_SA]] {
+        skip := self.label()
+        self.n_alui_m(ALU_CMP, sl(pair[0] + 4), 0)
+        self.n_jcc(CC_GE, skip)
+        self.n_load(N_EAX, sl(pair[1]))
+        self.n_alu_mr(ALU_SUB, sl(RF_T1), N_EAX)
+        self.n_load(N_EAX, sl(pair[1] + 4))
+        self.n_alu_mr(ALU_SBB, sl(RF_T1 + 4), N_EAX)
+        self.n_bind(skip)
+    }
+    // fits: T1 is T0's sign, both halves
+    self.n_load(N_EAX, sl(RF_T0 + 4))
+    self.n_shi(7, N_EAX, 31)
+    self.n_mov(N_EDX, N_EAX)
+    self.n_alu_m(ALU_XOR, N_EAX, sl(RF_T1))
+    self.n_alu_m(ALU_XOR, N_EDX, sl(RF_T1 + 4))
+    self.n_alu(ALU_OR, N_EAX, N_EDX)
+    self.n_setcc_m(CC_NE, sl(RF_OV))
+    self.b(0xC3)
+}
+
+fn Asm.h_umul_call(mut self) {
+    self.n_call(self.e_helper(H_UMUL))
+}
+
+// T0 = T1:T0 / SB, T1 = the remainder (unsigned); #DE on 0 or overflow
+fn Asm.h_udiv(mut self) {
+    trap := self.label()
+    slow := self.label()
+    sb := sl(RF_SB)
+    t0 := sl(RF_T0)
+    t1 := sl(RF_T1)
+    self.n_load(N_EAX, sb)
+    self.n_alu_m(ALU_OR, N_EAX, nm_plus(sb, 4))
+    self.n_jcc(CC_E, trap)
+    // the quotient must fit: T1 < SB
+    self.n_load(N_EAX, t1)
+    self.n_alu_m(ALU_CMP, N_EAX, sb)
+    self.n_load(N_EAX, nm_plus(t1, 4))
+    self.n_alu_m(ALU_SBB, N_EAX, nm_plus(sb, 4))
+    self.n_jcc(CC_AE, trap)
+    // a divisor under 2^32: two divides (T1 < SB, so T1 is under 2^32 too)
+    self.n_alui_m(ALU_CMP, nm_plus(sb, 4), 0)
+    self.n_jcc(CC_NE, slow)
+    self.n_load(N_ECX, sb)
+    self.n_load(N_EDX, t1)
+    self.n_load(N_EAX, nm_plus(t0, 4))
+    self.n_div(N_ECX)
+    self.n_mov(N_EBX, N_EAX)
+    self.n_load(N_EAX, t0)
+    self.n_div(N_ECX)
+    self.n_store(t0, N_EAX)
+    self.n_store(nm_plus(t0, 4), N_EBX)
+    self.n_store(t1, N_EDX)
+    self.n_storei(nm_plus(t1, 4), 0)
+    self.b(0xC3)
+    // a bit at a time: eax edx = the quotient so far, esi edi the rest
+    self.n_bind(slow)
+    self.n_load(N_EAX, t0)
+    self.n_load(N_EDX, nm_plus(t0, 4))
+    self.n_load(N_ESI, t1)
+    self.n_load(N_EDI, nm_plus(t1, 4))
+    self.n_movi(N_ECX, 64)
+    top := self.label()
+    sub := self.label()
+    next := self.label()
+    self.n_bind(top)
+    self.n_alu(ALU_ADD, N_EAX, N_EAX)
+    self.n_alu(ALU_ADC, N_EDX, N_EDX)
+    self.n_alu(ALU_ADC, N_ESI, N_ESI)
+    self.n_alu(ALU_ADC, N_EDI, N_EDI)
+    self.n_jcc(CC_B, sub)
+    self.n_alu_m(ALU_CMP, N_ESI, sb)
+    self.n_mov(N_EBX, N_EDI)
+    self.n_alu_m(ALU_SBB, N_EBX, nm_plus(sb, 4))
+    self.n_jcc(CC_B, next)
+    self.n_bind(sub)
+    self.n_alu_m(ALU_SUB, N_ESI, sb)
+    self.n_alu_m(ALU_SBB, N_EDI, nm_plus(sb, 4))
+    self.n_alui(ALU_OR, N_EAX, 1)
+    self.n_bind(next)
+    self.n_alui(ALU_SUB, N_ECX, 1)
+    self.n_jcc(CC_NE, top)
+    self.n_store(t0, N_EAX)
+    self.n_store(nm_plus(t0, 4), N_EDX)
+    self.n_store(t1, N_ESI)
+    self.n_store(nm_plus(t1, 4), N_EDI)
+    self.b(0xC3)
+    self.n_bind(trap)
+    self.n_trap_div()
+}
+
+// the same, signed (the remainder has the dividend's sign)
+fn Asm.h_sdiv(mut self) {
+    trap := self.label()
+    t0 := sl(RF_T0)
+    t1 := sl(RF_T1)
+    sb := sl(RF_SB)
+    sg := sl(RF_SG)
+    self.n_rm([0xC6], 0, sg)
+    self.b(0)
+    pos_n := self.label()
+    self.n_alui_m(ALU_CMP, nm_plus(t1, 4), 0)
+    self.n_jcc(CC_GE, pos_n)
+    self.n_neg128_m(t0, t1)
+    self.n_rm([0xC6], 0, sg)
+    self.b(3)
+    self.n_bind(pos_n)
+    pos_d := self.label()
+    self.n_alui_m(ALU_CMP, nm_plus(sb, 4), 0)
+    self.n_jcc(CC_GE, pos_d)
+    self.n_neg64_m(sb)
+    self.n_rm([0x80], 6, sg)
+    self.b(1)
+    self.n_bind(pos_d)
+    self.n_call(self.e_helper(H_UDIV))
+    negq := self.label()
+    fixr := self.label()
+    self.n_rm([0xF6], 0, sg)
+    self.b(1)
+    self.n_jcc(CC_NE, negq)
+    // a positive quotient: at most 2^63 - 1
+    self.n_alui_m(ALU_CMP, nm_plus(t0, 4), 0)
+    self.n_jcc(CC_L, trap)
+    self.n_jmp(fixr)
+    self.n_bind(negq)
+    // a negative one: at most 2^63
+    ok := self.label()
+    self.n_load(N_EAX, nm_plus(t0, 4))
+    self.n_alui(ALU_CMP, N_EAX, 0x80000000)
+    self.n_jcc(CC_B, ok)
+    self.n_jcc(CC_A, trap)
+    self.n_alui_m(ALU_CMP, t0, 0)
+    self.n_jcc(CC_NE, trap)
+    self.n_bind(ok)
+    self.n_neg64_m(t0)
+    self.n_bind(fixr)
+    done := self.label()
+    self.n_rm([0xF6], 0, sg)
+    self.b(2)
+    self.n_jcc(CC_E, done)
+    self.n_neg64_m(t1)
+    self.n_bind(done)
+    self.b(0xC3)
+    self.n_bind(trap)
+    self.n_trap_div()
+}
+
+// ---------- moves ----------
+
+fn Asm.e_mov(mut self, int dst, int src) {
+    if dst == src {
+        return
+    }
+    self.e_wr(dst)
+    if dst == R_RSP or src == R_RSP {
+        self.e_set(dst, src_reg(src))
+        return
+    }
+    lo := self.k_pick(g_part(src, 0).disp, true, [])
+    self.n_load(lo, g_part(src, 0))
+    self.n_store(g_part(dst, 0), lo)
+    hi := self.k_pick(g_part(src, 1).disp, true, [lo])
+    self.n_load(hi, g_part(src, 1))
+    self.n_store(g_part(dst, 1), hi)
+}
+
+fn Asm.e_mov32(mut self, int dst, int src) {
+    self.e_wr(dst)
+    self.e_get(N_EAX, src)
+    self.e_set32(dst, N_EAX)
+}
+
+fn Asm.e_load(mut self, int dst, Mem m) {
+    self.e_wr(dst)
+    x := self.e_mem(m)
+    if dst == R_RSP {
+        self.n_load(N_ESP, x)
+        return
+    }
+    lo := self.k_pick(K_NONE, false, [])
+    self.n_load(lo, x)
+    hi := self.k_pick(K_NONE, false, [lo])
+    self.n_load(hi, nm_plus(x, 4))
+    self.e_set64(dst, lo, hi)
+}
+
+fn Asm.e_load32(mut self, int dst, Mem m) {
+    self.e_wr(dst)
+    x := self.e_mem(m)
+    r := self.k_pick(K_NONE, false, [])
+    self.n_load(r, x)
+    self.e_set32(dst, r)
+}
+
+fn Asm.e_load_zx(mut self, int dst, Mem m, int op) {
+    self.e_wr(dst)
+    x := self.e_mem(m)
+    r := self.k_pick(K_NONE, false, [])
+    self.n_rm([0x0F, op], r, x)
+    self.e_set32(dst, r)
+}
+
+fn Asm.e_store(mut self, Mem m, int src, int width) {
+    // the value first (eax edx), then the address (esi edi)
+    if src == R_RSP {
+        x := self.e_mem(m)
+        self.n_store(x, N_ESP)
+        if width == 8 {
+            self.n_storei(nm_plus(x, 4), 0)
+        }
+        return
+    }
+    if width == 1 or width == 2 {
+        // (eax..ebx: each has a byte form)
+        v := self.k_pick(g_part(src, 0).disp, false, [])
+        self.n_load(v, g_part(src, 0))
+        x := self.e_mem(m)
+        if width == 1 {
+            self.n_rm([0x88], v, x)
+        } else {
+            self.n_rm([0x66, 0x89], v, x)
+        }
+        return
+    }
+    lo := self.k_pick(g_part(src, 0).disp, false, [])
+    self.n_load(lo, g_part(src, 0))
+    hi := N_EDX
+    if width == 8 {
+        hi = self.k_pick(g_part(src, 1).disp, false, [lo])
+        self.n_load(hi, g_part(src, 1))
+    }
+    x := self.e_mem(m)
+    self.n_store(x, lo)
+    if width == 8 {
+        self.n_store(nm_plus(x, 4), hi)
+    }
+}
+
+fn Asm.e_store_imm(mut self, Mem m, int imm, int width) {
+    x := self.e_mem(m)
+    if width == 1 {
+        self.n_rm([0xC6], 0, x)
+        self.b(imm & 255)
+        return
+    }
+    self.n_storei(x, int.long(imm))
+    if width == 8 {
+        if imm < 0 {
+            self.n_storei(nm_plus(x, 4), -1)
+        } else {
+            self.n_storei(nm_plus(x, 4), 0)
+        }
+    }
+}
+
+fn Asm.e_movi(mut self, int dst, int.long imm) {
+    self.e_wr(dst)
+    if dst == R_RSP {
+        self.n_movi(N_ESP, imm)
+        return
+    }
+    self.n_storei(g_part(dst, 0), lo32(imm))
+    self.n_storei(g_part(dst, 1), hi32(imm))
+}
+
+// dst = the address (64 bits: lea also does arithmetic)
+fn Asm.e_lea(mut self, int dst, Mem m) {
+    self.e_wr(dst)
+    if m.base == MB_RIP {
+        // an address in the image
+        x := NM(base = -1, idx = -1, scale = 1, disp = m.disp, tk = m.tk, tv = m.tv)
+        self.n_lea(N_EAX, x)
+        self.e_set32(dst, N_EAX)
+        return
+    }
+    if m.r == R_RSP and m.idx < 0 {
+        self.n_lea(N_EAX, nm(N_ESP, m.disp))
+        self.e_set32(dst, N_EAX)
+        return
+    }
+    if m.idx == dst and m.scale == 1 and m.r != dst and m.r != R_RSP {
+        // (dst = x + dst: added into dst's own registers, so x's stay as
+        // they are)
+        x := m
+        x.r = m.idx
+        x.idx = m.r
+        self.e_lea(dst, x)
+        return
+    }
+    self.e_clob()
+    int[] used := []
+    a := N_EAX
+    d := N_EDX
+    if m.r == R_RSP {
+        a = self.k_pick(K_NONE, true, used)
+        used.add(a)
+        self.n_mov(a, N_ESP)
+        d = self.k_pick(K_NONE, true, used)
+        used.add(d)
+        self.n_movi(d, 0)
+    } else {
+        a = self.k_pick(g_part(m.r, 0).disp, true, used)
+        used.add(a)
+        self.n_load(a, g_part(m.r, 0))
+        d = self.k_pick(g_part(m.r, 1).disp, true, used)
+        used.add(d)
+        self.n_load(d, g_part(m.r, 1))
+    }
+    if m.idx >= 0 {
+        c := self.k_pick(g_part(m.idx, 0).disp, true, used)
+        used.add(c)
+        self.n_load(c, g_part(m.idx, 0))
+        b := self.k_pick(g_part(m.idx, 1).disp, true, used)
+        self.n_load(b, g_part(m.idx, 1))
+        sh := n_ss(m.scale)
+        if sh > 0 {
+            self.n_shld(b, c, sh)
+            self.n_shi(4, c, sh)
+        }
+        self.n_alu(ALU_ADD, a, c)
+        self.n_alu(ALU_ADC, d, b)
+    }
+    if m.disp != 0 {
+        self.n_alui(ALU_ADD, a, int.long(m.disp))
+        if m.disp < 0 {
+            self.n_alui(ALU_ADC, d, -1)
+        } else {
+            self.n_alui(ALU_ADC, d, 0)
+        }
+    }
+    self.e_set64(dst, a, d)
+}
+
+// sign-extend the low w bytes of src (w = 2 or 4)
+fn Asm.e_movsx(mut self, int dst, int src, int w) {
+    self.e_wr(dst)
+    if w == 2 {
+        self.n_rm([0x0F, 0xBF], N_EAX, g_part(src, 0))
+    } else {
+        self.n_load(N_EAX, g_part(src, 0))
+    }
+    self.b(0x99)
+    self.e_set64(dst, N_EAX, N_EDX)
+}
+
+fn Asm.e_movsxd_m(mut self, int dst, Mem m) {
+    self.e_wr(dst)
+    x := self.e_mem(m)
+    self.n_load(N_EAX, x)
+    self.b(0x99)
+    self.e_set64(dst, N_EAX, N_EDX)
+}
+
+fn Asm.e_movzx(mut self, int dst, int src, int op) {
+    self.e_wr(dst)
+    // from the register src is in, if it is in one
+    q := -1
+    if src != R_RSP {
+        self.k_begin()
+        q = self.k_find(g_part(src, 0).disp)
+    }
+    if q >= 0 and (op == 0xB7 or q <= N_EBX) {
+        self.n_rr([0x0F, op], N_EAX, q)
+    } else if q >= 0 {
+        self.n_mov(N_EAX, q)
+        self.n_rr([0x0F, op], N_EAX, N_EAX)
+    } else {
+        self.n_rm([0x0F, op], N_EAX, g_part(src, 0))
+    }
+    self.e_set32(dst, N_EAX)
+}
+
+// ---------- arithmetic ----------
+
+// dst (lo, hi) op= s, 64 bits; leaves the flags of the high half's op
+fn Asm.e_alu64(mut self, int op, NM lo, NM hi, Src s) {
+    lop := op
+    hop := op
+    if op == ALU_ADD {
+        hop = ALU_ADC
+    } else if op == ALU_SUB {
+        hop = ALU_SBB
+    }
+    if nm_slot(lo) {
+        // a register: worked out in real registers, then stored (the
+        // flags are the high half's op's: the stores don't change them)
+        wide := !(s.kind == S_MEM and !nm_slot(s.lo))
+        rl := self.k_pick_mod(lo.disp, wide, [])
+        self.n_load(rl, lo)
+        rh := self.k_pick_mod(hi.disp, wide, [rl])
+        self.n_load(rh, hi)
+        if s.kind == S_IMM {
+            self.n_alui(lop, rl, lo32(s.imm))
+            self.n_alui(hop, rh, hi32(s.imm))
+        } else {
+            self.n_op_src(lop, rl, s, 0)
+            self.n_op_src(hop, rh, s, 1)
+        }
+        self.n_store(lo, rl)
+        self.n_store(hi, rh)
+        return
+    }
+    if s.kind == S_IMM {
+        self.n_alui_m(lop, lo, lo32(s.imm))
+        self.n_alui_m(hop, hi, hi32(s.imm))
+        return
+    }
+    self.n_op_src(ALU_MOV, N_EAX, s, 0)
+    if s.kind == S_MEM {
+        self.n_op_src(ALU_MOV, N_EDX, s, 1)
+    } else {
+        self.n_movi(N_EDX, 0)
+    }
+    self.n_alu_mr(lop, lo, N_EAX)
+    self.n_alu_mr(hop, hi, N_EDX)
+}
+
+// the flags an op leaves on a result at l
+fn Asm.e_alu_flags(mut self, int op, int l) {
+    if op == ALU_ADD or op == ALU_SUB {
+        self.e_flags(FK_HI, l)
+    } else {
+        self.e_flags_cmp(l, LOC_IMM, 0)
+    }
+}
+
+// register d op= s
+fn Asm.e_alu_r(mut self, int op, int d, Src s, int s_loc, int.long imm) {
+    if op == ALU_CMP {
+        if s.kind == S_MEM and s_loc < 0 {
+            self.n_copy64(loc_nm(LOC_SB, 0), s)
+            self.e_flags_cmp(d, LOC_SB, 0)
+        } else {
+            self.e_flags_cmp(d, s_loc, imm)
+        }
+        return
+    }
+    if d == R_RSP {
+        self.fk = FK_NONE
+        self.n_op_src(op, N_ESP, s, 0)
+        return
+    }
+    self.fk = FK_NONE
+    if (op == ALU_XOR or op == ALU_SUB) and s.kind == S_MEM and s_loc == d {
+        self.n_alu(ALU_XOR, N_EAX, N_EAX)
+        self.n_store(g_part(d, 0), N_EAX)
+        self.n_store(g_part(d, 1), N_EAX)
+        self.e_flags_cmp(d, LOC_IMM, 0)
+        return
+    }
+    self.e_alu64(op, g_part(d, 0), g_part(d, 1), s)
+    self.e_alu_flags(op, d)
+}
+
+fn Asm.e_alu(mut self, int op, int dst, int src) {
+    self.e_alu_r(op, dst, src_reg(src), src, 0)
+}
+
+fn Asm.e_alui(mut self, int op, int dst, int imm) {
+    self.e_alu_r(op, dst, src_imm(int.long(imm)), LOC_IMM, int.long(imm))
+}
+
+fn Asm.e_alu_m(mut self, int op, int dst, Mem m) {
+    x := self.e_mem(m)
+    self.e_alu_r(op, dst, src_mem(x), -1, 0)
+}
+
+// memory op= s
+fn Asm.e_alu_mem(mut self, int op, Mem m, Src s, int s_loc, int.long imm) {
+    if op == ALU_CMP {
+        x := self.e_mem(m)
+        self.n_copy64(loc_nm(LOC_SA, 0), src_mem(x))
+        self.e_flags_cmp(LOC_SA, s_loc, imm)
+        return
+    }
+    self.fk = FK_NONE
+    x := self.e_mem(m)
+    self.e_alu64_sc(op, x, s)
+    self.e_alu_flags(op, LOC_SC)
+}
+
+// x op= s, worked out in registers (eax..ebx: esi and edi may hold x's
+// address); the result also goes to SC, for its Z and S (a store nothing
+// reads is dropped). The flags are the high half's op's.
+fn Asm.e_alu64_sc(mut self, int op, NM x, Src s) {
+    lop := op
+    hop := op
+    if op == ALU_ADD {
+        hop = ALU_ADC
+    } else if op == ALU_SUB {
+        hop = ALU_SBB
+    }
+    rl := self.k_pick(K_NONE, false, [])
+    self.n_load(rl, x)
+    rh := self.k_pick(K_NONE, false, [rl])
+    self.n_load(rh, nm_plus(x, 4))
+    if s.kind == S_IMM {
+        self.n_alui(lop, rl, lo32(s.imm))
+        self.n_alui(hop, rh, hi32(s.imm))
+    } else {
+        self.n_op_src(lop, rl, s, 0)
+        self.n_op_src(hop, rh, s, 1)
+    }
+    self.n_store(x, rl)
+    self.n_store(nm_plus(x, 4), rh)
+    self.n_store(sl(RF_SC), rl)
+    self.n_store(sl(RF_SC + 4), rh)
+}
+
+// 32-bit ops: the CPU's own flags, and the high half becomes 0
+fn Asm.e_alu32_src(mut self, int op, int dst, Src s) {
+    self.fk = FK_NONE
+    if op == ALU_XOR and s.kind == S_MEM and s.lo.disp == g_part(dst, 0).disp and s.lo.base == N_EBP {
+        self.n_alu(ALU_XOR, N_EAX, N_EAX)
+        self.e_set32(dst, N_EAX)
+        self.fk = FK_NATIVE
+        return
+    }
+    r := N_EAX
+    if dst != R_RSP {
+        r = self.k_pick_mod(g_part(dst, 0).disp, !(s.kind == S_MEM and !nm_slot(s.lo)), [])
+    }
+    self.e_get(r, dst)
+    self.n_op_src(op, r, s, 0)
+    if op != ALU_CMP {
+        self.e_set32(dst, r)
+    }
+    self.fk = FK_NATIVE
+}
+
+fn Asm.e_test(mut self, int a, int b) {
+    if a == b {
+        self.e_flags_cmp(a, LOC_IMM, 0)
+        return
+    }
+    self.fk = FK_NONE
+    for part in [0, 1] {
+        self.n_op_src(ALU_MOV, N_EAX, src_reg(a), part)
+        self.n_op_src(ALU_AND, N_EAX, src_reg(b), part)
+        self.n_store(sl(RF_SA + 4 * part), N_EAX)
+    }
+    self.e_flags_cmp(LOC_SA, LOC_IMM, 0)
+}
+
+fn Asm.e_test32(mut self, int a, int b) {
+    self.e_get(N_EAX, a)
+    self.e_get(N_ECX, b)
+    self.n_rr([0x85], N_ECX, N_EAX)
+    self.fk = FK_NATIVE
+}
+
+fn Asm.e_test_i(mut self, int r, int imm) {
+    if imm >= 0 and r != R_RSP {
+        // the low half where it's in a register already
+        self.k_begin()
+        q := self.k_find(g_part(r, 0).disp)
+        if q >= 0 {
+            self.n_rr([0xF7], 0, q)
+            self.d32(int.long(imm))
+            self.fk = FK_NATIVE
+            return
+        }
+    }
+    if imm >= 0 and imm <= 255 {
+        self.n_rm([0xF6], 0, g_part(r, 0))
+        self.b(imm)
+        self.fk = FK_NATIVE
+    } else if imm >= 0 {
+        self.n_rm([0xF7], 0, g_part(r, 0))
+        self.d32(int.long(imm))
+        self.fk = FK_NATIVE
+    } else {
+        self.fk = FK_NONE
+        self.n_load(N_EAX, g_part(r, 0))
+        self.n_alui(ALU_AND, N_EAX, int.long(imm))
+        self.n_store(sl(RF_SA), N_EAX)
+        self.n_load(N_EAX, g_part(r, 1))
+        self.n_store(sl(RF_SA + 4), N_EAX)
+        self.e_flags_cmp(LOC_SA, LOC_IMM, 0)
+    }
+}
+
+// dst = a * b (the low 64 bits); a = SA, b = s (a register or a number)
+fn Asm.e_imul_into(mut self, int dst, Src b, int b_loc, int.long imm) {
+    sa := sl(RF_SA)
+    self.n_op_src(ALU_MOV, N_EAX, b, 0)
+    self.n_mul_m(sa)
+    self.n_mov(N_ECX, N_EAX)
+    self.n_mov(N_EBX, N_EDX)
+    if b.kind == S_IMM {
+        if hi32(b.imm) != 0 {
+            self.n_imul_mi(N_EAX, sa, hi32(b.imm))
+            self.n_alu(ALU_ADD, N_EBX, N_EAX)
+        }
+        if lo32(b.imm) != 0 {
+            self.n_imul_mi(N_EAX, nm_plus(sa, 4), lo32(b.imm))
+            self.n_alu(ALU_ADD, N_EBX, N_EAX)
+        }
+    } else {
+        self.n_load(N_EAX, sa)
+        self.n_imul_m(N_EAX, b.hi)
+        self.n_alu(ALU_ADD, N_EBX, N_EAX)
+        self.n_load(N_EAX, nm_plus(sa, 4))
+        self.n_imul_m(N_EAX, b.lo)
+        self.n_alu(ALU_ADD, N_EBX, N_EAX)
+    }
+    self.e_set64(dst, N_ECX, N_EBX)
+    self.fk = FK_MUL
+    self.fa = dst
+    self.fb = b_loc
+    self.fimm = imm
+}
+
+// sa = register r's 64 bits, through esi and edi (the multiply itself
+// uses eax ecx edx ebx; they keep sa's halves for it)
+fn Asm.e_mul_copy(mut self, int r) {
+    if r == R_RSP {
+        self.n_copy64(sl(RF_SA), src_reg(r))
+        return
+    }
+    int[] busy := [N_EAX, N_ECX, N_EDX, N_EBX]
+    lo := self.k_pick(g_part(r, 0).disp, true, busy)
+    self.n_load(lo, g_part(r, 0))
+    self.n_store(sl(RF_SA), lo)
+    busy.add(lo)
+    hi := self.k_pick(g_part(r, 1).disp, true, busy)
+    self.n_load(hi, g_part(r, 1))
+    self.n_store(sl(RF_SA + 4), hi)
+}
+
+fn Asm.e_imul(mut self, int dst, int src) {
+    self.fk = FK_NONE
+    self.e_mul_copy(dst)
+    b := src_reg(src)
+    b_loc := src
+    if src == dst {
+        b = src_mem(sl(RF_SA))
+        b_loc = LOC_SA
+    }
+    self.e_imul_into(dst, b, b_loc, 0)
+}
+
+fn Asm.e_imul_i(mut self, int dst, int src, int imm) {
+    self.fk = FK_NONE
+    self.e_mul_copy(src)
+    self.e_imul_into(dst, src_imm(int.long(imm)), LOC_IMM, int.long(imm))
+}
+
+// rdx:rax = rax * r, 128 bits (signed or not)
+fn Asm.e_mul128(mut self, int r, bool signed) {
+    self.fk = FK_NONE
+    if r != R_RSP {
+        self.e_mul128_inline(r, signed)
+        return
+    }
+    self.n_copy64(sl(RF_SA), src_reg(R_RAX))
+    self.n_copy64(sl(RF_SB), src_reg(r))
+    if signed {
+        self.n_call(self.e_helper(H_SMUL))
+    } else {
+        self.n_call(self.e_helper(H_UMUL))
+    }
+    self.n_copy64(g_part(R_RAX, 0), src_mem(sl(RF_T0)))
+    self.n_copy64(g_part(R_RDX, 0), src_mem(sl(RF_T1)))
+    self.fk = FK_OVB
+    self.fa = R_RAX
+}
+
+// The same in registers: the four 32x32 products added up in edi ecx ebx
+// esi (low to high); signed: the high half less b when a < 0 and a when
+// b < 0. RF_OV: it doesn't fit 64 bits (unsigned: the high half isn't 0;
+// signed: it isn't the low half's sign). Nothing is written before the
+// end, so r may be rax or rdx.
+fn Asm.e_mul128_inline(mut self, int r, bool signed) {
+    a0 := g_part(R_RAX, 0)
+    a1 := g_part(R_RAX, 1)
+    b0 := g_part(r, 0)
+    b1 := g_part(r, 1)
+    self.n_load(N_EAX, a0)
+    self.n_mul_m(b0)
+    self.n_mov(N_EDI, N_EAX)
+    self.n_mov(N_ECX, N_EDX)
+    self.n_alu(ALU_XOR, N_EBX, N_EBX)
+    self.n_alu(ALU_XOR, N_ESI, N_ESI)
+    for pair in [[0, 1], [1, 0]] {
+        self.n_load(N_EAX, g_part(R_RAX, pair[0]))
+        self.n_mul_m(g_part(r, pair[1]))
+        self.n_alu(ALU_ADD, N_ECX, N_EAX)
+        self.n_alu(ALU_ADC, N_EBX, N_EDX)
+        self.n_alui(ALU_ADC, N_ESI, 0)
+    }
+    self.n_load(N_EAX, a1)
+    self.n_mul_m(b1)
+    self.n_alu(ALU_ADD, N_EBX, N_EAX)
+    self.n_alu(ALU_ADC, N_ESI, N_EDX)
+    if signed {
+        for q in [[1, 0], [0, 1]] {
+            // (the sign of one, as a mask, picks the other)
+            sgn := g_part(R_RAX, 1)
+            lo := b0
+            hi := b1
+            if q[0] == 0 {
+                sgn = b1
+                lo = a0
+                hi = a1
+            }
+            self.n_load(N_EAX, sgn)
+            self.n_shi(7, N_EAX, 31)
+            self.n_mov(N_EDX, N_EAX)
+            self.n_alu_m(ALU_AND, N_EAX, lo)
+            self.n_alu_m(ALU_AND, N_EDX, hi)
+            self.n_alu(ALU_SUB, N_EBX, N_EAX)
+            self.n_alu(ALU_SBB, N_ESI, N_EDX)
+        }
+        self.n_mov(N_EAX, N_ECX)
+        self.n_shi(7, N_EAX, 31)
+        self.n_mov(N_EDX, N_EAX)
+        self.n_alu(ALU_XOR, N_EAX, N_EBX)
+        self.n_alu(ALU_XOR, N_EDX, N_ESI)
+        self.n_alu(ALU_OR, N_EAX, N_EDX)
+    } else {
+        self.n_mov(N_EAX, N_EBX)
+        self.n_alu(ALU_OR, N_EAX, N_ESI)
+    }
+    self.n_setcc_m(CC_NE, sl(RF_OV))
+    self.n_store(a0, N_EDI)
+    self.n_store(a1, N_ECX)
+    self.n_store(g_part(R_RDX, 0), N_EBX)
+    self.n_store(g_part(R_RDX, 1), N_ESI)
+    self.fk = FK_OVB
+    self.fa = R_RAX
+}
+
+// rax, rdx = rdx:rax / r and the remainder
+fn Asm.e_div(mut self, int r, bool signed) {
+    self.fk = FK_NONE
+    self.n_copy64(sl(RF_SB), src_reg(r))
+    self.n_copy64(sl(RF_T0), src_reg(R_RAX))
+    self.n_copy64(sl(RF_T1), src_reg(R_RDX))
+    if signed {
+        self.n_call(self.e_helper(H_SDIV))
+    } else {
+        self.n_call(self.e_helper(H_UDIV))
+    }
+    self.n_copy64(g_part(R_RAX, 0), src_mem(sl(RF_T0)))
+    self.n_copy64(g_part(R_RDX, 0), src_mem(sl(RF_T1)))
+}
+
+fn Asm.e_div32(mut self, int r, bool signed) {
+    self.fk = FK_NONE
+    self.n_load(N_EAX, g_part(R_RAX, 0))
+    self.n_load(N_EDX, g_part(R_RDX, 0))
+    self.n_load(N_ECX, g_part(r, 0))
+    if signed {
+        self.n_rr([0xF7], 7, N_ECX)
+    } else {
+        self.n_div(N_ECX)
+    }
+    self.e_set32(R_RAX, N_EAX)
+    self.e_set32(R_RDX, N_EDX)
+}
+
+fn Asm.e_cdq(mut self) {
+    self.e_wr(R_RDX)
+    self.n_load(N_EAX, g_part(R_RAX, 0))
+    self.b(0x99)
+    self.e_set32(R_RDX, N_EDX)
+}
+
+fn Asm.e_cqo(mut self) {
+    self.e_wr(R_RDX)
+    self.n_load(N_EAX, g_part(R_RAX, 1))
+    self.b(0x99)
+    self.e_set64(R_RDX, N_EDX, N_EDX)
+}
+
+fn Asm.e_incdec(mut self, NM lo, NM hi, int l, bool inc) {
+    if inc {
+        self.n_alui_m(ALU_ADD, lo, 1)
+        self.n_alui_m(ALU_ADC, hi, 0)
+    } else {
+        self.n_alui_m(ALU_SUB, lo, 1)
+        self.n_alui_m(ALU_SBB, hi, 0)
+    }
+    self.e_flags(FK_HI, l)
+}
+
+fn Asm.e_incdec_r(mut self, int r, bool inc) {
+    self.fk = FK_NONE
+    if r == R_RSP {
+        self.e_incdec(g_part(r, 0), g_part(r, 1), r, inc)
+        return
+    }
+    lo := g_part(r, 0)
+    hi := g_part(r, 1)
+    rl := self.k_pick_mod(lo.disp, true, [])
+    self.n_load(rl, lo)
+    rh := self.k_pick_mod(hi.disp, true, [rl])
+    self.n_load(rh, hi)
+    if inc {
+        self.n_alui(ALU_ADD, rl, 1)
+        self.n_alui(ALU_ADC, rh, 0)
+    } else {
+        self.n_alui(ALU_SUB, rl, 1)
+        self.n_alui(ALU_SBB, rh, 0)
+    }
+    self.n_store(lo, rl)
+    self.n_store(hi, rh)
+    self.e_flags(FK_HI, r)
+}
+
+fn Asm.e_incdec_m(mut self, Mem m, bool inc) {
+    self.fk = FK_NONE
+    x := self.e_mem(m)
+    op := ALU_SUB
+    if inc {
+        op = ALU_ADD
+    }
+    self.e_alu64_sc(op, x, src_imm(1))
+    self.e_flags(FK_HI, LOC_SC)
+}
+
+fn Asm.e_neg(mut self, int r) {
+    self.fk = FK_NONE
+    self.n_alu(ALU_XOR, N_EAX, N_EAX)
+    self.n_alu(ALU_XOR, N_EDX, N_EDX)
+    self.n_alu_m(ALU_SUB, N_EAX, g_part(r, 0))
+    self.n_alu_m(ALU_SBB, N_EDX, g_part(r, 1))
+    self.e_set64(r, N_EAX, N_EDX)
+    self.e_flags(FK_HI, r)
+}
+
+fn Asm.e_not(mut self, int r) {
+    self.e_wr(r)
+    self.n_rm([0xF7], 2, g_part(r, 0))
+    self.n_rm([0xF7], 2, g_part(r, 1))
+}
+
+fn Asm.e_bswap(mut self, int r) {
+    self.e_wr(r)
+    self.n_load(N_EAX, g_part(r, 0))
+    self.n_load(N_EDX, g_part(r, 1))
+    self.bs([0x0F, 0xC8])
+    self.bs([0x0F, 0xCA])
+    self.e_set64(r, N_EDX, N_EAX)
+}
+
+// shifts by a constant: k = 4 shl, 5 shr, 7 sar
+fn Asm.e_shift_i(mut self, int k, int r, int n0) {
+    n := n0 & 63
+    if n == 0 {
+        return
+    }
+    self.fk = FK_NONE
+    a := self.k_pick_mod(g_part(r, 0).disp, true, [])
+    self.n_load(a, g_part(r, 0))
+    d := self.k_pick_mod(g_part(r, 1).disp, true, [a])
+    self.n_load(d, g_part(r, 1))
+    if n < 32 {
+        if k == 4 {
+            self.n_shld(d, a, n)
+            self.n_shi(4, a, n)
+        } else {
+            self.n_shrd(a, d, n)
+            self.n_shi(k, d, n)
+        }
+    } else if k == 4 {
+        self.n_mov(d, a)
+        self.n_shi(4, d, n - 32)
+        self.n_movi(a, 0)
+    } else if k == 5 {
+        self.n_mov(a, d)
+        self.n_shi(5, a, n - 32)
+        self.n_movi(d, 0)
+    } else {
+        self.n_mov(a, d)
+        self.n_shi(7, a, n - 32)
+        self.n_shi(7, d, 31)
+    }
+    self.e_set64(r, a, d)
+    self.e_flags(FK_ZS, r)
+}
+
+fn Asm.e_shift_cl(mut self, int k, int r) {
+    self.fk = FK_NONE
+    self.n_load(N_ECX, g_part(R_RCX, 0))
+    self.n_load(N_EAX, g_part(r, 0))
+    self.n_load(N_EDX, g_part(r, 1))
+    if k == 4 {
+        self.n_shld_cl(N_EDX, N_EAX)
+        self.n_shcl(4, N_EAX)
+    } else {
+        self.n_shrd_cl(N_EAX, N_EDX)
+        self.n_shcl(k, N_EDX)
+    }
+    done := self.label()
+    self.n_rr([0xF6], 0, N_ECX)
+    self.b(32)
+    self.n_jcc(CC_E, done)
+    if k == 4 {
+        self.n_mov(N_EDX, N_EAX)
+        self.n_movi(N_EAX, 0)
+    } else if k == 5 {
+        self.n_mov(N_EAX, N_EDX)
+        self.n_movi(N_EDX, 0)
+    } else {
+        self.n_mov(N_EAX, N_EDX)
+        self.n_shi(7, N_EDX, 31)
+    }
+    self.n_bind(done)
+    self.e_set64(r, N_EAX, N_EDX)
+    self.e_flags(FK_ZS, r)
+}
+
+// rotate right (Z and S stay as they were)
+fn Asm.e_ror(mut self, int r, int n0) {
+    n := n0 & 63
+    if n == 0 {
+        return
+    }
+    self.e_wr(r)
+    self.e_clob()
+    self.n_load(N_EAX, g_part(r, 0))
+    self.n_load(N_EDX, g_part(r, 1))
+    if n >= 32 {
+        self.n_rr([0x87], N_EAX, N_EDX)
+        n -= 32
+    }
+    if n > 0 {
+        self.n_mov(N_ECX, N_EAX)
+        self.n_shrd(N_EAX, N_EDX, n)
+        self.n_shrd(N_EDX, N_ECX, n)
+    }
+    self.e_set64(r, N_EAX, N_EDX)
+}
+
+// 32-bit shifts and rotates (k as in n_shi)
+fn Asm.e_shift32(mut self, int k, int r, int n) {
+    if k == 1 {
+        self.e_wr(r)
+        self.e_clob()
+    } else {
+        self.fk = FK_NONE
+    }
+    self.n_shi_m(k, g_part(r, 0), n)
+    self.n_storei(g_part(r, 1), 0)
+    if k != 1 {
+        self.fk = FK_NATIVE
+    }
+}
+
+fn Asm.e_setcc(mut self, int cc, int r) {
+    self.e_wr(r)
+    c := self.e_cond(cc)
+    self.n_setcc_m(c, g_part(r, 0))
+}
+
+fn Asm.e_cmov(mut self, int cc, int dst, int src) {
+    self.e_wr(dst)
+    c := self.e_cond(cc)
+    for part in [0, 1] {
+        self.n_load(N_ECX, g_part(dst, part))
+        self.n_cmov_m(c, N_ECX, g_part(src, part))
+        self.n_store(g_part(dst, part), N_ECX)
+    }
+}
+
+// bsf / bsr (rev), 64 bits: ZF when src is 0 (and then dst stays)
+fn Asm.e_bsf(mut self, int dst, int src, bool rev) {
+    self.fk = FK_NONE
+    self.n_copy64(sl(RF_SA), src_reg(src))
+    have := self.label()
+    zero := self.label()
+    if rev {
+        low := self.label()
+        self.n_rm([0x0F, 0xBD], N_EAX, sl(RF_SA + 4))
+        self.n_jcc(CC_E, low)
+        self.n_alui(ALU_ADD, N_EAX, 32)
+        self.n_jmp(have)
+        self.n_bind(low)
+        self.n_rm([0x0F, 0xBD], N_EAX, sl(RF_SA))
+        self.n_jcc(CC_E, zero)
+    } else {
+        self.n_rm([0x0F, 0xBC], N_EAX, sl(RF_SA))
+        self.n_jcc(CC_NE, have)
+        self.n_rm([0x0F, 0xBC], N_EAX, sl(RF_SA + 4))
+        self.n_jcc(CC_E, zero)
+        self.n_alui(ALU_ADD, N_EAX, 32)
+    }
+    self.n_bind(have)
+    self.e_set32(dst, N_EAX)
+    self.n_bind(zero)
+    self.e_flags_cmp(LOC_SA, LOC_IMM, 0)
+}
+
+// ---------- control flow ----------
+
+fn Asm.e_call(mut self, int l) {
+    self.fk = FK_NONE
+    self.n_push_i(0)
+    self.n_call(l)
+}
+
+fn Asm.e_call_r(mut self, int r) {
+    self.fk = FK_NONE
+    // the address first: the push moves esp
+    self.e_get(N_EAX, r)
+    self.n_push_i(0)
+    self.bs([0xFF, 0xD0])
+}
+
+fn Asm.e_jmp_r(mut self, int r) {
+    self.fk = FK_NONE
+    self.n_rm([0xFF], 4, g_part(r, 0))
+}
+
+fn Asm.e_ret(mut self) {
+    self.fk = FK_NONE
+    self.dr_jump(DK_RET, 0, 3)
+    self.bs([0xC2, 4, 0])
+    self.kdead = true
+}
+
+fn Asm.e_push(mut self, int r) {
+    if r == R_RSP {
+        self.n_mov(N_EAX, N_ESP)
+        self.n_push_i(0)
+        self.n_push(N_EAX)
+        return
+    }
+    self.hs_note(g_part(r, 1).disp)
+    self.n_push_m(g_part(r, 1))
+    self.hs_note(g_part(r, 0).disp)
+    self.n_push_m(g_part(r, 0))
+}
+
+fn Asm.e_pop(mut self, int r) {
+    if r == R_RSP {
+        self.e_bad("pop rsp")
+    }
+    self.e_wr(r)
+    self.hs_note(g_part(r, 0).disp)
+    self.n_pop_m(g_part(r, 0))
+    self.hs_note(g_part(r, 1).disp)
+    self.n_pop_m(g_part(r, 1))
+}
+
+fn Asm.e_push_i(mut self, int imm) {
+    if imm < 0 {
+        self.n_push_i(-1)
+    } else {
+        self.n_push_i(0)
+    }
+    self.n_push_i(int.long(imm))
+}
+
+// ---------- SSE ----------
+
+// d = d op s, scalar doubles (op: 0x58 add, 0x59 mul, 0x5C sub, 0x5E div)
+fn Asm.e_sd(mut self, int op, int d, NM s) {
+    q := nm_xr(xm(d))
+    if q >= 0 {
+        self.n_x([0xF2, 0x0F, op], q, s)
+        return
+    }
+    self.n_sdload(0, xm(d))
+    self.n_x([0xF2, 0x0F, op], 0, s)
+    self.n_sdstore(xm(d), 0)
+}
+
+// d = d op s, 16 bytes (the bytes before the ModRM in `op`)
+fn Asm.e_xop(mut self, int[] op, int d, int s) {
+    q := nm_xr(xm(d))
+    if q >= 0 {
+        qs := nm_xr(xm(s))
+        if qs < 0 {
+            // (through xmm1: a packed op's memory operand has to be aligned)
+            self.n_xload(1, xm(s))
+            qs = 1
+        }
+        self.n_xx(op, q, qs)
+        return
+    }
+    self.n_xload(0, xm(d))
+    self.n_xload(1, xm(s))
+    self.n_xx(op, 0, 1)
+    self.n_xstore(xm(d), 0)
+}
+
+fn Asm.e_movq_xr(mut self, int x, int r) {
+    // the halves one at a time (they were stored that way)
+    self.n_x([0x66, 0x0F, 0x6E], 0, g_part(r, 0))
+    self.n_x([0x66, 0x0F, 0x6E], 1, g_part(r, 1))
+    self.n_xx([0x66, 0x0F, 0x62], 0, 1)
+    self.n_xstore(xm(x), 0)
+}
+
+fn Asm.e_movq_rx(mut self, int r, int x) {
+    self.e_wr(r)
+    q := nm_xr(xm(x))
+    if q >= 0 {
+        // movd eax, q; pshufd xmm0, q, 0x55; movd edx, xmm0
+        self.n_rr([0x66, 0x0F, 0x7E], q, N_EAX)
+        self.n_rr([0x66, 0x0F, 0x70], 0, q)
+        self.b(0x55)
+        self.n_rr([0x66, 0x0F, 0x7E], 0, N_EDX)
+        self.e_set64(r, N_EAX, N_EDX)
+        return
+    }
+    self.n_load(N_EAX, xm(x))
+    self.n_load(N_EDX, nm_plus(xm(x), 4))
+    self.e_set64(r, N_EAX, N_EDX)
+}
+
+fn Asm.e_ucomisd(mut self, int a, NM b) {
+    q := nm_xr(xm(a))
+    if q >= 0 {
+        self.n_x([0x66, 0x0F, 0x2E], q, b)
+        self.fk = FK_NATIVE
+        return
+    }
+    self.n_sdload(0, xm(a))
+    self.n_x([0x66, 0x0F, 0x2E], 0, b)
+    self.fk = FK_NATIVE
+}
+
+// Every access matches the size of the store before it (an 8-byte load of
+// two 4-byte halves, or a 16-byte one of 8 + 4 + 4, can't be forwarded and
+// waits for the stores to retire): the halves are joined in xmm0, the
+// result goes out as all 16 bytes at once.
+// x = double(r): double(hi) * 2^32 + 2^31, plus double(lo - 2^31) (lo
+// as unsigned): both parts are exact, so the one rounding is the sum's,
+// as cvtsi2sd's is.
+fn Asm.e_cvtsi2sd(mut self, int x, int r) {
+    if r == R_RSP {
+        self.e_cvtsi2sd_x87(x, r)
+        return
+    }
+    // a number that fits 32 bits (nearly all of them): the CPU's own
+    // conversion
+    st := self.k_state()
+    slow := self.label()
+    done := self.label()
+    self.n_load(N_EAX, g_part(r, 0))
+    self.b(0x99)
+    self.n_alu_m(ALU_CMP, N_EDX, g_part(r, 1))
+    self.n_jcc(CC_NE, slow)
+    xq := nm_xr(xm(x))
+    if xq >= 0 {
+        self.n_xx([0x0F, 0x57], xq, xq)
+        self.n_xx([0xF2, 0x0F, 0x2A], xq, N_EAX)
+    } else {
+        self.bs([0x0F, 0x57, 0xC0])
+        self.n_xx([0xF2, 0x0F, 0x2A], 0, N_EAX)
+        self.n_xstore(xm(x), 0)
+    }
+    self.n_jmp(done)
+    self.n_bind(slow)
+    self.e_cvtsi2sd_wide(x, r)
+    self.n_bind(done)
+    self.k_restore(st, [N_EAX, N_EDX], -1)
+    if xq < 0 {
+        self.k_drop_slot(xm(x).disp, 16)
+    }
+}
+
+// (after a label: nothing is in the registers, so the one picked is eax)
+fn Asm.e_cvtsi2sd_wide(mut self, int x, int r) {
+    if self.kcvt == 0 {
+        byte[] k := []
+        for v in [int.long(0x41F0000000000000), int.long(0x41E0000000000000)] {
+            for b in 0..8 {
+                k.add(byte(v >> (8 * b) & 255))
+            }
+        }
+        self.kcvt = self.data_aligned(k, 16) + 1
+    }
+    c32 := NM(base = -1, idx = -1, scale = 1, disp = 0, tk = TG_DATA, tv = int.long(self.kcvt - 1))
+    c31 := NM(base = -1, idx = -1, scale = 1, disp = 8, tk = TG_DATA, tv = int.long(self.kcvt - 1))
+    q := N_EAX
+    self.n_load(q, g_part(r, 0))
+    self.n_alui(ALU_XOR, q, int.long(0x80000000))
+    // cvtsi2sd xmm1, q (xorps first: cvtsi2sd keeps the register's other
+    // bits, so it would wait for whatever wrote it last)
+    self.bs([0x0F, 0x57, 0xC9])
+    self.n_xx([0xF2, 0x0F, 0x2A], 1, q)
+    self.bs([0x0F, 0x57, 0xC0])
+    self.k_begin()
+    h := self.k_find(g_part(r, 1).disp)
+    if h >= 0 {
+        self.n_xx([0xF2, 0x0F, 0x2A], 0, h)
+    } else {
+        self.n_x([0xF2, 0x0F, 0x2A], 0, g_part(r, 1))
+    }
+    self.n_x([0xF2, 0x0F, 0x59], 0, c32)
+    self.n_x([0xF2, 0x0F, 0x58], 0, c31)
+    self.n_xx([0xF2, 0x0F, 0x58], 0, 1)
+    // all 16 bytes, the top half 0 (as before: a later 16-byte read of x
+    // can't be forwarded from an 8-byte store)
+    self.n_xstore(xm(x), 0)
+}
+
+fn Asm.e_cvtsi2sd_x87(mut self, int x, int r) {
+    t := sl(RF_T2)
+    self.n_x([0x66, 0x0F, 0x6E], 0, g_part(r, 0))
+    self.n_x([0x66, 0x0F, 0x6E], 1, g_part(r, 1))
+    self.n_xx([0x66, 0x0F, 0x62], 0, 1)
+    self.n_x([0x66, 0x0F, 0xD6], 0, t)
+    self.n_rm([0xDF], 5, t)
+    self.n_rm([0xDD], 3, t)
+    self.n_x([0xF3, 0x0F, 0x7E], 0, t)
+    self.n_xstore(xm(x), 0)
+}
+
+fn Asm.e_cvtsd2si(mut self, int r, int x, bool trunc) {
+    self.e_wr(r)
+    // The CPU's 32-bit conversion first: it answers 0x80000000 for what
+    // doesn't fit, and then the x87 does all 64 bits. (No flags change, as
+    // on x86-64: lea and jecxz.)
+    st := self.k_state()
+    done := self.label()
+    op := 0x2D
+    if trunc {
+        op = 0x2C
+    }
+    self.n_x([0xF2, 0x0F, op], N_EAX, xm(x))
+    self.n_lea(N_ECX, nm(N_EAX, -2147483648))
+    self.bs([0xE3, 0])
+    from := self.pos()
+    self.b(0x99)
+    self.n_store(g_part(r, 0), N_EAX)
+    self.n_store(g_part(r, 1), N_EDX)
+    self.n_jmp(done)
+    self.code[from - 1] = byte(self.pos() - from)
+    self.kpos = -1
+    self.kdead = false
+    self.e_cvtsd2si_x87(r, x, trunc)
+    self.n_bind(done)
+    self.k_restore(st, [N_EAX, N_ECX, N_EDX], r)
+    self.k_drop_slot(RF_T2, 8)
+}
+
+fn Asm.e_cvtsd2si_x87(mut self, int r, int x, bool trunc) {
+    q := nm_xr(xm(x))
+    if q >= 0 {
+        // (the x87 loads from memory)
+        self.n_sdstore(sl(RF_T2), q)
+        self.n_rm([0xDD], 0, sl(RF_T2))
+    } else {
+        self.n_rm([0xDD], 0, xm(x))
+    }
+    if trunc {
+        self.n_rm([0xDD], 1, g_part(r, 0))
+    } else {
+        self.n_rm([0xDF], 7, g_part(r, 0))
+    }
+}
+
+fn Asm.e_pmovmskb(mut self, int r, int x) {
+    self.e_wr(r)
+    self.n_xload(0, xm(x))
+    self.n_xx([0x66, 0x0F, 0xD7], N_EAX, 0)
+    self.e_set32(r, N_EAX)
+}
+
+
+fn Asm.e_sqrtsd(mut self, int d, int s) {
+    self.n_x([0xF2, 0x0F, 0x51], 0, xm(s))
+    self.n_sdstore(xm(d), 0)
+}
+
+// The real register a result for emulated x goes in: x's own, or xmm0
+// (then x_done stores it).
+fn x_into(int x) -> int {
+    q := nm_xr(xm(x))
+    if q >= 0 {
+        return q
+    }
+    return 0
+}
+
+fn Asm.x_done(mut self, int x, int r) {
+    if nm_xr(xm(x)) != r {
+        self.n_xstore(xm(x), r)
+    }
+}
+
+// x = 16 bytes at m / m = x's 16 bytes (`op` is the load or store)
+fn Asm.e_xload_m(mut self, int[] op, int x, Mem m) {
+    a := self.e_mem(m)
+    t := x_into(x)
+    self.n_x(op, t, a)
+    self.x_done(x, t)
+}
+
+fn Asm.e_xstore_m(mut self, int[] op, Mem m, int x) {
+    self.n_xload(0, xm(x))
+    a := self.e_mem(m)
+    self.n_x(op, 0, a)
+}
+
+fn Asm.e_movddup(mut self, int d, NM s) {
+    t := x_into(d)
+    self.n_x([0xF2, 0x0F, 0x12], t, s)
+    self.x_done(d, t)
+}
+
+fn Asm.e_xorps(mut self, int d, int s) {
+    q := nm_xr(xm(d))
+    if d == s and q >= 0 {
+        self.n_xx([0x0F, 0x57], q, q)
+    } else if d == s {
+        self.bs([0x0F, 0x57, 0xC0])
+        self.n_xstore(xm(d), 0)
+    } else {
+        self.e_xop([0x0F, 0x57], d, s)
+    }
+}
+
+fn Asm.e_movaps(mut self, int d, int s) {
+    if d == s {
+        return
+    }
+    q := nm_xr(xm(d))
+    if q >= 0 {
+        self.n_xload(q, xm(s))
+        return
+    }
+    qs := nm_xr(xm(s))
+    if qs >= 0 {
+        self.n_xstore(xm(d), qs)
+        return
+    }
+    self.n_xload(0, xm(s))
+    self.n_xstore(xm(d), 0)
+}
+
+fn Asm.e_movsd_load(mut self, int x, Mem m) {
+    a := self.e_mem(m)
+    t := x_into(x)
+    self.n_sdload(t, a)
+    self.x_done(x, t)
+}
+
+fn Asm.e_movsd_store(mut self, Mem m, int x) {
+    self.n_sdload(0, xm(x))
+    a := self.e_mem(m)
+    self.n_sdstore(a, 0)
+}
+
+fn Asm.e_pshufd(mut self, int d, int s, int imm) {
+    qs := nm_xr(xm(s))
+    if qs < 0 {
+        self.n_xload(1, xm(s))
+        qs = 1
+    }
+    t := x_into(d)
+    self.n_xx([0x66, 0x0F, 0x70], t, qs)
+    self.b(imm)
+    self.x_done(d, t)
+}
+
+fn Asm.e_splat_byte(mut self, int x) {
+    self.n_xload(0, xm(x))
+    self.n_xx([0x66, 0x0F, 0x60], 0, 0)
+    self.n_xx([0xF2, 0x0F, 0x70], 0, 0)
+    self.b(0)
+    self.n_xx([0x66, 0x0F, 0x70], 0, 0)
+    self.b(0)
+    self.n_xstore(xm(x), 0)
+}
+
+fn Asm.e_pmov_x(mut self, int x, Mem m, int w, bool signed) {
+    op := 0x35
+    if w == 1 and signed {
+        op = 0x22
+    } else if w == 2 and signed {
+        op = 0x24
+    } else if w == 4 and signed {
+        op = 0x25
+    } else if w == 1 {
+        op = 0x32
+    } else if w == 2 {
+        op = 0x34
+    }
+    a := self.e_mem(m)
+    t := x_into(x)
+    self.n_x([0x66, 0x0F, 0x38, op], t, a)
+    self.x_done(x, t)
+}
+
+fn Asm.e_cmp8_mi(mut self, Mem m, int imm) {
+    a := self.e_mem(m)
+    self.n_rm([0x80], 7, a)
+    self.b(imm)
+    self.fk = FK_NATIVE
+}
+
+// ax = the x87 status word (the rest of rax stays)
+fn Asm.e_fnstsw_ax(mut self) {
+    self.e_wr(R_RAX)
+    self.bs([0xDF, 0xE0])
+    self.n_rm([0x66, 0x89], N_EAX, g_part(R_RAX, 0))
+}
+
+// Windows: the thread's own block (TEB) fields, by their x86-64 offsets
+fn Asm.e_load_gs(mut self, int r, int disp) {
+    self.e_wr(r)
+    d := -1
+    if disp == 0x30 {
+        d = 0x18
+    } else if disp == 0x60 {
+        d = 0x30
+    } else if disp == 0x08 {
+        d = 0x04
+    } else if disp == 0x10 {
+        d = 0x08
+    }
+    if d < 0 {
+        self.e_bad("gs:[{disp}]")
+    }
+    a := NM(base = -1, idx = -1, scale = 1, disp = d, tk = -1, seg = 0x64)
+    self.n_load(N_EAX, a)
+    self.e_set32(r, N_EAX)
+}
+
+// Windows: TLS slot idx (a register) of this thread
+fn Asm.e_load_gs_slot(mut self, int r, int idx) {
+    self.e_wr(r)
+    self.n_load(N_ECX, g_part(idx, 0))
+    a := NM(base = -1, idx = N_ECX, scale = 4, disp = 0xE10, tk = -1, seg = 0x64)
+    self.n_load(N_EAX, a)
+    self.e_set32(r, N_EAX)
+}
+
+// How many 4-byte arguments each Windows function the runtime calls takes
+// (-1: not one of them)
+fn win32_args(string name) -> int {
+    f := name
+    i := name.find(".")
+    if i >= 0 {
+        f = name.slice(i + 1, name.len)
+    }
+    string[] names := ["AddVectoredExceptionHandler", "AttachConsole", "CloseHandle", "ConvertThreadToFiber", "CreateEventW", "CreateFiberEx", "CreateFileW", "CreatePipe", "CreateProcessW", "CreateThread", "CreateWaitableTimerExW", "DeleteFiber", "DeleteFileW", "ExitProcess", "ExitThread", "GetActiveProcessorCount", "GetCommandLineW", "GetConsoleMode", "GetExitCodeProcess", "GetFileAttributesW", "GetFileType", "GetLastError", "GetStdHandle", "MultiByteToWideChar", "PeekConsoleInputW", "QueryPerformanceCounter", "QueryPerformanceFrequency", "ReadConsoleInputW", "ReadConsoleW", "ReadFile", "ResetEvent", "SetConsoleCtrlHandler", "SetConsoleMode", "SetEvent", "SetHandleInformation", "SetThreadStackGuarantee", "SetWaitableTimer", "SwitchToFiber", "TlsAlloc", "TlsSetValue", "VirtualAlloc", "VirtualFree", "VirtualQuery", "WaitForSingleObject", "WideCharToMultiByte", "WriteConsoleW", "WriteFile"]
+    int[] counts := [2, 1, 1, 1, 4, 5, 7, 4, 10, 6, 4, 1, 1, 1, 1, 1, 0, 2, 2, 1, 1, 0, 1, 6, 4, 1, 1, 4, 5, 5, 1, 2, 2, 1, 3, 1, 6, 1, 0, 2, 4, 3, 3, 2, 8, 5, 5]
+    for k, x in names {
+        if x == f {
+            return counts[k]
+        }
+    }
+    return -1
+}
+
+// A Windows function called the Win64 way (arguments in rcx rdx r8 r9, the
+// rest at [rsp+32+8k]): the arguments' low halves are pushed for stdcall,
+// then call [its import slot]. esp is kept in esi (which Windows keeps),
+// so cdecl functions and extra arguments are fine too. eax comes back
+// sign-extended: handles (INVALID_HANDLE_VALUE is -1) and pointers (below
+// 2 GB: not large-address aware) are right; 32-bit results that the
+// runtime reads as unsigned it masks itself (as on Win64, where rax's top
+// half is junk).
+fn Asm.e_call_import(mut self, string name) {
+    n := self.win_n - 1
+    self.win_n = 0
+    if n < 0 {
+        n = win32_args(name)
+    }
+    if n < 0 {
+        self.e_bad("calling the Windows function " + name + " (its argument count isn't known)")
+    }
+    self.e_wr(R_RAX)
+    self.fk = FK_NONE
+    t := self.import_fn(name)
+    self.n_mov(N_ESI, N_ESP)
+    int[] regs := [R_RCX, R_RDX, R_R8, R_R9]
+    k := n - 1
+    while k >= 0 {
+        if k < 4 {
+            self.n_push_m(g_part(regs[k], 0))
+        } else {
+            self.n_push_m(nm(N_ESI, 32 + 8 * (k - 4)))
+        }
+        k -= 1
+    }
+    self.n_rm([0xFF], 2, NM(base = -1, idx = -1, scale = 1, disp = 0, tk = TG_IMPORT, tv = int.long(t)))
+    self.n_mov(N_ESP, N_ESI)
+    self.b(0x99)
+    self.n_store(g_part(R_RAX, 0), N_EAX)
+    self.n_store(g_part(R_RAX, 1), N_EDX)
+}
+
+// ---------- the rest ----------
+
+fn Asm.e_load_fs0(mut self, int r) {
+    self.e_wr(r)
+    self.n_load(N_ECX, sl(RF_FS))
+    self.n_load(N_EAX, nm(N_ECX, 0))
+    self.n_load(N_EDX, nm(N_ECX, 4))
+    self.e_set64(r, N_EAX, N_EDX)
+}
+
+fn Asm.e_xchg_m(mut self, int r, Mem m) {
+    self.e_wr(r)
+    self.e_clob()
+    x := self.e_mem(m)
+    self.n_load(N_EBX, g_part(r, 0))
+    self.n_load(N_ECX, g_part(r, 1))
+    self.n_load(N_EAX, x)
+    self.n_load(N_EDX, nm_plus(x, 4))
+    top := self.label()
+    self.n_bind(top)
+    self.b(0xF0)
+    self.n_rm([0x0F, 0xC7], 1, x)
+    self.n_jcc(CC_NE, top)
+    self.e_set64(r, N_EAX, N_EDX)
+}
+
+fn Asm.e_cpuid(mut self) {
+    self.fk = FK_NONE
+    self.n_load(N_EAX, g_part(R_RAX, 0))
+    self.n_load(N_ECX, g_part(R_RCX, 0))
+    self.bs([0x0F, 0xA2])
+    self.e_set32(R_RAX, N_EAX)
+    self.e_set32(R_RBX, N_EBX)
+    self.e_set32(R_RCX, N_ECX)
+    self.e_set32(R_RDX, N_EDX)
+}
+
+fn Asm.e_rdtsc(mut self) {
+    self.e_wr(R_RAX)
+    self.e_wr(R_RDX)
+    self.bs([0x0F, 0x31])
+    self.e_set32(R_RAX, N_EAX)
+    self.e_set32(R_RDX, N_EDX)
+}
+
+// rep movsb / stosb / cmpsb, repne scasb: rsi rdi rcx (and al) in and out
+fn Asm.e_rep(mut self, int[] op, bool sets_flags) {
+    self.e_wr(R_RSI)
+    self.e_wr(R_RDI)
+    self.e_wr(R_RCX)
+    if sets_flags {
+        self.fk = FK_NONE
+    }
+    self.n_load(N_ESI, g_part(R_RSI, 0))
+    self.n_load(N_EDI, g_part(R_RDI, 0))
+    self.n_load(N_ECX, g_part(R_RCX, 0))
+    self.n_load(N_EAX, g_part(R_RAX, 0))
+    self.bs(op)
+    self.n_store(g_part(R_RSI, 0), N_ESI)
+    self.n_store(g_part(R_RDI, 0), N_EDI)
+    self.n_store(g_part(R_RCX, 0), N_ECX)
+    if sets_flags {
+        self.fk = FK_NATIVE
+    }
+}
+
+fn Asm.e_sub_rsp_patchable(mut self) -> int {
+    self.bs([0x81, 0xEC])
+    at := self.pos()
+    self.d32(0)
+    return at
+}
+
+// ---------- program start ----------
+
+// The first code: ebp gets the main thread's register block; on Linux the
+// stack the program starts with (argc, argv, envp, the auxiliary vector,
+// 4 bytes each) is copied with every entry widened to 8 bytes, which is
+// what the x86-64 code reads.
+fn Asm.e_entry(mut self, Mem block, bool linux) {
+    x := NM(base = -1, idx = -1, scale = 1, disp = block.disp + RF_BIAS, tk = block.tk, tv = block.tv)
+    self.n_lea(N_EBP, x)
+    self.fk = FK_NONE
+    if !linux {
+        // as if called: 8 bytes of return address on a 16-byte line
+        self.n_alui(ALU_AND, N_ESP, -16)
+        self.n_push_i(0)
+        self.n_push_i(0)
+        return
+    }
+    self.n_mov(N_ESI, N_ESP)
+    self.n_load(N_ECX, nm(N_ESI, 0))
+    self.n_lea(N_EDI, NM(base = N_ESI, idx = N_ECX, scale = 4, disp = 8, tk = -1))
+    env := self.label()
+    self.n_bind(env)
+    self.n_alui_m(ALU_CMP, nm(N_EDI, 0), 0)
+    self.n_lea(N_EDI, nm(N_EDI, 4))
+    self.n_jcc(CC_NE, env)
+    aux := self.label()
+    self.n_bind(aux)
+    self.n_load(N_EAX, nm(N_EDI, 0))
+    self.n_lea(N_EDI, nm(N_EDI, 8))
+    self.n_rr([0x85], N_EAX, N_EAX)
+    self.n_jcc(CC_NE, aux)
+    // ecx = the number of words, ebx = the new place
+    self.n_mov(N_ECX, N_EDI)
+    self.n_alu(ALU_SUB, N_ECX, N_ESI)
+    self.n_shi(5, N_ECX, 2)
+    self.n_lea(N_EAX, NM(base = -1, idx = N_ECX, scale = 8, disp = 0, tk = -1))
+    self.n_mov(N_EBX, N_ESP)
+    self.n_alu(ALU_SUB, N_EBX, N_EAX)
+    self.n_alui(ALU_AND, N_EBX, -16)
+    self.n_mov(N_EDI, N_EBX)
+    copy := self.label()
+    self.n_bind(copy)
+    self.n_load(N_EAX, nm(N_ESI, 0))
+    self.n_store(nm(N_EDI, 0), N_EAX)
+    self.n_storei(nm(N_EDI, 4), 0)
+    self.n_alui(ALU_ADD, N_ESI, 4)
+    self.n_alui(ALU_ADD, N_EDI, 8)
+    self.n_alui(ALU_SUB, N_ECX, 1)
+    self.n_jcc(CC_NE, copy)
+    self.n_mov(N_ESP, N_EBX)
+}
+
+// ---------- Linux system calls ----------
+
+// x86-64 system call numbers and the i386 ones that take the same
+// arguments in the same layout
+fn sys32_number(int n) -> int {
+    int[] from := [0, 1, 2, 3, 7, 8, 10, 11, 12, 14, 15, 16, 21, 22, 24, 25, 28, 32, 33, 39, 41, 42, 48, 49, 50, 51, 52, 53, 54, 55, 57, 60, 61, 62, 63, 72, 74, 79, 80, 82, 83, 84, 87, 89, 90, 102, 104, 107, 108, 110, 157, 186, 200, 201, 202, 204, 213, 217, 218, 228, 230, 231, 232, 233, 234, 257, 263, 271, 281, 288, 290, 291, 292, 293, 302, 318, 332]
+    int[] into := [3, 4, 5, 6, 168, 19, 125, 91, 45, 175, 173, 54, 33, 42, 158, 163, 219, 41, 63, 20, 359, 362, 373, 361, 363, 367, 368, 360, 366, 365, 2, 1, 114, 37, 122, 221, 118, 183, 12, 38, 39, 40, 10, 85, 15, 199, 200, 201, 202, 64, 172, 224, 238, 13, 422, 242, 254, 220, 258, 403, 407, 252, 256, 255, 270, 295, 301, 414, 319, 364, 328, 329, 330, 331, 340, 355, 383]
+    for k, f in from {
+        if f == n {
+            return into[k]
+        }
+    }
+    return -1
+}
+
+// every x86-64 system call e_sys can make
+fn sys32_known() -> int[] {
+    int[] out := [4, 5, 6, 9, 13, 44, 45, 46, 47, 56, 59, 131, 158, 262]
+    for n in 0..440 {
+        if sys32_number(n) >= 0 {
+            out.add(n)
+        }
+    }
+    return out
+}
+
+// the i386 kernel's eax back as a 64-bit rax (-4095..-1 are errors)
+fn Asm.e_sys_result(mut self) {
+    self.n_store(g_part(R_RAX, 0), N_EAX)
+    self.n_alui(ALU_CMP, N_EAX, -4095)
+    self.n_alu(ALU_SBB, N_EDX, N_EDX)
+    self.n_rr([0xF7], 2, N_EDX)
+    self.n_store(g_part(R_RAX, 1), N_EDX)
+}
+
+fn Asm.e_sys_args(mut self) {
+    self.n_load(N_EBX, g_part(R_RDI, 0))
+    self.n_load(N_ECX, g_part(R_RSI, 0))
+    self.n_load(N_EDX, g_part(R_RDX, 0))
+    self.n_load(N_ESI, g_part(R_R10, 0))
+    self.n_load(N_EDI, g_part(R_R8, 0))
+}
+
+fn Asm.e_sys_fail(mut self, int errno) {
+    self.n_storei(g_part(R_RAX, 0), int.long(-errno))
+    self.n_storei(g_part(R_RAX, 1), -1)
+}
+
+// x86-64 system call n with its arguments in rdi rsi rdx r10 r8 r9
+fn Asm.e_sys(mut self, int n) {
+    self.fk = FK_NONE
+    if n == 9 {
+        // mmap: the old call that takes its six arguments in memory
+        for r in [R_R9, R_R8, R_R10, R_RDX, R_RSI, R_RDI] {
+            self.n_push_m(g_part(r, 0))
+        }
+        self.n_mov(N_EBX, N_ESP)
+        self.n_movi(N_EAX, 90)
+        self.n_int80()
+        self.n_alui(ALU_ADD, N_ESP, 24)
+        self.e_sys_result()
+        return
+    }
+    if n == 13 {
+        // rt_sigaction: the i386 struct is handler, flags, restorer, mask
+        self.n_store(sl(RF_T2), N_ESP)
+        self.n_alui(ALU_SUB, N_ESP, 20)
+        self.n_load(N_ESI, g_part(R_RSI, 0))
+        self.n_alu(ALU_XOR, N_ECX, N_ECX)
+        none := self.label()
+        self.n_rr([0x85], N_ESI, N_ESI)
+        self.n_jcc(CC_E, none)
+        self.n_load(N_EAX, nm(N_ESI, 0))
+        self.n_store(nm(N_ESP, 0), N_EAX)
+        self.n_load(N_EAX, nm(N_ESI, 8))
+        self.n_alui(ALU_AND, N_EAX, ~0x04000000)
+        self.n_store(nm(N_ESP, 4), N_EAX)
+        self.n_storei(nm(N_ESP, 8), 0)
+        self.n_load(N_EAX, nm(N_ESI, 24))
+        self.n_store(nm(N_ESP, 12), N_EAX)
+        self.n_load(N_EAX, nm(N_ESI, 28))
+        self.n_store(nm(N_ESP, 16), N_EAX)
+        self.n_mov(N_ECX, N_ESP)
+        self.n_bind(none)
+        self.n_load(N_EBX, g_part(R_RDI, 0))
+        self.n_alu(ALU_XOR, N_EDX, N_EDX)
+        self.n_movi(N_ESI, 8)
+        self.n_movi(N_EAX, 174)
+        self.n_int80()
+        self.n_load(N_ESP, sl(RF_T2))
+        self.e_sys_result()
+        return
+    }
+    if n == 131 {
+        // sigaltstack: stack_t is pointer, flags, size (4 bytes each)
+        self.n_store(sl(RF_T2), N_ESP)
+        self.n_alui(ALU_SUB, N_ESP, 12)
+        self.n_load(N_ESI, g_part(R_RDI, 0))
+        self.n_alu(ALU_XOR, N_EBX, N_EBX)
+        none := self.label()
+        self.n_rr([0x85], N_ESI, N_ESI)
+        self.n_jcc(CC_E, none)
+        for k in 0..3 {
+            self.n_load(N_EAX, nm(N_ESI, 8 * k))
+            self.n_store(nm(N_ESP, 4 * k), N_EAX)
+        }
+        self.n_mov(N_EBX, N_ESP)
+        self.n_bind(none)
+        self.n_alu(ALU_XOR, N_ECX, N_ECX)
+        self.n_movi(N_EAX, 186)
+        self.n_int80()
+        self.n_load(N_ESP, sl(RF_T2))
+        self.e_sys_result()
+        return
+    }
+    if n == 158 {
+        // arch_prctl(ARCH_SET_FS, a): this thread's fs is its block's
+        fail := self.label()
+        done := self.label()
+        self.n_alui_m(ALU_CMP, g_part(R_RDI, 0), 0x1002)
+        self.n_jcc(CC_NE, fail)
+        self.n_load(N_EAX, g_part(R_RSI, 0))
+        self.n_store(sl(RF_FS), N_EAX)
+        self.n_storei(g_part(R_RAX, 0), 0)
+        self.n_storei(g_part(R_RAX, 1), 0)
+        self.n_jmp(done)
+        self.n_bind(fail)
+        self.e_sys_fail(22)
+        self.n_bind(done)
+        return
+    }
+    if n == 56 {
+        self.e_sys_clone()
+        return
+    }
+    if n == 4 or n == 5 or n == 6 or n == 262 {
+        self.e_sys_stat(n)
+        return
+    }
+    if n == 46 or n == 47 {
+        self.e_sys_msg(n == 47)
+        return
+    }
+    if n == 44 or n == 45 {
+        // sendto / recvfrom: socketcall, with the six arguments in memory
+        for r in [R_R9, R_R8, R_R10, R_RDX, R_RSI, R_RDI] {
+            self.n_push_m(g_part(r, 0))
+        }
+        if n == 44 {
+            self.n_movi(N_EBX, 11)
+        } else {
+            self.n_movi(N_EBX, 12)
+        }
+        self.n_mov(N_ECX, N_ESP)
+        self.n_movi(N_EAX, 102)
+        self.n_int80()
+        self.n_alui(ALU_ADD, N_ESP, 24)
+        self.e_sys_result()
+        return
+    }
+    if n == 59 {
+        self.e_sys_execve()
+        return
+    }
+    m := sys32_number(n)
+    if m < 0 {
+        self.e_sys_fail(38)
+        return
+    }
+    self.e_sys_args()
+    // open / openat: O_LARGEFILE (files over 2 GB)
+    if n == 2 {
+        self.n_alui(ALU_OR, N_ECX, 0x8000)
+    } else if n == 257 {
+        self.n_alui(ALU_OR, N_EDX, 0x8000)
+    }
+    self.n_movi(N_EAX, int.long(m))
+    self.n_int80()
+    self.e_sys_result()
+}
+
+// clone(flags, stack, parent_tid, child_tid, tls): the child gets a copy of
+// the register block at the top of its stack, with tls as its fs (i386
+// clone wants a segment description there instead, so SETTLS is dropped).
+fn Asm.e_sys_clone(mut self) {
+    self.n_load(N_EDX, g_part(R_RSI, 0))
+    self.n_alui(ALU_SUB, N_EDX, RF_BYTES)
+    // copy this block there
+    self.n_lea(N_ESI, nm(N_EBP, -RF_BIAS))
+    self.n_mov(N_EDI, N_EDX)
+    self.n_movi(N_ECX, RF_BYTES / 4)
+    self.bs([0xF3, 0xA5])
+    self.n_load(N_EAX, g_part(R_R8, 0))
+    self.n_store(nm(N_EDX, RF_BIAS + RF_FS), N_EAX)
+    self.n_mov(N_ECX, N_EDX)
+    self.n_load(N_EBX, g_part(R_RDI, 0))
+    self.n_alui(ALU_AND, N_EBX, ~0x80000)
+    self.n_load(N_EDX, g_part(R_RDX, 0))
+    self.n_alu(ALU_XOR, N_ESI, N_ESI)
+    self.n_load(N_EDI, g_part(R_R10, 0))
+    self.n_push(N_EBP)
+    self.n_lea(N_EBP, nm(N_ECX, RF_BIAS))
+    self.n_movi(N_EAX, 120)
+    self.n_int80()
+    child := self.label()
+    done := self.label()
+    self.n_rr([0x85], N_EAX, N_EAX)
+    self.n_jcc(CC_E, child)
+    self.n_pop(N_EBP)
+    self.e_sys_result()
+    self.n_jmp(done)
+    // the child: esp is its block (the stack grows down from there), ebp
+    // points into it already
+    self.n_bind(child)
+    self.e_sys_result()
+    self.n_bind(done)
+}
+
+// stat, fstat, lstat, newfstatat: the i386 kernel's struct stat64 (96
+// bytes) is read into the x86-64 struct stat (144)
+fn Asm.e_sys_stat(mut self, int n) {
+    self.n_store(sl(RF_T2), N_ESP)
+    self.n_alui(ALU_SUB, N_ESP, 96)
+    self.n_alui(ALU_AND, N_ESP, -16)
+    buf := R_RSI
+    if n == 262 {
+        self.n_load(N_EBX, g_part(R_RDI, 0))
+        self.n_load(N_ECX, g_part(R_RSI, 0))
+        self.n_mov(N_EDX, N_ESP)
+        self.n_load(N_ESI, g_part(R_R10, 0))
+        self.n_movi(N_EAX, 300)
+        buf = R_RDX
+    } else {
+        self.n_load(N_EBX, g_part(R_RDI, 0))
+        self.n_mov(N_ECX, N_ESP)
+        if n == 4 {
+            self.n_movi(N_EAX, 195)
+        } else if n == 6 {
+            self.n_movi(N_EAX, 196)
+        } else {
+            self.n_movi(N_EAX, 197)
+        }
+    }
+    self.n_int80()
+    done := self.label()
+    self.n_rr([0x85], N_EAX, N_EAX)
+    self.n_jcc(CC_NE, done)
+    self.n_load(N_EDI, g_part(buf, 0))
+    // (x86-64 offset, i386 offset, bytes: 8, 4, or 0 for 4 widened to 8)
+    int[] dst := [0, 8, 16, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112]
+    int[] src := [0, 88, 20, 16, 24, 28, 32, 44, 52, 56, 64, 68, 72, 76, 80, 84]
+    int[] len := [8, 8, 0, 4, 4, 4, 8, 8, 0, 8, 0, 0, 0, 0, 0, 0]
+    for k in 0..dst.len {
+        self.n_load(N_EAX, nm(N_ESP, src[k]))
+        self.n_store(nm(N_EDI, dst[k]), N_EAX)
+        if len[k] == 8 {
+            self.n_load(N_EAX, nm(N_ESP, src[k] + 4))
+            self.n_store(nm(N_EDI, dst[k] + 4), N_EAX)
+        } else if len[k] == 0 {
+            self.n_storei(nm(N_EDI, dst[k] + 4), 0)
+        }
+    }
+    self.n_alu(ALU_XOR, N_EAX, N_EAX)
+    self.n_bind(done)
+    self.n_load(N_ESP, sl(RF_T2))
+    self.e_sys_result()
+}
+
+// sendmsg / recvmsg(fd, msg, flags): the x86-64 msghdr (56 bytes) and its
+// iovecs (16 each) become i386 ones (28, 8); after recvmsg the lengths and
+// flags the kernel wrote go back
+fn Asm.e_sys_msg(mut self, bool recv) {
+    self.n_store(sl(RF_T2), N_ESP)
+    self.n_load(N_ESI, g_part(R_RSI, 0))
+    self.n_load(N_ECX, nm(N_ESI, 24))
+    self.n_lea(N_EAX, NM(base = -1, idx = N_ECX, scale = 8, disp = 0, tk = -1))
+    self.n_alu(ALU_SUB, N_ESP, N_EAX)
+    self.n_alui(ALU_AND, N_ESP, -16)
+    self.n_mov(N_EDI, N_ESP)
+    self.n_load(N_EBX, nm(N_ESI, 16))
+    skip := self.label()
+    copy := self.label()
+    self.n_rr([0x85], N_ECX, N_ECX)
+    self.n_jcc(CC_E, skip)
+    self.n_bind(copy)
+    self.n_alui(ALU_SUB, N_ECX, 1)
+    self.n_mov(N_EAX, N_ECX)
+    self.n_shi(4, N_EAX, 4)
+    self.n_load(N_EDX, NM(base = N_EBX, idx = N_EAX, scale = 1, disp = 0, tk = -1))
+    self.n_store(NM(base = N_EDI, idx = N_ECX, scale = 8, disp = 0, tk = -1), N_EDX)
+    self.n_load(N_EDX, NM(base = N_EBX, idx = N_EAX, scale = 1, disp = 8, tk = -1))
+    self.n_store(NM(base = N_EDI, idx = N_ECX, scale = 8, disp = 4, tk = -1), N_EDX)
+    self.n_rr([0x85], N_ECX, N_ECX)
+    self.n_jcc(CC_NE, copy)
+    self.n_bind(skip)
+    self.n_alui(ALU_SUB, N_ESP, 28)
+    for pair in [[0, 0], [4, 8], [12, 24], [16, 32], [20, 40], [24, 48]] {
+        self.n_load(N_EAX, nm(N_ESI, pair[1]))
+        self.n_store(nm(N_ESP, pair[0]), N_EAX)
+    }
+    self.n_store(nm(N_ESP, 8), N_EDI)
+    self.n_load(N_EBX, g_part(R_RDI, 0))
+    self.n_mov(N_ECX, N_ESP)
+    self.n_load(N_EDX, g_part(R_RDX, 0))
+    if recv {
+        self.n_movi(N_EAX, 372)
+    } else {
+        self.n_movi(N_EAX, 370)
+    }
+    self.n_int80()
+    if recv {
+        for pair in [[4, 8], [20, 40], [24, 48]] {
+            self.n_load(N_EDX, nm(N_ESP, pair[0]))
+            self.n_store(nm(N_ESI, pair[1]), N_EDX)
+        }
+        self.n_storei(nm(N_ESI, 44), 0)
+    }
+    self.n_load(N_ESP, sl(RF_T2))
+    self.e_sys_result()
+}
+
+// execve(path, argv, envp): both lists of 8-byte pointers become lists of
+// 4-byte ones on the stack
+fn Asm.e_sys_execve(mut self) {
+    self.n_store(sl(RF_T2), N_ESP)
+    for r in [R_RDX, R_RSI] {
+        self.n_load(N_ESI, g_part(r, 0))
+        self.n_alu(ALU_XOR, N_ECX, N_ECX)
+        count := self.label()
+        self.n_bind(count)
+        self.n_load(N_EAX, NM(base = N_ESI, idx = N_ECX, scale = 8, disp = 0, tk = -1))
+        self.n_alui(ALU_ADD, N_ECX, 1)
+        self.n_rr([0x85], N_EAX, N_EAX)
+        self.n_jcc(CC_NE, count)
+        self.n_lea(N_EAX, NM(base = -1, idx = N_ECX, scale = 4, disp = 0, tk = -1))
+        self.n_alu(ALU_SUB, N_ESP, N_EAX)
+        self.n_alui(ALU_AND, N_ESP, -16)
+        copy := self.label()
+        self.n_bind(copy)
+        self.n_alui(ALU_SUB, N_ECX, 1)
+        self.n_load(N_EAX, NM(base = N_ESI, idx = N_ECX, scale = 8, disp = 0, tk = -1))
+        self.n_store(NM(base = N_ESP, idx = N_ECX, scale = 4, disp = 0, tk = -1), N_EAX)
+        self.n_rr([0x85], N_ECX, N_ECX)
+        self.n_jcc(CC_NE, copy)
+        if r == R_RDX {
+            self.n_store(sl(RF_SA), N_ESP)
+        }
+    }
+    self.n_mov(N_ECX, N_ESP)
+    self.n_load(N_EDX, sl(RF_SA))
+    self.n_load(N_EBX, g_part(R_RDI, 0))
+    self.n_movi(N_EAX, 11)
+    self.n_int80()
+    self.n_load(N_ESP, sl(RF_T2))
+    self.e_sys_result()
+}
+
+// system call rax (made at run time), arguments as for e_sys
+fn Asm.e_sys_dyn(mut self, int[] ns) {
+    done := self.label()
+    self.n_load(N_EAX, g_part(R_RAX, 0))
+    int[] ls := []
+    for n in ns {
+        l := self.label()
+        ls.add(l)
+        self.n_alui(ALU_CMP, N_EAX, int.long(n))
+        self.n_jcc(CC_E, l)
+    }
+    self.e_sys_fail(38)
+    self.n_jmp(done)
+    for k, n in ns {
+        self.n_bind(ls[k])
+        self.e_sys(n)
+        self.n_jmp(done)
+    }
+    self.n_bind(done)
+    self.fk = FK_NONE
+}
+
+// ---------- the low 32 bits only ----------
+
+// emit.cfl's work on values whose top 32 bits nothing reads: 32-bit ops
+// on the low halves, the top halves left as they were. (Only on this
+// target: x86-64 code never calls these. The flags are left unknown, as
+// the x86-64 op would change them.)
+fn Asm.m32_lo_mov(mut self, int d, int s) {
+    if d == s {
+        return
+    }
+    if d == R_RSP or s == R_RSP {
+        self.e_mov(d, s)
+        return
+    }
+    self.e_wr(d)
+    r := self.k_pick(g_part(s, 0).disp, true, [])
+    self.n_load(r, g_part(s, 0))
+    self.n_store(g_part(d, 0), r)
+}
+
+fn Asm.m32_lo_alu(mut self, int op, int d, int s) {
+    self.fk = FK_NONE
+    if (op == ALU_XOR or op == ALU_SUB) and s == d {
+        r := self.k_pick(K_NONE, true, [])
+        self.n_alu(ALU_XOR, r, r)
+        self.n_store(g_part(d, 0), r)
+        return
+    }
+    r := self.k_pick_mod(g_part(d, 0).disp, true, [])
+    self.n_load(r, g_part(d, 0))
+    if s == R_RSP {
+        self.n_alu(op, r, N_ESP)
+    } else {
+        self.n_alu_m(op, r, g_part(s, 0))
+    }
+    self.n_store(g_part(d, 0), r)
+}
+
+fn Asm.m32_lo_alui(mut self, int op, int d, int imm) {
+    self.fk = FK_NONE
+    r := self.k_pick_mod(g_part(d, 0).disp, true, [])
+    self.n_load(r, g_part(d, 0))
+    self.n_alui(op, r, int.long(imm))
+    self.n_store(g_part(d, 0), r)
+}
+
+fn Asm.m32_lo_alu_m(mut self, int op, int d, Mem m) {
+    self.fk = FK_NONE
+    x := self.e_mem(m)
+    r := self.k_pick_mod(g_part(d, 0).disp, false, [])
+    self.n_load(r, g_part(d, 0))
+    self.n_alu_m(op, r, x)
+    self.n_store(g_part(d, 0), r)
+}
+
+fn Asm.m32_lo_imul(mut self, int d, int s) {
+    self.fk = FK_NONE
+    r := self.k_pick_mod(g_part(d, 0).disp, true, [])
+    self.n_load(r, g_part(d, 0))
+    self.n_imul_m(r, g_part(s, 0))
+    self.n_store(g_part(d, 0), r)
+}
+
+fn Asm.m32_lo_imul_i(mut self, int d, int imm) {
+    self.fk = FK_NONE
+    r := self.k_pick_mod(g_part(d, 0).disp, true, [])
+    self.n_load(r, g_part(d, 0))
+    self.n_rr([0x69], r, r)
+    self.d32(lo32(int.long(imm)))
+    self.n_store(g_part(d, 0), r)
+}
+
+fn Asm.m32_lo_shl_i(mut self, int d, int n) {
+    self.fk = FK_NONE
+    if n == 0 {
+        return
+    }
+    if n >= 32 {
+        self.n_storei(g_part(d, 0), 0)
+        return
+    }
+    r := self.k_pick_mod(g_part(d, 0).disp, true, [])
+    self.n_load(r, g_part(d, 0))
+    self.n_shi(4, r, n)
+    self.n_store(g_part(d, 0), r)
+}
+
+// d's low half = imm (the top half left as it was)
+fn Asm.m32_lo_movi(mut self, int d, int.long imm) {
+    if d == R_RSP {
+        self.e_movi(d, imm)
+        return
+    }
+    self.e_wr(d)
+    self.n_storei(g_part(d, 0), lo32(imm))
+}
+
+// d's low half = the 4 bytes at m (the top half left as it was)
+fn Asm.m32_lo_load(mut self, int d, Mem m) {
+    if d == R_RSP {
+        self.e_load(d, m)
+        return
+    }
+    self.e_wr(d)
+    x := self.e_mem(m)
+    r := self.k_pick(K_NONE, false, [])
+    self.n_load(r, x)
+    self.n_store(g_part(d, 0), r)
+}
+
+// the 8 bytes at m = the sign extension of their low 4 (no flags change)
+fn Asm.m32_sx_m(mut self, Mem m) {
+    x := self.e_mem(m)
+    self.n_load(N_EAX, x)
+    self.b(0x99)
+    self.n_store(nm_plus(x, 4), N_EDX)
+}
+
+// d = a * b where a and b are ints (each top half its low half's sign):
+// one signed 32x32 multiply makes all 64 bits, and can't overflow. b is
+// register r, memory m (m32_imul_sx_m) or the number imm (m32_imul_sx_i).
+// The flags are left unknown, as above.
+fn Asm.m32_imul_sx(mut self, int d, int a, int r) {
+    if r == R_RSP {
+        self.e_mov(d, a)
+        self.e_imul(d, r)
+        return
+    }
+    self.m32_imul_sx_at(d, a, g_part(r, 0))
+}
+
+fn Asm.m32_imul_sx_m(mut self, int d, int a, Mem m) {
+    self.m32_imul_sx_at(d, a, self.e_mem(m))
+}
+
+fn Asm.m32_imul_sx_i(mut self, int d, int a, int imm) {
+    if a == R_RSP or d == R_RSP {
+        self.e_imul_i(d, a, imm)
+        return
+    }
+    self.fk = FK_NONE
+    // (a in a real register: kept there; in eax: times edx)
+    self.k_begin()
+    q := self.k_find(g_part(a, 0).disp)
+    if q == N_EAX {
+        self.n_movi(N_EDX, int.long(imm))
+        self.n_rr([0xF7], 5, N_EDX)
+    } else if q >= 0 {
+        self.n_movi(N_EAX, int.long(imm))
+        self.n_rr([0xF7], 5, q)
+    } else {
+        self.n_movi(N_EAX, int.long(imm))
+        self.n_imul1_m(g_part(a, 0))
+    }
+    self.e_set64(d, N_EAX, N_EDX)
+}
+
+fn Asm.m32_imul_sx_at(mut self, int d, int a, NM b) {
+    self.fk = FK_NONE
+    self.e_get(N_EAX, a)
+    self.n_imul1_m(b)
+    self.e_set64(d, N_EAX, N_EDX)
+}
+
+// ---------- string builder fast paths ----------
+//
+// gen_runtime's SbAppend and SbInt on this target: their usual work done
+// in real registers instead of the emulated 64-bit ones.
+
+// SbAppend (rdi = builder [ptr, len, capacity], rsi = bytes, rdx = length)
+// when the bytes fit what the builder has and every length fits 32 bits:
+// copies them and returns. Else on to `slow` (nothing changed yet).
+fn Asm.m32_sb_append_fast(mut self, int slow) {
+    done := self.label()
+    long := self.label()
+    top := self.label()
+    self.n_load(N_EBX, g_part(R_RDI, 0))
+    self.n_load(N_ECX, g_part(R_RDX, 0))
+    self.n_alui_m(ALU_CMP, g_part(R_RDX, 1), 0)
+    self.n_jcc(CC_NE, slow)
+    self.n_alui(ALU_CMP, N_ECX, 0)
+    self.n_jcc(CC_E, done)
+    self.n_alui_m(ALU_CMP, nm(N_EBX, 12), 0)
+    self.n_jcc(CC_NE, slow)
+    self.n_alui_m(ALU_CMP, nm(N_EBX, 20), 0)
+    self.n_jcc(CC_NE, slow)
+    self.n_load(N_EAX, nm(N_EBX, 8))
+    self.n_alu(ALU_ADD, N_EAX, N_ECX)
+    self.n_jcc(CC_B, slow)
+    self.n_alu_m(ALU_CMP, N_EAX, nm(N_EBX, 16))
+    self.n_jcc(CC_A, slow)
+    self.n_load(N_EDI, nm(N_EBX, 0))
+    self.n_alu_m(ALU_ADD, N_EDI, nm(N_EBX, 8))
+    self.n_store(nm(N_EBX, 8), N_EAX)
+    self.n_load(N_ESI, g_part(R_RSI, 0))
+    // (a few bytes one by one: rep movsb takes a while to get going)
+    self.n_alui(ALU_CMP, N_ECX, 32)
+    self.n_jcc(CC_A, long)
+    self.n_bind(top)
+    self.n_rm([0x0F, 0xB6], N_EAX, nm(N_ESI, 0))
+    self.n_rm([0x88], N_EAX, nm(N_EDI, 0))
+    self.n_alui(ALU_ADD, N_ESI, 1)
+    self.n_alui(ALU_ADD, N_EDI, 1)
+    self.n_alui(ALU_SUB, N_ECX, 1)
+    self.n_jcc(CC_NE, top)
+    self.n_jmp(done)
+    self.n_bind(long)
+    self.bs([0xF3, 0xA4])
+    self.n_bind(done)
+    self.e_ret()
+}
+
+// SbInt (rdi = builder, rsi = value, rdx = 1 if signed) when the number
+// fits 32 bits (with its sign aside), the builder has room (or its block
+// does, as sb_real_room finds) and its length and capacity fit 32 bits: done here in real registers, two digits a
+// step from `table` ("00".."99", a data Mem) and x / 100 as a 32-bit
+// multiply. pow: the data offset of 10^0..10^9 as 4-byte numbers. Else on
+// to `slow` (nothing changed yet).
+fn Asm.m32_sb_int_fast(mut self, int slow, Mem table, int pow) {
+    pos := self.label()
+    nosign := self.label()
+    top := self.label()
+    pairs := self.label()
+    one := self.label()
+    self.fk = FK_NONE
+    // the magnitude in eax, 1 in ebx if it's negative
+    self.n_load(N_EAX, g_part(R_RSI, 0))
+    self.n_load(N_ECX, g_part(R_RSI, 1))
+    self.n_alu(ALU_XOR, N_EBX, N_EBX)
+    self.n_alui(ALU_CMP, N_ECX, 0)
+    self.n_jcc(CC_E, pos)
+    self.n_alui(ALU_CMP, N_ECX, -1)
+    self.n_jcc(CC_NE, slow)
+    self.n_alui_m(ALU_CMP, g_part(R_RDX, 0), 0)
+    self.n_jcc(CC_E, slow)
+    self.n_alui(ALU_CMP, N_EAX, 0)
+    self.n_jcc(CC_E, slow)
+    self.n_rr([0xF7], 3, N_EAX)
+    self.n_movi(N_EBX, 1)
+    self.n_bind(pos)
+    // how many digits: as SbInt does it, (bsr(x | 1) + 1) * 1233 >> 12,
+    // and one more if x | 1 is that power of ten or past it
+    self.n_mov(N_EDX, N_EAX)
+    self.n_alui(ALU_OR, N_EDX, 1)
+    self.n_rr([0x0F, 0xBD], N_ECX, N_EDX)
+    self.n_rr([0x69], N_ECX, N_ECX)
+    self.d32(1233)
+    self.n_alui(ALU_ADD, N_ECX, 1233)
+    self.n_shi(5, N_ECX, 12)
+    self.n_alu_m(ALU_CMP, N_EDX, NM(base = -1, idx = N_ECX, scale = 4, disp = 0, tk = TG_DATA, tv = int.long(pow)))
+    self.n_alui(ALU_SBB, N_ECX, -1)
+    // room: the new length (edx) at most the capacity
+    self.n_load(N_ESI, g_part(R_RDI, 0))
+    self.n_alui_m(ALU_CMP, nm(N_ESI, 12), 0)
+    self.n_jcc(CC_NE, slow)
+    self.n_alui_m(ALU_CMP, nm(N_ESI, 20), 0)
+    self.n_jcc(CC_NE, slow)
+    self.n_load(N_EDI, nm(N_ESI, 8))
+    self.n_mov(N_EDX, N_EDI)
+    self.n_alu(ALU_ADD, N_EDX, N_ECX)
+    self.n_jcc(CC_B, slow)
+    self.n_alu(ALU_ADD, N_EDX, N_EBX)
+    self.n_jcc(CC_B, slow)
+    room := self.label()
+    self.n_alu_m(ALU_CMP, N_EDX, nm(N_ESI, 16))
+    self.n_jcc(CC_BE, room)
+    // (as sb_real_room: what the block really holds, from its header)
+    self.n_alui_m(ALU_CMP, nm(N_ESI, 4), 0)
+    self.n_jcc(CC_NE, slow)
+    self.n_load(N_ECX, nm(N_ESI, 0))
+    self.n_alui(ALU_CMP, N_ECX, 0)
+    self.n_jcc(CC_E, slow)
+    self.n_alui_m(ALU_CMP, nm(N_ECX, -4), 0)
+    self.n_jcc(CC_NE, slow)
+    self.n_load(N_ECX, nm(N_ECX, -8))
+    self.n_shi(5, N_ECX, 8)
+    self.n_alui(ALU_SUB, N_ECX, 8)
+    self.n_jcc(CC_B, slow)
+    self.n_store(nm(N_ESI, 16), N_ECX)
+    self.n_alu(ALU_CMP, N_EDX, N_ECX)
+    self.n_jcc(CC_A, slow)
+    self.n_bind(room)
+    self.n_store(nm(N_ESI, 8), N_EDX)
+    self.n_load(N_ESI, nm(N_ESI, 0))
+    self.n_rr([0x85], N_EBX, N_EBX)
+    self.n_jcc(CC_E, nosign)
+    self.n_rm([0xC6], 0, NM(base = N_ESI, idx = N_EDI, scale = 1, disp = 0, tk = -1))
+    self.b(45)
+    self.n_bind(nosign)
+    // edi = the end; the digits backwards from there
+    self.n_lea(N_EDI, NM(base = N_ESI, idx = N_EDX, scale = 1, disp = 0, tk = -1))
+    tab := NM(base = -1, idx = N_ECX, scale = 2, disp = table.disp, tk = table.tk, tv = table.tv)
+    self.n_bind(top)
+    self.n_alui(ALU_CMP, N_EAX, 100)
+    self.n_jcc(CC_B, pairs)
+    // x / 100: the high half of x * 0x51EB851F, >> 5
+    self.n_mov(N_ECX, N_EAX)
+    self.n_movi(N_EDX, 0x51EB851F)
+    self.n_rr([0xF7], 4, N_EDX)
+    self.n_shi(5, N_EDX, 5)
+    self.n_rr([0x69], N_EBX, N_EDX)
+    self.d32(100)
+    self.n_alu(ALU_SUB, N_ECX, N_EBX)
+    self.n_rm([0x0F, 0xB7], N_EBX, tab)
+    self.n_alui(ALU_SUB, N_EDI, 2)
+    self.n_rm([0x66, 0x89], N_EBX, nm(N_EDI, 0))
+    self.n_mov(N_EAX, N_EDX)
+    self.n_jmp(top)
+    // under 100 left: two digits or one
+    self.n_bind(pairs)
+    self.n_alui(ALU_CMP, N_EAX, 10)
+    self.n_jcc(CC_B, one)
+    tab.idx = N_EAX
+    self.n_rm([0x0F, 0xB7], N_EBX, tab)
+    self.n_rm([0x66, 0x89], N_EBX, nm(N_EDI, -2))
+    self.e_ret()
+    self.n_bind(one)
+    self.n_alui(ALU_ADD, N_EAX, 48)
+    self.n_rm([0x88], N_EAX, nm(N_EDI, -1))
+    self.e_ret()
+}
+
+// ---------- radix sort's loops ----------
+//
+// gen_lists' ListRadix on this target, for items of 1, 2 or 4 bytes: its
+// two loops over every item in real registers. The counts are 8 bytes
+// each (only their low halves change: they stay under 2^32).
+
+// m with index register i times scale
+fn nm_ix(int base, int i, int scale, int disp) -> NM {
+    x := nm(base, disp)
+    x.idx = i
+    x.scale = scale
+    return x
+}
+
+// eax = the item at [esi] (zero-extended)
+fn Asm.m32_radix_item(mut self, int sz) {
+    if sz == 1 {
+        self.n_rm([0x0F, 0xB6], N_EAX, nm(N_ESI, 0))
+    } else if sz == 2 {
+        self.n_rm([0x0F, 0xB7], N_EAX, nm(N_ESI, 0))
+    } else {
+        self.n_rm([0x8B], N_EAX, nm(N_ESI, 0))
+    }
+}
+
+// edx = byte b of eax (with the sign flip for a signed top byte)
+fn Asm.m32_radix_digit(mut self, int sz, bool signed, int b) {
+    self.n_mov(N_EDX, N_EAX)
+    if b > 0 {
+        self.n_shi(5, N_EDX, 8 * b)
+    }
+    self.n_rr([0x0F, 0xB6], N_EDX, N_EDX)
+    if signed and b == sz - 1 {
+        self.n_alui(ALU_XOR, N_EDX, 0x80)
+    }
+}
+
+// every byte of the r12 items at rbx counted into r13's tables
+fn Asm.m32_radix_count(mut self, int sz, bool signed) {
+    self.fk = FK_NONE
+    self.n_load(N_ESI, g_part(R_RBX, 0))
+    self.n_load(N_EBX, g_part(R_R12, 0))
+    self.n_rm([0x8D], N_EBX, nm_ix(N_ESI, N_EBX, sz, 0))
+    self.n_load(N_EDI, g_part(R_R13, 0))
+    top := self.label()
+    self.n_bind(top)
+    self.m32_radix_item(sz)
+    for b in 0..sz {
+        self.m32_radix_digit(sz, signed, b)
+        self.n_rm([0x83], 0, nm_ix(N_EDI, N_EDX, 8, b * 2048))
+        self.b(1)
+    }
+    self.n_alui(ALU_ADD, N_ESI, sz)
+    self.n_alu(ALU_CMP, N_ESI, N_EBX)
+    self.n_jcc(CC_B, top)
+}
+
+// byte b's pass: the r12 items at r15 each to its place at rbp, by r13's
+// table b (where each byte's items go next). r9's low half is used.
+fn Asm.m32_radix_put(mut self, int sz, bool signed, int b) {
+    self.fk = FK_NONE
+    end := g_part(R_R9, 0)
+    self.n_load(N_ESI, g_part(R_R15, 0))
+    self.n_load(N_EAX, g_part(R_R12, 0))
+    self.n_rm([0x8D], N_EAX, nm_ix(N_ESI, N_EAX, sz, 0))
+    self.n_store(end, N_EAX)
+    self.n_load(N_EBX, g_part(R_RBP, 0))
+    self.n_load(N_EDI, g_part(R_R13, 0))
+    top := self.label()
+    self.n_bind(top)
+    self.m32_radix_item(sz)
+    self.m32_radix_digit(sz, signed, b)
+    at := nm_ix(N_EDI, N_EDX, 8, b * 2048)
+    self.n_rm([0x8B], N_ECX, at)
+    self.n_rm([0x83], 0, at)
+    self.b(1)
+    dst := nm_ix(N_EBX, N_ECX, sz, 0)
+    if sz == 1 {
+        self.n_rm([0x88], N_EAX, dst)
+    } else if sz == 2 {
+        self.n_rm([0x66, 0x89], N_EAX, dst)
+    } else {
+        self.n_rm([0x89], N_EAX, dst)
+    }
+    self.n_alui(ALU_ADD, N_ESI, sz)
+    self.n_rm([0x3B], N_ESI, end)
+    self.n_jcc(CC_B, top)
+}
+
+// signed edx:eax = eax * m
+fn Asm.n_imul1_m(mut self, NM m) {
+    if nm_slot(m) {
+        self.k_begin()
+        q := self.k_find(m.disp)
+        if q >= 0 {
+            self.n_rr([0xF7], 5, q)
+            return
+        }
+    }
+    self.n_rm([0xF7], 5, m)
+}
+
+// ---------- saved registers' untouched halves ----------
+//
+// emit.cfl pushes the registers a function keeps for its caller and pops
+// them before each ret. A half that nothing in the function writes (the
+// top half of a register that only ever holds ints made in 32 bits) needs
+// neither: what = 1 before the pushes, 2 after them (and after each ret's
+// pops), 3 before each ret's pops, 4 once the function is done. Meanwhile
+// n_rm notes every slot of the 16 registers an instruction may write (any
+// memory operand but the plain reads hs_touch knows), and at the end the
+// pushes and pops of halves nobody touched become `sub esp, 4` / `add esp,
+// 4` (the same 3 bytes; the frame stays as it was; the flags aren't live
+// at a function's start or its ret).
+fn Asm.m32_saves(mut self, int what) {
+    if what == 1 {
+        self.hs_on = true
+        self.hs_rec = true
+        self.hs_at.clear()
+        self.hs_slot.clear()
+        self.hs_t = [false].repeat(32)
+    } else if what == 2 {
+        self.hs_rec = false
+    } else if what == 3 {
+        self.hs_rec = true
+    } else {
+        self.hs_on = false
+        self.hs_rec = false
+        for k, at in self.hs_at {
+            s := (self.hs_slot[k] - RF_GPR) / 4
+            if s < 0 or s >= 32 or self.hs_t[s] {
+                continue
+            }
+            op := int(self.code[at])
+            m := int(self.code[at + 1])
+            if op == 0xFF and m == 0x75 {
+                self.code[at] = byte(0x83)
+                self.code[at + 1] = byte(0xEC)
+                self.code[at + 2] = byte(4)
+            } else if op == 0x8F and m == 0x45 {
+                self.code[at] = byte(0x83)
+                self.code[at + 1] = byte(0xC4)
+                self.code[at + 2] = byte(4)
+            }
+        }
+    }
+}
+
+// a push or pop of the register slot at d is about to be made
+fn Asm.hs_note(mut self, int d) {
+    if self.hs_on and self.hs_rec {
+        self.hs_at.add(self.pos())
+        self.hs_slot.add(d)
+    }
+}
+
+// An instruction with the memory operand m (based on ebp): the register
+// slots it may write.
+fn Asm.hs_touch(mut self, int[] op, int reg, NM m) {
+    if m.idx >= 0 or m.tk >= 0 or m.seg != 0 {
+        // (not a plain slot: anything may change)
+        for k in 0..32 {
+            self.hs_t[k] = true
+        }
+        return
+    }
+    k := 0
+    while k < op.len and (op[k] == 0x66 or op[k] == 0xF2 or op[k] == 0xF3) {
+        k += 1
+    }
+    w := 16
+    if k < op.len {
+        o := op[k]
+        if o == 0x0F and k + 1 < op.len {
+            o2 := op[k + 1]
+            // loads, compares, arithmetic and conversions that only read
+            if o2 == 0x10 or o2 == 0x28 or o2 == 0x6F or o2 == 0xAF or (o2 >= 0x40 and o2 <= 0x4F) or o2 == 0xB6 or o2 == 0xB7 or o2 == 0xBE or o2 == 0xBF or (o2 >= 0x2A and o2 <= 0x2F) or (o2 >= 0x51 and o2 <= 0x5F) {
+                return
+            }
+        } else if o >= 0xD8 and o <= 0xDF {
+            if (reg == 0 and (o == 0xD9 or o == 0xDD or o == 0xDB)) or (o == 0xDF and reg == 5) {
+                return
+            }
+        } else if o != 0x0F {
+            if o == 0x8B or o == 0x8A or o == 0x8D or o == 0x85 or o == 0x84 or o == 0x69 or o == 0x6B or (o < 0x40 and (o & 7) >= 2 and (o & 7) <= 3) or o == 0x38 or o == 0x39 {
+                return
+            }
+            if (o == 0x80 or o == 0x81 or o == 0x83) and reg == 7 {
+                return
+            }
+            if o == 0xFF and reg == 6 {
+                return
+            }
+            if (o == 0xF6 or o == 0xF7) and (reg == 0 or reg >= 4) {
+                return
+            }
+            w = 4
+        }
+    }
+    x := m.disp - RF_GPR
+    while x < m.disp - RF_GPR + w {
+        if x >= 0 and x < 128 {
+            self.hs_t[x / 4] = true
+        }
+        x += 1
+    }
+}
