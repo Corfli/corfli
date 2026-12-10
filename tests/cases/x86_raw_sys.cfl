@@ -18,7 +18,7 @@ p1 := unsafe sys(39, 0, 0, 0, 0, 0)
 p2 := unsafe sys(nums[1], 0, 0, 0, 0, 0)
 print(p1 == p2, p1 > 0, unsafe sys(nums[2], 0, 0, 0, 0, 0) > 0)
 byte[] ts := [0].repeat(16)
-r := unsafe sys(228, 1, unsafe memory(ts), 0, 0, 0)
+r := unsafe sys(228, 0, unsafe memory(ts), 0, 0, 0)
 print(r, le(ts, 0) > 1000, le(ts, 8) < 1000000000)
 print(unsafe sys(3, 999999, 0, 0, 0, 0), unsafe sys(12345, 0, 0, 0, 0, 0))
 int.long bad := 12345
