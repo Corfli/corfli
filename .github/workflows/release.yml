@@ -1,0 +1,22 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap (the compiler builds itself)
+        run: sh tools/bootstrap.sh
+      - run: python3 tests/run.py target/corfli
+      - run: |
+          cp target/corfli corfli-linux-x86_64
+          cp target/corfli.exe corfli-windows-x86_64.exe
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            corfli-linux-x86_64
+            corfli-windows-x86_64.exe
