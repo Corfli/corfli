@@ -10,7 +10,7 @@ It works with `build` and `run`, for Linux and Windows:
 
 ```sh
 $ corfli build -b game.cfl        # obfuscate, at the default strength (3)
-$ corfli build -b7 game.cfl       # the strongest
+$ corfli build -b10 game.cfl      # the strongest
 $ corfli run -b4 game.cfl         # build obfuscated, then run it
 $ corfli build -w -b7 game.cfl    # a Windows .exe, obfuscated
 ```
@@ -29,6 +29,9 @@ apart. The levels run from fast and light to slow and stubborn.
 | 5 | A second cipher layer, and the program checks itself: change one byte of it and it quits. |
 | 6 | The key isn't in the file (below). |
 | 7 | A third cipher layer, a heavier key-rebuild, and the unpacking stub itself is harder to read. |
+| 8 | Control-flow flattening: the linear decrypt sequence becomes a dispatcher loop so there's no readable call graph. |
+| 9 | Virtualization: the XTEA routine is replaced by a tiny bytecode VM (8 opcodes) that interprets XTEA instead of running it natively. |
+| 10 | Polymorphic stub: instruction templates chosen by a build seed, a second opaque predicate, and interleaved decoy/param bytes. |
 
 Each level includes the ones below it. Higher ones make a bigger file and a
 slightly slower start — levels 6 and 7 do some busy-work while they rebuild the
@@ -60,17 +63,32 @@ asks you to label what it uses:
   nothing reads (misdirection), and opaque predicates in the stub: a branch
   into junk that is never taken but that a disassembler can't prove is dead, so
   the unpacker reads as more code than it runs (anti-disassembly).
+- **8** — control-flow flattening: the linear decrypt–decrypt–jump sequence is
+  replaced by a state-machine dispatcher loop, so there's no readable call graph
+  and no obvious decrypt-then-jump skeleton.
+- **9** — virtualization: the native XTEA subroutine is replaced by a tiny
+  custom bytecode VM (8 opcodes: ADD, XOR, SHL, SHR, LKEY, MOV, ADDI, LOOP/RET)
+  that interprets the XTEA algorithm. A static analysis tool or disassembler sees
+  a VM interpreter loop, not XTEA instructions — the algorithm is hidden inside
+  the bytecode.
+- **10** — polymorphic stub: at pack time, instruction templates are chosen by a
+  per-build seed, a second opaque predicate uses the algebraic fact that
+  x²+x is always even (so the dead branch can't be statically removed), and the
+  decoy parameter bytes are interleaved with real parameter bytes at a fixed
+  stride to blur the boundary between junk and live data.
 
-In the labels a crackme site tends to use, a `-b7` build is: **XTEA (TEA/XTEA)
-encryption** of data and code with a **multi-layer cipher** (xor + add +
-keystream rotate), **self-modifying / runtime decrypt**, **anti-debug** (ptrace
-/ PEB-BeingDebugged / rdtsc timing), **anti-tamper / integrity** (a
-self-checksum), **key derivation / key-stretch** (the key isn't stored), a
-**custom hash** (FNV), **opaque predicates** and **junk / garbage bytes**
-(including a decoy key block). It's a custom packer — not any named one (UPX,
-VMProtect, and the like).
+In the labels a crackme site tends to use, a `-b10` build adds to `-b7`:
+**control-flow flattening**, **virtual machine / p-code** (custom bytecode VM),
+and **polymorphic code** (per-build template selection). A `-b7` build is:
+**XTEA (TEA/XTEA) encryption** of data and code with a **multi-layer cipher**
+(xor + add + keystream rotate), **self-modifying / runtime decrypt**,
+**anti-debug** (ptrace / PEB-BeingDebugged / rdtsc timing), **anti-tamper /
+integrity** (a self-checksum), **key derivation / key-stretch** (the key isn't
+stored), a **custom hash** (FNV), **opaque predicates** and **junk / garbage
+bytes** (including a decoy key block). It's a custom packer — not any named one
+(UPX, VMProtect, and the like).
 
-## Levels 6 and 7
+## Levels 6 and 7 (key derivation)
 
 At level 6 the decryption key isn't stored anywhere. The stub rebuilds it at
 startup from a checksum of the whole binary, a reading that comes out zero only

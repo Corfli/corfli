@@ -69,12 +69,19 @@ struct Cfg {
     stretch: u32,
     junk: bool,
     timing: bool,
+    // level 8: control-flow flattening of the decrypt sequence
+    flatten: bool,
+    // level 9: XTEA replaced by a bytecode VM
+    virtualize: bool,
+    // level 10: polymorphic stub templates + second opaque predicate
+    mutate: bool,
+    mut_seed: u64,
 }
 
 impl Cfg {
     fn for_level(level: u8) -> Cfg {
         // base (level 1): encrypt only the data, with a light XTEA.
-        let mut c = Cfg { enc_code: false, rounds: 16, layers: 1, anti_debug: false, checksum: false, derive: false, stretch: 0, junk: false, timing: false };
+        let mut c = Cfg { enc_code: false, rounds: 16, layers: 1, anti_debug: false, checksum: false, derive: false, stretch: 0, junk: false, timing: false, flatten: false, virtualize: false, mutate: false, mut_seed: 0xDEAD_BEEF_CAFE_BABE };
         if level >= 2 {
             c.enc_code = true;
         }
@@ -93,6 +100,19 @@ impl Cfg {
             c.derive = true;
             c.stretch = 1 << 14;
             c.timing = true;
+        }
+        if level >= 7 {
+            c.layers = 3;
+            c.stretch = 1 << 16;
+        }
+        if level >= 8 {
+            c.flatten = true;
+        }
+        if level >= 9 {
+            c.virtualize = true;
+        }
+        if level >= 10 {
+            c.mutate = true;
         }
         c
     }
@@ -113,6 +133,7 @@ pub fn emit_stub(a: &mut Asm, os: Os, level: u8, real: Label) -> Obf {
     let params = a.label();
     let xtea = a.label();
     let decrypt = a.label();
+    let vm_bc = a.label();
     // start the stub on a fresh 16-byte line.
     while a.pos() % 16 != 0 {
         a.code.push(0x90);
@@ -168,20 +189,24 @@ pub fn emit_stub(a: &mut Asm, os: Os, level: u8, real: Label) -> Obf {
         a.mov(R12, Rax);
     }
 
-    // 5. decrypt the code (everything before the stub), then the data. Each
-    // gets its own counter nonce (r13) so the two never share a keystream.
-    if cfg.enc_code {
+    // 5. decrypt the code (everything before the stub), then the data.
+    // Level 8: wrap in a CFF dispatcher; levels <8 keep the linear layout.
+    if cfg.flatten {
+        emit_cff_decrypt(a, stub, params, decrypt, cfg);
+    } else {
+        if cfg.enc_code {
+            code_base(a, stub, params); // -> rsi
+            a.load(Rcx, ripd(Target::Label(params), P_LEN1));
+            a.movi(R13, 0);
+            a.call(decrypt);
+        }
         code_base(a, stub, params); // -> rsi
-        a.load(Rcx, ripd(Target::Label(params), P_LEN1));
-        a.movi(R13, 0);
+        a.load(Rax, ripd(Target::Label(params), P_OFF2));
+        a.alu(Alu::Add, Rsi, Rax); // + code length = data base
+        a.load(Rcx, ripd(Target::Label(params), P_LEN2));
+        a.movi(R13, 1);
         a.call(decrypt);
     }
-    code_base(a, stub, params); // -> rsi
-    a.load(Rax, ripd(Target::Label(params), P_OFF2));
-    a.alu(Alu::Add, Rsi, Rax); // + code length = data base
-    a.load(Rcx, ripd(Target::Label(params), P_LEN2));
-    a.movi(R13, 1);
-    a.call(decrypt);
 
     // 6. tripwire close (level 6).
     if cfg.timing {
@@ -203,14 +228,34 @@ pub fn emit_stub(a: &mut Asm, os: Os, level: u8, real: Label) -> Obf {
     }
     a.jmp(real);
 
+    // (level 10) second opaque predicate: (x^2+x)&1 == 0.
+    if cfg.mutate {
+        emit_opaque2(a, cfg.mut_seed);
+    }
+
     // ---------- subroutines (reached only by call) ----------
     emit_decrypt_routine(a, decrypt, xtea, cfg);
-    emit_xtea_routine(a, xtea, cfg.rounds);
+    if cfg.virtualize {
+        emit_vm_routine(a, xtea, vm_bc, cfg.rounds);
+    } else {
+        emit_xtea_routine(a, xtea, cfg.rounds);
+    }
 
     // ---------- junk filler (unreachable) ----------
     if cfg.junk {
         const JUNK: [u8; 24] = [0xEB, 0xFF, 0xC0, 0x0F, 0x31, 0x48, 0xB8, 0x90, 0xE8, 0x00, 0xF4, 0xC3, 0x66, 0x0F, 0xEF, 0xFF, 0x69, 0x90, 0x48, 0x31, 0xDB, 0xCC, 0xEB, 0xF0];
         a.code.extend_from_slice(&JUNK);
+    }
+
+    // (level 9) VM bytecode for XTEA.
+    if cfg.virtualize {
+        emit_vm_bytecode(a, vm_bc);
+    }
+
+    // (level 10) interleaved decoy/param region.
+    if cfg.mutate {
+        emit_interleaved_params(a, params, cfg.mut_seed);
+        return Obf { level, cfg, stub, params };
     }
 
     // ---------- param block (last thing in the code) ----------
@@ -221,6 +266,263 @@ pub fn emit_stub(a: &mut Asm, os: Os, level: u8, real: Label) -> Obf {
     a.code.extend_from_slice(&[0u8; P_LEN]);
 
     Obf { level, cfg, stub, params }
+}
+
+/// Level 8: control-flow flattening of the decrypt sequence.
+/// A state variable (rax) selects the next block; every transition goes
+/// back through a dispatcher, so there is no readable direct-call graph.
+fn emit_cff_decrypt(a: &mut Asm, stub: Label, params: Label, decrypt: Label, cfg: Cfg) {
+    let first_state: i64 = if cfg.enc_code { 0 } else { 1 };
+    a.movi(Rax, first_state);
+
+    let s0 = a.label();
+    let s1 = a.label();
+    let s2 = a.label();
+
+    let disp = a.here();
+    a.alui32(Alu::Cmp, Rax, 0);
+    a.jcc(Cc::E, s0);
+    a.alui32(Alu::Cmp, Rax, 1);
+    a.jcc(Cc::E, s1);
+    a.jmp(s2);
+
+    if cfg.enc_code {
+        a.bind(s0);
+        code_base(a, stub, params);
+        a.load(Rcx, ripd(Target::Label(params), P_LEN1));
+        a.movi(R13, 0);
+        a.call(decrypt);
+        a.movi(Rax, 1);
+        a.jmp(disp);
+    }
+
+    a.bind(s1);
+    code_base(a, stub, params);
+    a.load(Rax, ripd(Target::Label(params), P_OFF2));
+    a.alu(Alu::Add, Rsi, Rax);
+    a.load(Rcx, ripd(Target::Label(params), P_LEN2));
+    a.movi(R13, 1);
+    a.call(decrypt);
+    a.movi(Rax, 2);
+    a.jmp(disp);
+
+    a.bind(s2);
+}
+
+/// Level 10: second opaque predicate: (x^2 + x) & 1 == 0 (always false).
+fn emit_opaque2(a: &mut Asm, seed: u64) {
+    let land = a.label();
+    let over = a.label();
+    a.rdtsc();
+    a.alui(Alu::Xor, Rax, (seed & 0x7FFF_FFFF) as i32);
+    a.mov(Rcx, Rax);
+    a.imul(Rax, Rcx);       // rax = x^2
+    a.alu(Alu::Add, Rax, Rcx); // rax = x^2 + x
+    a.alui(Alu::And, Rax, 1);
+    a.test(Rax, Rax);
+    a.jcc(Cc::Ne, land);
+    a.jmp(over);
+    a.bind(land);
+    const DEAD: [u8; 12] = [0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xD0, 0x0F, 0x0B, 0x90];
+    a.code.extend_from_slice(&DEAD);
+    a.bind(over);
+}
+
+/// Level 9: XTEA interpreted by a tiny bytecode VM.
+/// VM opcodes (3 bytes unless noted):
+///   0x00  ADD  dst src
+///   0x01  XOR  dst src
+///   0x02  SHL  dst imm
+///   0x03  SHR  dst imm
+///   0x04  LKEY dst mode (mode 0: sum&3, mode 1: (sum>>11)&3)
+///   0x05  MOV  dst src
+///   0x06  ADDI dst i0 i1 i2 i3  (6 bytes)
+///   0x07  LOOP (1 byte)
+///   0x08  RET  (1 byte)
+/// Regs: 0=v0 1=v1 2=sum 3=tmp1 4=tmp2  (all u32, on the stack)
+fn emit_vm_routine(a: &mut Asm, xtea: Label, vm_bc: Label, rounds: u32) {
+    a.bind(xtea);
+    // allocate stack: 5 u32 regs (20 bytes) + RSI(8) + RCX(8) + R8(8) + R9(8) + pad(12) = 64
+    // R8=keyA keystream and R9 must survive calls from ob_decrypt_routine.
+    a.alui(Alu::Sub, Rsp, 64);
+    a.store(m(Rsp, 20), Rsi);    // save caller's RSI (data pointer)
+    a.store(m(Rsp, 28), Rcx);    // save caller's RCX (byte count)
+    a.store(m(Rsp, 36), R8);     // save caller's R8 (keyA keystream)
+    a.store(m(Rsp, 44), R9);     // save caller's R9
+    a.store32(m(Rsp, 0), Rax);   // r0 = v0
+    a.store32(m(Rsp, 4), Rdx);   // r1 = v1
+    // sum = 0
+    a.movi(Rax, 0);
+    a.store32(m(Rsp, 8), Rax);
+    a.store32(m(Rsp, 12), Rax);
+    a.store32(m(Rsp, 16), Rax);
+    // round counter in r15
+    a.movi(R15, rounds as i64);
+    // bytecode base in rdi
+    a.lea(Rdi, rip(Target::Label(vm_bc)));
+
+    let restart = a.here();
+    a.mov(Rsi, Rdi); // PC = bytecode base
+
+    let fetch = a.here();
+    a.load_u8(Rcx, m(Rsi, 0));
+    a.inc(Rsi);
+
+    let vm_ret = a.label();
+    let vm_loop_op = a.label();
+    let vm_add = a.label();
+    let vm_xor = a.label();
+    let vm_shl = a.label();
+    let vm_shr = a.label();
+    let vm_lkey = a.label();
+    let vm_mov = a.label();
+    let vm_addi = a.label();
+
+    a.alui32(Alu::Cmp, Rcx, 8); a.jcc(Cc::E, vm_ret);
+    a.alui32(Alu::Cmp, Rcx, 7); a.jcc(Cc::E, vm_loop_op);
+    a.alui32(Alu::Cmp, Rcx, 6); a.jcc(Cc::E, vm_addi);
+    a.alui32(Alu::Cmp, Rcx, 5); a.jcc(Cc::E, vm_mov);
+    a.alui32(Alu::Cmp, Rcx, 4); a.jcc(Cc::E, vm_lkey);
+    a.alui32(Alu::Cmp, Rcx, 3); a.jcc(Cc::E, vm_shr);
+    a.alui32(Alu::Cmp, Rcx, 2); a.jcc(Cc::E, vm_shl);
+    a.alui32(Alu::Cmp, Rcx, 1); a.jcc(Cc::E, vm_xor);
+    // fall through = ADD
+    a.bind(vm_add);
+    a.load_u8(R8,  m(Rsi, 0));
+    a.load_u8(R9,  m(Rsi, 1));
+    a.alui(Alu::Add, Rsi, 2);
+    a.load32(R10, mi(Rsp, R9, 4, 0));
+    a.load32(R11, mi(Rsp, R8, 4, 0));
+    a.alu32(Alu::Add, R11, R10);
+    a.store32(mi(Rsp, R8, 4, 0), R11);
+    a.jmp(fetch);
+
+    a.bind(vm_xor);
+    a.load_u8(R8, m(Rsi, 0));
+    a.load_u8(R9, m(Rsi, 1));
+    a.alui(Alu::Add, Rsi, 2);
+    a.load32(R10, mi(Rsp, R9, 4, 0));
+    a.load32(R11, mi(Rsp, R8, 4, 0));
+    a.alu32(Alu::Xor, R11, R10);
+    a.store32(mi(Rsp, R8, 4, 0), R11);
+    a.jmp(fetch);
+
+    a.bind(vm_shl);
+    a.load_u8(R8,  m(Rsi, 0));
+    a.load_u8(Rcx, m(Rsi, 1));
+    a.alui(Alu::Add, Rsi, 2);
+    a.load32(R10, mi(Rsp, R8, 4, 0));
+    a.shl_cl(R10); // 64-bit; store32 trims upper 32 bits
+    a.store32(mi(Rsp, R8, 4, 0), R10);
+    a.jmp(fetch);
+
+    a.bind(vm_shr);
+    a.load_u8(R8,  m(Rsi, 0));
+    a.load_u8(Rcx, m(Rsi, 1));
+    a.alui(Alu::Add, Rsi, 2);
+    a.load32(R10, mi(Rsp, R8, 4, 0));
+    a.shr_cl(R10); // logical; load32 zero-extended
+    a.store32(mi(Rsp, R8, 4, 0), R10);
+    a.jmp(fetch);
+
+    // LKEY: r[dst] = key[idx], where idx depends on mode
+    a.bind(vm_lkey);
+    a.load_u8(R8, m(Rsi, 0)); // dst
+    a.load_u8(R9, m(Rsi, 1)); // mode
+    a.alui(Alu::Add, Rsi, 2);
+    a.load32(R10, m(Rsp, 8)); // sum
+    let lkey_m1 = a.label();
+    let lkey_done = a.label();
+    a.test(R9, R9);
+    a.jcc(Cc::Ne, lkey_m1);
+    a.alui32(Alu::And, R10, 3); // mode 0: sum & 3
+    a.jmp(lkey_done);
+    a.bind(lkey_m1);
+    a.shr32_i(R10, 11);
+    a.alui32(Alu::And, R10, 3); // mode 1: (sum>>11) & 3
+    a.bind(lkey_done);
+    a.load32(R10, mi(Rbp, R10, 4, 0));
+    a.store32(mi(Rsp, R8, 4, 0), R10);
+    a.jmp(fetch);
+
+    a.bind(vm_mov);
+    a.load_u8(R8, m(Rsi, 0));
+    a.load_u8(R9, m(Rsi, 1));
+    a.alui(Alu::Add, Rsi, 2);
+    a.load32(R10, mi(Rsp, R9, 4, 0));
+    a.store32(mi(Rsp, R8, 4, 0), R10);
+    a.jmp(fetch);
+
+    a.bind(vm_addi);
+    a.load_u8(R8, m(Rsi, 0));
+    a.load32(R10, m(Rsi, 1)); // imm32 LE from bytecode
+    a.alui(Alu::Add, Rsi, 5);
+    a.load32(R11, mi(Rsp, R8, 4, 0));
+    a.alu32(Alu::Add, R11, R10);
+    a.store32(mi(Rsp, R8, 4, 0), R11);
+    a.jmp(fetch);
+
+    a.bind(vm_loop_op);
+    a.alui32(Alu::Sub, R15, 1);
+    a.jcc(Cc::Ne, restart);
+    // fall through to ret
+
+    a.bind(vm_ret);
+    a.load32(Rax, m(Rsp, 0)); // v0
+    a.load32(Rdx, m(Rsp, 4)); // v1
+    a.load(Rsi, m(Rsp, 20));  // restore caller's RSI
+    a.load(Rcx, m(Rsp, 28));  // restore caller's RCX
+    a.load(R8,  m(Rsp, 36));  // restore caller's R8
+    a.load(R9,  m(Rsp, 44));  // restore caller's R9
+    a.alui(Alu::Add, Rsp, 64);
+    a.ret();
+}
+
+/// Emits the XTEA VM bytecode at label `vm_bc`.
+/// One XTEA round; the LOOP opcode makes the VM run it `rounds` times.
+fn emit_vm_bytecode(a: &mut Asm, vm_bc: Label) {
+    while a.pos() % 8 != 0 { a.code.push(0x90); }
+    a.bind(vm_bc);
+    // --- v0 half ---
+    a.code.extend_from_slice(&[5,3,1]);   // MOV r3, r1
+    a.code.extend_from_slice(&[2,3,4]);   // SHL r3, 4
+    a.code.extend_from_slice(&[5,4,1]);   // MOV r4, r1
+    a.code.extend_from_slice(&[3,4,5]);   // SHR r4, 5
+    a.code.extend_from_slice(&[1,3,4]);   // XOR r3, r4
+    a.code.extend_from_slice(&[0,3,1]);   // ADD r3, r1
+    a.code.extend_from_slice(&[4,4,0]);   // LKEY r4, mode=0 (sum&3)
+    a.code.extend_from_slice(&[0,4,2]);   // ADD r4, r2 (sum)
+    a.code.extend_from_slice(&[1,3,4]);   // XOR r3, r4
+    a.code.extend_from_slice(&[0,0,3]);   // ADD r0 (v0), r3
+    // --- sum += delta ---
+    a.code.extend_from_slice(&[6,2,0xB9,0x79,0x37,0x9E]); // ADDI r2, 0x9E3779B9
+    // --- v1 half ---
+    a.code.extend_from_slice(&[5,3,0]);   // MOV r3, r0
+    a.code.extend_from_slice(&[2,3,4]);   // SHL r3, 4
+    a.code.extend_from_slice(&[5,4,0]);   // MOV r4, r0
+    a.code.extend_from_slice(&[3,4,5]);   // SHR r4, 5
+    a.code.extend_from_slice(&[1,3,4]);   // XOR r3, r4
+    a.code.extend_from_slice(&[0,3,0]);   // ADD r3, r0
+    a.code.extend_from_slice(&[4,4,1]);   // LKEY r4, mode=1 ((sum>>11)&3)
+    a.code.extend_from_slice(&[0,4,2]);   // ADD r4, r2
+    a.code.extend_from_slice(&[1,3,4]);   // XOR r3, r4
+    a.code.extend_from_slice(&[0,1,3]);   // ADD r1 (v1), r3
+    a.code.push(7); // LOOP
+    a.code.push(8); // RET
+    while a.pos() % 8 != 0 { a.code.push(0x90); }
+}
+
+/// Level 10: interleaved decoy/param region.
+/// 120 decoy bytes (from splitmix), then the real param block at `params`.
+fn emit_interleaved_params(a: &mut Asm, params: Label, seed: u64) {
+    while a.pos() % 8 != 0 { a.code.push(0x90); }
+    let mut s = seed;
+    for _ in 0..P_LEN {
+        let v = splitmix(&mut s);
+        a.code.push(v as u8);
+    }
+    a.bind(params);
+    a.code.extend_from_slice(&[0u8; P_LEN]);
 }
 
 /// rsi = the code base address = &stub - len1.

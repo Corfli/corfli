@@ -94,11 +94,11 @@ fn sep_char() -> string {
 priv fn obf_level(string s) -> int {
     if s.is_int() {
         n := int(s)
-        if n >= 1 and n <= 7 {
+        if n >= 1 and n <= 10 {
             return n
         }
     }
-    fail_cli("obfuscation level must be 1 to 7, not `{s}` (1 = fastest, 7 = strongest)")
+    fail_cli("obfuscation level must be 1 to 10, not `{s}` (1 = fastest, 10 = strongest)")
     return 0
 }
 
